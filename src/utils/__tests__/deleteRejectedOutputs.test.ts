@@ -233,4 +233,21 @@ describe('deleteRejectedOutputs', () => {
     await run;
     expect(mockDeleteFile.mock.calls).toEqual([['steady.png', 'output']]);
   });
+
+  it('does not delete a file whose favoriting failed after the confirmation was captured', async () => {
+    let finishWrite!: () => void;
+    useOutputsStore.setState({ rejected: ['output/changed.png', 'output/steady.png'] });
+    vi.mocked(setFileState).mockReturnValueOnce(new Promise<void>((resolve) => { finishWrite = resolve; }));
+    useOutputsStore.getState().toggleFavorite('output/unrelated.png');
+    const run = deleteRejectedOutputs();
+    // Favoriting clears the reject mark; the write fails, and a hydration
+    // reading the server's still-rejected state puts the mark back.
+    vi.mocked(setFileState).mockRejectedValueOnce(new Error('offline'));
+    useOutputsStore.getState().toggleFavorite('output/changed.png');
+    await vi.waitFor(() => expect(hasPendingFileStateMutation('output/changed.png')).toBe(false));
+    useOutputsStore.setState((s) => ({ rejected: [...new Set([...s.rejected, 'output/changed.png'])] }));
+    finishWrite();
+    await run;
+    expect(mockDeleteFile.mock.calls).toEqual([['steady.png', 'output']]);
+  });
 });
