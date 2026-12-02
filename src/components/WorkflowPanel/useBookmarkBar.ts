@@ -991,11 +991,17 @@ export function useBookmarkBar(deps: BookmarkBarDeps) {
   const bookmarkListRef = useRef<HTMLDivElement>(null);
   const [bookmarkTopFade, setBookmarkTopFade] = useState(0);
   const [bookmarkBottomFade, setBookmarkBottomFade] = useState(0);
+  // Whether the list has more bookmarks than fit, i.e. shows a scrollbar. The
+  // desktop bar reserves the scrollbar's gutter only then: reserved always, it
+  // leaves an empty strip down the bar's right edge that the move outline
+  // visibly wraps.
+  const [bookmarkListOverflows, setBookmarkListOverflows] = useState(false);
 
   const updateBookmarkScrollFades = useCallback(() => {
     const list = bookmarkListRef.current;
     if (!list) return;
     const maxScroll = list.scrollHeight - list.clientHeight;
+    setBookmarkListOverflows(maxScroll > BOOKMARK_EDGE_EPSILON);
     const hiddenAbove = list.scrollTop;
     const hiddenBelow = maxScroll - list.scrollTop;
     setBookmarkTopFade(
@@ -1121,6 +1127,7 @@ export function useBookmarkBar(deps: BookmarkBarDeps) {
   return {
     bookmarkBarRef,
     bookmarkListRef,
+    bookmarkListOverflows,
     bookmarkListMaskStyle,
     bookmarkTopFade,
     bookmarkBottomFade,
