@@ -266,7 +266,8 @@ export function buildWorkflowPromptInputs(
   allowedNodeIds: Set<number>,
   widgetIndexMap: Record<string, number> | null,
   seedOverrides?: Record<number, number>,
-  promptKeyMap?: Map<number, string>
+  promptKeyMap?: Map<number, string>,
+  keepFilenameTokens?: boolean,
 ): Record<string, unknown> {
   const inputs: Record<string, unknown> = {};
   const linkKeys = new Set<string>();
@@ -278,7 +279,7 @@ export function buildWorkflowPromptInputs(
   // widget it feeds directly, which then serializes like a saved value; the
   // link itself resolves to nothing.
   const primitiveValues = new Map<string, unknown>();
-  const context = { nodeTypes, seedOverrides };
+  const context = { nodeTypes, seedOverrides, keepFilenameTokens };
 
   for (const input of node.inputs) {
     if (input.link == null) continue;

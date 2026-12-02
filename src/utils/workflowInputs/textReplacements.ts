@@ -10,6 +10,8 @@ export interface ReplacementContext {
   seedOverrides?: Record<number, number>;
   /** The seeds a run resolved, keyed "nodeId" at the root and "subgraphId:nodeId" inside a definition. */
   scopedSeedOverrides?: Record<string, number>;
+  /** Leave filename tokens in a save node's prefix as saved: the queue preview compares prefixes, it does not send them. */
+  keepFilenameTokens?: boolean;
 }
 
 const DATE_PARTS = {
@@ -174,6 +176,7 @@ export function finalizeInputValue(
   context?: ReplacementContext,
 ): unknown {
   if (inputName === "filename_prefix" && typeof value === "string" && SAVE_NODE_TYPES.has(classType)) {
+    if (context?.keepFilenameTokens) return value;
     return applyTextReplacements(workflow, value, context);
   }
   return value;
