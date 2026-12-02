@@ -11,8 +11,10 @@ on:
       - main
     paths:
       - "pyproject.toml"
-  # Manual re-publish (for example after a registry outage). Still gated on
-  # the tests; it does not touch the GitHub release.
+  # Manual publish (for example after a registry outage, or when the tests
+  # failed on the commit that bumped the version and a later commit fixed
+  # them). Still gated on the tests. The GitHub release step is safe to repeat:
+  # it keeps an existing tag and only updates a release not yet published.
   workflow_dispatch:
 
 jobs:
@@ -28,7 +30,7 @@ jobs:
     name: Publish GitHub Release
     needs: [tests, backend-tests]
     runs-on: ubuntu-latest
-    if: ${{ github.repository_owner == 'cosmicbuffalo' && github.event_name == 'push' }}
+    if: ${{ github.repository_owner == 'cosmicbuffalo' }}
     permissions:
       contents: write
     steps:
