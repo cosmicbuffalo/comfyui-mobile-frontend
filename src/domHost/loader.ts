@@ -12,6 +12,15 @@ import { candidatePacks, candidateTypes, type NodePackMap } from './candidates';
 import { EXTENSION_WAIT_LIMIT_MS, registeredExtensions, setLoadingPack, withinWaitLimit, type ComfyExtension } from './runtime/app';
 
 let extensionList: Promise<string[]> | null = null;
+let extensionReadFailed = false;
+let packReadFailed = false;
+
+/**
+ * Whether the last read of the extension list or of the pack map did not get
+ * an answer (a server still starting, a dropped connection). What was found
+ * without it is not final: a type may yet turn out to be one a pack registers.
+ */
+export const discoveryReadFailed = () => extensionReadFailed || packReadFailed;
 const importedPacks = new Map<string, Promise<string | null>>();
 
 /**
@@ -25,9 +34,13 @@ export function listExtensions(): Promise<string[]> {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return r.json();
     })
-    .then((list: unknown) => (Array.isArray(list) ? list.filter((p): p is string => typeof p === 'string') : []))
+    .then((list: unknown) => {
+      extensionReadFailed = false;
+      return Array.isArray(list) ? list.filter((p): p is string => typeof p === 'string') : [];
+    })
     .catch(() => {
       if (extensionList === request) extensionList = null;
+      extensionReadFailed = true;
       return [] as string[];
     });
   extensionList = request;
@@ -47,12 +60,13 @@ export async function resolveNodePacks(workflow: Workflow, nodeTypes: NodeTypes)
     try {
       const response = await fetch('/mobile/api/node-packs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ types: missing }) });
       const body = response.ok ? await response.json() : null;
+      packReadFailed = !response.ok;
       const answered = body && typeof body.packs === 'object' ? body.packs as Record<string, unknown> : {};
       for (const type of missing) {
         const pack = answered[type];
         if (typeof pack === 'string' || pack === null) resolvedPacks[type] = pack;
       }
-    } catch { /* fall back to python_module */ }
+    } catch { packReadFailed = true; /* fall back to python_module */ }
   }
   return resolvedPacks;
 }
