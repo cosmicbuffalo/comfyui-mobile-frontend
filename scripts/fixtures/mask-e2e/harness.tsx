@@ -35,7 +35,8 @@ installFakeComfy();
 
 const nodeTypes = {
   LoadImage: {
-    input: { required: { image: [[ORIGINAL]] } },
+    // As the server defines it: an upload combo, so a saved mask's clipspace/ path is not held to the list.
+    input: { required: { image: [[ORIGINAL], { image_upload: true }] } },
     input_order: { required: ['image'] },
     output: ['IMAGE', 'MASK'],
     output_name: ['IMAGE', 'MASK'],
@@ -83,7 +84,7 @@ window.maskE2E = {
     const workflow = useWorkflowStore.getState().workflow!;
     const preview = resolveLoadImagePreview(workflow, nodeTypes, node)!;
     useMaskEditorStore.getState().open({
-      kind: 'node', itemKey: POINTER, nodeId: 1, nodeTitle: 'Load Image',
+      adapterKey: 'load-image', itemKey: POINTER, nodeId: 1, nodeTitle: 'Load Image',
       ref: { filename: preview.filename, subfolder: preview.subfolder, type: preview.type },
     });
   },

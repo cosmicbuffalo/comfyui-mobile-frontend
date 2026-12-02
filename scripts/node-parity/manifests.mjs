@@ -61,7 +61,7 @@ export const MANIFESTS = [
   {
     pack: 'comfyui',
     repo: 'https://github.com/comfyanonymous/ComfyUI',
-    verifiedVersion: '0.42.1',
+    verifiedVersion: '0.45.2',
     localDir: '..',
     // cli_args.py carries no version; without a pattern the check reported no
     // upstream version at all, so a stale verifiedVersion could sit unnoticed.
@@ -288,7 +288,7 @@ export const MANIFESTS = [
   {
     pack: 'comfyui-frontend',
     repo: 'https://github.com/Comfy-Org/ComfyUI_frontend',
-    verifiedVersion: '1.61.0',
+    verifiedVersion: '1.61.8',
     localDir: false,
     versionFile: 'package.json',
     versionPattern: /"version":\s*"([^"]+)"/,
@@ -340,7 +340,9 @@ export const MANIFESTS = [
         why: 'The throw itself: configure reads .bounding straight off its argument, so an absent IO node is a TypeError rather than a default. If upstream ever guards this, a whole class of file we refuse to write becomes survivable — worth knowing, though we would keep writing the complete shape.',
         ours: 'src/utils/subgraphDefinitionShape.ts',
         file: 'src/lib/litegraph/src/subgraph/SubgraphIONodeBase.ts',
-        contains: [/configure\([^)]*\)\s*:\s*void\s*\{\s*this\._boundingRect\.set\(data\.bounding\)/],
+        // 1.61 writes into the layout store's geometry buffer instead of a
+        // private _boundingRect; the unguarded read is the same.
+        contains: [/configure\([^)]*\)\s*:\s*void\s*\{\s*(?:this\._boundingRect|nodeGeometryBuffer\(this\))\.set\(data\.bounding\)/],
       },
       {
         id: 'promoted-values-skip-undefined',
@@ -370,34 +372,51 @@ export const MANIFESTS = [
         id: 'link-id-reservations-root-wide',
         why: 'The other half of the check above: drawing a connection reserves against the ROOT graph, which is what makes a subgraph\'s interior ids visible to a mint made inside another subgraph. A reservation scoped to the graph being edited would bring the reissue back for ids that live in a sibling definition.',
         ours: 'src/utils/subgraphDefinitionShape.ts',
-        file: 'src/lib/litegraph/src/LGraphNode.ts',
-        contains: [/mintLinkId\(graph\.state, linkIdReservations\(graph\.rootGraph\)\)/],
+        // connectSlots moved out of LGraphNode into connectivitySystem in 1.61.
+        file: 'src/lib/litegraph/src/connectivitySystem.ts',
+        // The reservation is taken into a local first since 1.61.11 (a caller may now ask for an id).
+        contains: [/reservedIds = linkIdReservations\(graph\.rootGraph\)[\s\S]{0,400}mintLinkId\(graph\.state, reservedIds\)/],
       },
       {
         id: 'clipspace-layer-filenames',
         why: 'Our four output layers use these exact names. The desktop loader recognises one of its own saves by the clipspace-painted-masked- prefix and recovers the siblings by pattern; a different name means a mask made on mobile loses its paint layer when re-opened on a desktop.',
         ours: 'src/utils/maskEditor/clipspace.ts',
-        file: 'src/renderer/extensions/maskEditor/composables/useMaskEditorSaver.ts',
+        // Shared by the saver and the loader since 1.61.
+        file: 'src/renderer/extensions/maskEditor/composables/layerFilenames.ts',
         contains: [
-          /clipspace-mask-\$\{timestamp\}\.png/,
-          /clipspace-paint-\$\{timestamp\}\.png/,
-          /clipspace-painted-\$\{timestamp\}\.png/,
-          /clipspace-painted-masked-\$\{timestamp\}\.png/,
+          /maskedImage:\s*`clipspace-mask-\$\{timestamp\}\.png`/,
+          /paint:\s*`clipspace-paint-\$\{timestamp\}\.png`/,
+          /paintedImage:\s*`clipspace-painted-\$\{timestamp\}\.png`/,
+          /paintedMaskedImage:\s*`\$\{paintedMaskedImagePrefix\}\$\{timestamp\}\.png`/,
         ],
       },
       {
         id: 'clipspace-reopen-prefix',
         why: 'layerFilenamesForImage() keys off the same prefix to decide whether an image is a previous edit. If the desktop stops writing it, our re-open path stops restoring paint layers.',
         ours: 'src/utils/maskEditor/clipspace.ts',
+        file: 'src/renderer/extensions/maskEditor/composables/layerFilenames.ts',
+        contains: [
+          /const paintedMaskedImagePrefix\s*=\s*'clipspace-painted-masked-'/,
+          /if \(!inputImageFilename\.startsWith\(paintedMaskedImagePrefix\)\) return undefined/,
+        ],
+      },
+      {
+        id: 'clipspace-siblings-beside-image',
+        why: 'Re-opening a previous edit reads its mask and paint siblings from the subfolder of the image the node points at, not from a fixed clipspace/. loadMaskEditorSource does the same, which is what finds the layers of a desktop save made while it uploaded to the input root.',
+        ours: 'src/utils/maskEditor/session.ts',
         file: 'src/renderer/extensions/maskEditor/composables/useMaskEditorLoader.ts',
-        contains: [/paintedMaskedImagePrefix\s*=\s*'clipspace-painted-masked-'/],
+        contains: [
+          /imageLayerFilenamesIfApplicable\(\s*nodeImageRef\.filename\s*\)/,
+          /const layerSubfolder = maskLayersFromApi\s*\?\s*'clipspace'\s*:\s*\(nodeImageRef\.subfolder \?\? ''\)/,
+        ],
       },
       {
         id: 'mask-alpha-inversion',
         why: 'The saved mask is 255 minus the painted alpha. Our applyMaskAlphaInPlace does the same; a change of direction upstream would mean the two frontends write opposite masks for the same strokes.',
         ours: 'src/utils/maskEditor/compose.ts',
-        file: 'src/renderer/extensions/maskEditor/composables/useMaskEditorSaver.ts',
-        contains: [/255\s*-\s*maskData\.data\[i \+ 3\]/],
+        // Moved into the mask-editor package's createImageOutput in 1.61.
+        file: 'packages/mask-editor/src/imageOutput.ts',
+        contains: [/function applyMaskAsAlpha[\s\S]{0,400}imageData\.data\[i \+ 3\] = 255\s*-\s*maskData\.data\[i \+ 3\]/],
       },
       {
         id: 'mask-restore-reads-alpha-channel',
@@ -418,10 +437,36 @@ export const MANIFESTS = [
       },
       {
         id: 'widget-value-format',
-        why: 'After a save we write "subfolder/filename [type]" into the node\'s image widget. The bracketed type is what folder_paths.annotated_filepath reads to pick a root directory, and it is the half of this that is a real contract. Upstream has since stopped prefixing the subfolder and writes the filename alone, so this pins the annotation rather than the whole string. Our format stays valid either way: get_annotated_filepath strips the bracket and os.path.join()s the remainder onto the base directory, so a subfolder-prefixed name resolves and still passes the traversal check. Worth re-reading if it moves again — the two implementations now compose this value differently.',
+        why: 'After a save the node\'s image widget gets createAnnotatedPath of the uploaded ref: every layer is uploaded into the clipspace subfolder, and the value is "clipspace/<name>" with no annotation, because an input root is left implicit. formatImageWidgetValue writes the same string. A bare path still resolves: folder_paths.get_annotated_filepath falls back to the input directory.',
         ours: 'src/utils/maskEditor/clipspace.ts',
         file: 'src/renderer/extensions/maskEditor/composables/useMaskEditorSaver.ts',
-        contains: [/filename \+ \([\s\S]{0,40}\[\$\{[\w.]*type\}\]`\s*:\s*''\)/],
+        contains: [
+          /const CLIPSPACE_SUBFOLDER = 'clipspace'/,
+          /formData\.append\('subfolder', CLIPSPACE_SUBFOLDER\)/,
+          /writeImageWidgetValue\(node, createAnnotatedPath\(savedImage\)\)/,
+        ],
+      },
+      {
+        id: 'annotated-path-input-implicit',
+        why: 'The rule behind the value above: the subfolder is joined on with a slash, and " [type]" is appended only for a root other than input (and never twice). formatImageWidgetValue and parseImageWidgetValue follow it, including the case-insensitive read of the three root names.',
+        ours: 'src/utils/maskEditor/clipspace.ts',
+        file: 'src/utils/createAnnotatedPath.ts',
+        contains: [
+          /const IMPLICIT_ASSET_ROOT = 'input'/,
+          /const ANNOTATION_SUFFIX = \/\\s\*\\\[\(input\|output\|temp\)\\\]\\s\*\$\/i/,
+          /!hasAnnotation\(filepath\) && rootFolder !== IMPLICIT_ASSET_ROOT\s*\?\s*` \[\$\{rootFolder\}\]`/,
+          /subfolder \? `\$\{subfolder\}\/\$\{filename\}` : filename/,
+        ],
+      },
+      {
+        id: 'media-subfolder-not-missing',
+        why: 'The missing-media scan does not flag an input value with a subfolder that the options lack, annotated or not: object_info lists top-level input files only. isServerResolvedPath gives media-upload combos the same pass, which is what keeps a bare mask save from reading as missing on the card, in the preview and at load.',
+        ours: 'src/utils/annotatedPath.ts',
+        file: 'src/platform/workflowErrors/missingMedia/missingMediaScan.ts',
+        contains: [
+          /if \(spec\.video_upload\) return 'video'\s*if \(spec\.image_upload \|\| spec\.animated_image_upload\) return 'image'\s*if \(spec\.audio_upload\) return 'audio'/,
+          /if \(options\.includes\(value\) \|\| options\.includes\(filepath\)\) return false\s*return filepath\.includes\('\/'\) \? undefined : true/,
+        ],
       },
       {
         id: 'tool-set',
@@ -680,6 +725,21 @@ export const MANIFESTS = [
     versionPattern: /^version\s*=\s*"([^"]+)"/m,
     assumptions: [
       {
+        id: 'dynamic-inputs-table',
+        why: 'resizeKjDynamicInputs() copies the node → (type, prefix) table and the inputcount rule from setupDynamicInputs. A node added to or dropped from that switch, or a changed prefix, leaves mobile growing the wrong sockets and the Python side raising KeyError on string_N.',
+        ours: 'src/utils/kjDynamicInputs.ts',
+        file: 'web/js/jsnodes.js',
+        contains: [
+          /function setupDynamicInputs\(node, \{ type, prefix, countWidget = "inputcount", slotOptions \} = \{\}\)/,
+          /node\.addInput\(`\$\{prefix\}\$\{i\}`, type, slotOptions\)/,
+          /case "ConditioningMultiCombine":[\s\S]*?prefix: "conditioning_"/,
+          /case "ImageBatchMulti":\s*case "ImageAddMulti":\s*case "CrossFadeImagesMulti":\s*case "TransitionImagesMulti":[\s\S]*?type: "IMAGE", prefix: "image_"/,
+          /case "ImageConcatMulti":[\s\S]*?type: "IMAGE,MASK", prefix: "image_"/,
+          /case "MaskBatchMulti":[\s\S]*?type: "MASK", prefix: "mask_"/,
+          /case "JoinStringMulti":[\s\S]*?type: "STRING", prefix: "string_"/,
+        ],
+      },
+      {
         id: 'relay-node-names',
         why: 'isSetNode/isGetNode match the literal type names "SetNode" and "GetNode"; a rename would strand every relay-based workflow.',
         ours: 'src/utils/setGetNodes.ts',
@@ -726,9 +786,75 @@ export const MANIFESTS = [
       {
         id: 'fast-groups-bypass-mode',
         why: 'Toggling a group off from mobile sets its nodes to mode 4; the bypasser must still mean "bypass" rather than "mute" (mode 2).',
-        ours: 'src/components/WorkflowPanel/NodeCard.tsx',
+        ours: 'src/utils/rgthreeModes.ts',
         file: 'src_web/comfyui/fast_groups_bypasser.ts',
         contains: [/modeOff\s*=\s*4/],
+      },
+      {
+        id: 'fast-groups-muter-mode',
+        why: 'rgthreeToggleModeOff() turns a Muter group off with NEVER (2). If the Muter ever switched to bypass, mobile would drop branches desktop passes through.',
+        ours: 'src/utils/rgthreeModes.ts',
+        file: 'src_web/comfyui/fast_groups_muter.ts',
+        contains: [/modeOff:\s*number\s*=\s*LiteGraph\.NEVER/],
+      },
+      {
+        id: 'fast-groups-toggle-restriction',
+        why: 'planFastGroupToggle() copies doModeChange: a row counts as on when any node is ALWAYS, turning one on under "max one"/"always one" turns the rest off, and under "always one" the last row that is on refuses to turn off. A rewrite of that method changes which groups mobile leaves on.',
+        ours: 'src/utils/rgthreeModes.ts',
+        file: 'src_web/comfyui/fast_groups_muter.ts',
+        contains: [
+          /getGroupNodes\(this\.group\)\.some\(\(n\)\s*=>\s*n\.mode\s*===\s*LiteGraph\.ALWAYS\)/,
+          /\.includes\(" one"\)/,
+          /\.every\(\(w\)\s*=>\s*w\s*===\s*this\s*\|\|\s*!\("toggled" in w && w\.toggled\)\)/,
+        ],
+      },
+      {
+        id: 'mode-changer-rows',
+        why: 'RgthreeNodeTogglerControls draws one row per node wired into a Fast Bypasser / Muter (on = mode 0) and a press turns the node on only when it sits at modeOff. A change to that rule changes what mobile toggles.',
+        ours: 'src/components/WorkflowPanel/NodeCard/RgthreeNodeTogglerControls.tsx',
+        file: 'src_web/comfyui/base_node_mode_changer.ts',
+        contains: [
+          /const value = forceValue == null \? linkedNode\.mode === this\.modeOn : forceValue;/,
+          /let newValue = forceValue == null \? linkedNode\.mode === this\.modeOff : forceValue;/,
+          /newValue = this\.widgets\.every\(\(w\) => !w\.value \|\| w === widget\);/,
+        ],
+      },
+      {
+        id: 'pass-through-types',
+        why: 'rgthreeLinkedInputNodes() follows links through any node whose type contains Reroute, Node Combiner or Node Collector, the shouldPassThrough rule.',
+        ours: 'src/utils/rgthreeModes.ts',
+        file: 'src_web/comfyui/utils.ts',
+        contains: [/type\.includes\("Reroute"\) \|\| type\.includes\("Node Combiner"\) \|\| type\.includes\("Node Collector"\)/],
+      },
+      {
+        id: 'repeater-mode-change',
+        why: 'followRgthreeModeChanges() repeats a Repeater\'s new mode onto its wired nodes except Relays, or onto its groups\' nodes when nothing is wired, as onModeChange does.',
+        ours: 'src/utils/rgthreeModes.ts',
+        file: 'src_web/comfyui/node_mode_repeater.ts',
+        contains: [
+          /const linkedNodes = getConnectedInputNodesAndFilterPassThroughs\(this\)\.filter\(\s*\(node\) => node\.type !== NodeTypesString\.NODE_MODE_RELAY,\s*\);/,
+          /\} else if \(this\.graph\?\._groups\?\.length\) \{/,
+        ],
+      },
+      {
+        id: 'relay-stabilize',
+        why: 'settleScope() runs the Relay rule: the first input sets the mode, matching mute/bypass inputs keep it, any ALWAYS makes it ALWAYS, anything else clears it; then the on_*_inputs properties map it before it reaches the Repeater.',
+        ours: 'src/utils/rgthreeModes.ts',
+        file: 'src_web/comfyui/node_mode_relay.ts',
+        contains: [
+          /\} else if \(mode === inputNode\.mode && MODE_REPEATS\.includes\(mode\)\) \{\s*continue;\s*\} else if \(inputNode\.mode === MODE_ALWAYS \|\| mode === MODE_ALWAYS\) \{\s*mode = MODE_ALWAYS;\s*\} else \{\s*mode = undefined;/,
+          /\[MODE_MUTE, "on_muted_inputs"\],\s*\[MODE_BYPASS, "on_bypassed_inputs"\],\s*\[MODE_ALWAYS, "on_any_active_inputs"\],/,
+        ],
+      },
+      {
+        id: 'any-switch-sockets',
+        why: 'growSwitchSockets() runs Any Switch\'s stabilize on connect: trailing empty sockets trimmed to four, one any_NN added, every socket on the wired type.',
+        ours: 'src/utils/dynamicSwitchSockets.ts',
+        file: 'src_web/comfyui/any_switch.ts',
+        contains: [
+          /removeUnusedInputsFromEnd\(this, 4\);\s*this\.addAnyInput\(\);/,
+          /`any_\$\{String\(this\.inputs\.length \+ 1\)\.padStart\(2, "0"\)\}`/,
+        ],
       },
       {
         id: 'image-comparer-widget-shape',
@@ -858,6 +984,23 @@ export const MANIFESTS = [
           /return None\s*\n\s*def process_previews/,
         ],
       },
+      {
+        id: 'format-widgets-option',
+        why: 'getDynamicComboSubInputs() reads each format\'s extra widgets (crf, pix_fmt, …) from the `formats` option on the `format` combo, as [name, type, options?]. Without it mobile never sends them and VHS falls back to its defaults.',
+        ours: 'src/utils/workflowInputs/comboValues.ts',
+        file: 'videohelpersuite/nodes.py',
+        contains: [/"format":\s*\(\["image\/gif",\s*"image\/webp"\]\s*\+\s*ffmpeg_formats,\s*\{'formats':\s*format_widgets\}\)/],
+      },
+      {
+        id: 'format-widgets-recreated-on-change',
+        why: 'addFormatWidgets() builds fresh widgets for the new format on every change and inserts them right after `format`; rebuildFormatWidgetNode() mirrors that by dropping the old format\'s values and sockets so the new widgets start at their defaults.',
+        ours: 'src/utils/workflowInputs/dynamicComboRebuild.ts',
+        file: 'web/js/VHS.core.js',
+        contains: [
+          /\.nodeData\?\.input\?\.required\?\.format\?\.\[1\]\?\.formats\)/,
+          /this\.widgets\.splice\(formatWidgetIndex,\s*formatWidgetsCount,\s*\.\.\.newWidgets\)/,
+        ],
+      },
     ],
   },
 
@@ -932,6 +1075,17 @@ export const MANIFESTS = [
     versionPattern: /^version\s*=\s*"([^"]+)"/m,
     assumptions: [
       {
+        id: 'dynamic-input-sockets',
+        why: 'growSwitchSockets() renumbers these nodes\' <prefix>N sockets and adds the next one on every connect, typed from the first wire, as onConnectionsChange does.',
+        ours: 'src/utils/dynamicSwitchSockets.ts',
+        file: 'js/impact-pack.js',
+        contains: [
+          /nodeData\.name === 'ImpactSwitch' \|\| nodeData\.name === 'LatentSwitch' \|\| nodeData\.name == 'SEGSSwitch'\) \{/,
+          /input_i\.name = `\$\{input_name\}\$\{slot_i\}`/,
+          /this\.addInput\(`\$\{input_name\}\$\{slot_i\}`, this\.outputs\[0\]\.type\);/,
+        ],
+      },
+      {
         id: 'wildcard-placeholder-sentinel',
         why: 'WILDCARD_SELECT_SENTINEL is matched verbatim. If upstream rewords this string, every wildcard dropdown stops being recognised at once, on every pack that copied the convention — and the failure is silent: the widget renders as an ordinary combo with one useless option.',
         ours: 'src/utils/wildcardWidgets.ts',
@@ -968,6 +1122,41 @@ export const MANIFESTS = [
         file: 'py/nodes/utils.py',
         // Quote style differs across releases; the shape is what matters.
         contains: [/isinstance\(loras_data, dict\) and ['"]__value__['"] in loras_data/],
+      },
+    ],
+  },
+
+  // ---------------------------------------------------------------------
+  // comfyui-mxtoolkit — mxSlider keeps its value in properties and copies it
+  // into Xi / Xf / isfloatX; src/utils/mxSlider.ts does the same.
+  // ---------------------------------------------------------------------
+  {
+    pack: 'comfyui-mxtoolkit',
+    repo: 'https://github.com/Smirnov75/ComfyUI-mxToolkit',
+    verifiedVersion: '0.9.92',
+    versionFile: 'pyproject.toml',
+    versionPattern: /^version\s*=\s*"([^"]+)"/m,
+    assumptions: [
+      {
+        id: 'slider-property-sync',
+        why: 'readMxSlider() / appendMxSliderInputs() settle properties as onPropertyChanged does and send Xi = floor(value), Xf = value, isfloatX = decimals > 0, which desktop rewrites on every load.',
+        ours: 'src/utils/mxSlider.ts',
+        file: 'js/Slider.js',
+        contains: [
+          /this\.node\.onGraphConfigured = function \(\)\s*\{\s*this\.configured = true;\s*this\.onPropertyChanged\(\);/,
+          /if \(this\.properties\.decimals>4\) this\.properties\.decimals = 4;/,
+          /this\.widgets\[2\]\.value = \(this\.properties\.decimals > 0\)\?1:0;\s*this\.widgets\[1\]\.value = this\.properties\.value;\s*this\.widgets\[0\]\.value = Math\.floor\(this\.properties\.value\);/,
+        ],
+      },
+      {
+        id: 'slider-drag-snap',
+        why: 'mxSliderEdit() places a value as valueUpdate places a drag: snapped to step/(max-min) when snap is on, clamped to the range, rounded to decimals.',
+        ours: 'src/utils/mxSlider.ts',
+        file: 'js/Slider.js',
+        contains: [
+          /let step = this\.properties\.step\/\(this\.properties\.max - this\.properties\.min\);\s*vX = Math\.round\(vX\/step\)\*step;/,
+          /this\.properties\.value = Math\.round\(rn\*\(this\.properties\.min \+ \(this\.properties\.max - this\.properties\.min\) \* \(\(this\.unlock\)\?vX:this\.intpos\.x\)\)\)\/rn;/,
+        ],
       },
     ],
   },

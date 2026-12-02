@@ -20,6 +20,16 @@ for (const file of fs.readdirSync(assets)) {
   }
 }
 
+// Bundled into the CSS rather than the JavaScript (Preflight's reset), so no
+// source map names it.
+const cssPackage = path.join(root, 'node_modules', 'tailwindcss');
+const { name: cssName, version: cssVersion, license: cssLicense } = JSON.parse(
+  fs.readFileSync(path.join(cssPackage, 'package.json'), 'utf8'),
+);
+packageDirs.set(`${cssName}@${cssVersion}`, {
+  name: cssName, version: cssVersion, license: cssLicense, dir: cssPackage,
+});
+
 const sections = [...packageDirs.values()]
   .sort((a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version))
   .map(({ name, version, license, dir }) => {

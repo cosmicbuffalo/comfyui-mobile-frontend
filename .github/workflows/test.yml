@@ -2,7 +2,7 @@ name: Tests
 
 on:
   push:
-    branches: [main, 'release-*']
+    branches: [main, dev, 'release-*']
   pull_request:
   # Called by release.yml, which publishes only after this passes.
   workflow_call:
@@ -27,6 +27,10 @@ jobs:
           # compressed siblings must already be tracked (never newly generated).
           git diff --exit-code -- dist ':(exclude)dist/**/*.gz' ':(exclude)dist/**/*.br'
           test -z "$(git status --porcelain --untracked-files=all -- dist | grep '^[?][?]')"
+      - name: Fail if THIRD_PARTY_NOTICES.md is out of date
+        # The build rewrites it from what it bundled; a dependency change
+        # must commit the result (see CONTRIBUTING.md).
+        run: git diff --exit-code THIRD_PARTY_NOTICES.md
 
   mask-editor-e2e:
     runs-on: ubuntu-latest
