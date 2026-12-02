@@ -3,6 +3,6 @@
  * Safe for SSR - returns false on the server.
  */
 export function useCoarsePointer(): boolean {
-  if (typeof window === 'undefined') return false;
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
   return window.matchMedia('(pointer: coarse)').matches;
 }

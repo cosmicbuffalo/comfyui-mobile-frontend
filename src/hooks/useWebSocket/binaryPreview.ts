@@ -1,6 +1,15 @@
+/** What a type-4 frame's JSON header names, as stock's api hands it to b_preview_with_metadata. */
+export type PreviewMetadata = {
+  nodeId: string;
+  displayNodeId: string;
+  parentNodeId: string;
+  realNodeId: string;
+  jobId: string;
+};
+
 export type ParsedBinaryPreview =
   | { kind: 'text'; nodeId: string; text: string }
-  | { kind: 'image'; blob: Blob }
+  | { kind: 'image'; blob: Blob; metadata?: PreviewMetadata }
   | { kind: 'vhs'; nodeId: string; index: number; blob: Blob }
   | null;
 
@@ -114,7 +123,18 @@ export function parseBinaryPreviewMessage(data: ArrayBuffer): ParsedBinaryPrevie
       const mime = bytes[offset] === 0x89 && bytes[offset + 1] === 0x50
         ? 'image/png'
         : 'image/jpeg';
-      return { kind: 'image', blob: new Blob([data.slice(offset)], { type: mime }) };
+      let metadata: PreviewMetadata | undefined;
+      try {
+        const header = JSON.parse(new TextDecoder().decode(data.slice(8, offset)));
+        metadata = {
+          nodeId: header.node_id,
+          displayNodeId: header.display_node_id,
+          parentNodeId: header.parent_node_id,
+          realNodeId: header.real_node_id,
+          jobId: header.prompt_id,
+        };
+      } catch { /* a header that is not JSON still carries an image */ }
+      return { kind: 'image', blob: new Blob([data.slice(offset)], { type: mime }), ...(metadata && { metadata }) };
     } catch {
       return null;
     }

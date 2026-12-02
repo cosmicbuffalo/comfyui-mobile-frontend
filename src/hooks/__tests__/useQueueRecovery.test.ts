@@ -211,6 +211,38 @@ describe('queue recovery', () => {
     });
   });
 
+  it('does not post the same jobs again while a restore is still posting them', async () => {
+    useQueueStore.setState({
+      isRestoringLostJobs: false,
+      shadowQueueJobs: {
+        'lost-pending': {
+          originalPromptId: 'lost-pending',
+          prompt: { node: {} },
+          extraData: {},
+          outputsToExecute: ['9'],
+          number: 4,
+          status: 'pending',
+          queuedAt: 1000,
+        },
+      },
+      recoverableJobIds: ['lost-pending'],
+    });
+    let release: (value: { prompt_id: string; number: number }) => void = () => {};
+    mockQueuePrompt.mockClear();
+    mockQueuePrompt.mockImplementationOnce(
+      () => new Promise((resolve) => { release = resolve; }) as never,
+    );
+
+    const first = useQueueStore.getState().restoreLostJobs({ auto: true });
+    await useQueueStore.getState().restoreLostJobs({ auto: true });
+    expect(mockQueuePrompt).toHaveBeenCalledTimes(1);
+
+    release({ prompt_id: 'restored-prompt', number: 9 });
+    await first;
+    expect(mockQueuePrompt).toHaveBeenCalledTimes(1);
+    expect(useQueueStore.getState().isRestoringLostJobs).toBe(false);
+  });
+
   it('carries the recorded workflow diff to the restored prompt id', async () => {
     const diff = {
       prompts: [

@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import { t } from '@/i18n';
 import * as api from '@/api/client';
-import type { HistoryOutputImage } from '@/api/types';
+import type { HistoryOutputImage, NodeTypes, Workflow } from '@/api/types';
 import type { QueuePromptMetadata } from '@/api/client';
 import type { QueueWorkflowDiff } from '@/utils/workflowDiff';
 import { idbStorage } from '@/utils/idbStorage';
@@ -37,6 +37,19 @@ function shallowEqualNumberRecord(
   const aKeys = Object.keys(a);
   if (aKeys.length !== Object.keys(b).length) return false;
   return aKeys.every((key) => a[key] === b[key]);
+}
+
+// Prompt ids this session has already asked the server for metadata about.
+// Module-scoped and never persisted on purpose: it must outlive store resets
+// within a session (an empty server answer is still an answer), while a fresh
+// session re-asks everything, since metadata may have been written since.
+// Bounded with the clear-when-oversized pattern the backend caches use.
+const requestedMetadataIds = new Set<string>();
+const REQUESTED_METADATA_IDS_MAX = 2000;
+
+/** Test seam: forget which ids were already requested. */
+export function resetRequestedQueueMetadataIds(): void {
+  requestedMetadataIds.clear();
 }
 
 export interface ShadowQueueJob {
@@ -108,7 +121,8 @@ export interface QueueState {
   fetchQueue: () => Promise<boolean>;
   clearQueue: () => Promise<void>;
   deleteItem: (promptId: string) => Promise<void>;
-  interrupt: () => Promise<void>;
+  /** Stop a run; naming it (as stock does) leaves any other run alone. */
+  interrupt: (promptId?: string | null) => Promise<void>;
   updateFromStatus: (queueRemaining: number) => void;
   registerLocalPrompt: (promptId: string) => void;
   addLivePromptOutputs: (promptId: string, images: HistoryOutputImage[]) => void;
@@ -138,6 +152,8 @@ export interface QueueState {
   setPendingCollapsed: (collapsed: boolean) => void;
   clearPendingCollapsedOverride: () => void;
   recordWorkflowDiff: (promptId: string, diff: QueueWorkflowDiff) => void;
+  /** Re-diff a run's stored diff from an older WORKFLOW_DIFF_VERSION and save it back. */
+  upgradeWorkflowDiff: (promptId: string, workflow: Workflow, nodeTypes: NodeTypes | null) => void;
   fetchQueueMetadata: (promptIds: string[]) => Promise<void>;
   setPreviewVisibility: (promptId: string, visible: boolean) => void;
   togglePreviewVisibility: (promptId: string) => void;
@@ -382,9 +398,9 @@ export const useQueueStore = create<QueueState>()(
         }
       },
 
-      interrupt: async () => {
+      interrupt: async (promptId) => {
         try {
-          await api.interruptExecution();
+          await api.interruptExecution(promptId);
         } catch (err) {
           console.error('Failed to interrupt execution:', err);
           set({ actionError: t('Failed to interrupt the running generation') });
@@ -505,13 +521,27 @@ export const useQueueStore = create<QueueState>()(
         // Queue-prompt metadata is written once at enqueue time and never
         // mutates afterward, so skip ids we've already fetched. This stops the
         // panel from re-POSTing the entire (growing) queue on every list change.
-        // Ids the server didn't have yet won't be in queueMetadata, so they're
-        // naturally retried on the next call.
+        // Skipping on queueMetadata presence alone is not enough: an id the
+        // server has nothing for (every desktop-queued run) never lands in the
+        // map, so it would be refetched on every poll forever — hence the
+        // requested-ids memo, which marks an id as asked-and-answered even
+        // when the answer was empty. Metadata written server-side AFTER that
+        // first ask (another client racing its enqueue POST) stays unseen for
+        // this session; the next reload re-asks.
         const existing = get().queueMetadata;
         const uniqueIds = Array.from(new Set(promptIds.filter(Boolean))).filter(
-          (id) => !existing[id],
+          (id) => !existing[id] && !requestedMetadataIds.has(id),
         );
         if (uniqueIds.length === 0) return;
+        // Mark before the request so overlapping polls don't double-fetch;
+        // rolled back below if the request itself fails.
+        if (
+          requestedMetadataIds.size + uniqueIds.length >
+          REQUESTED_METADATA_IDS_MAX
+        ) {
+          requestedMetadataIds.clear();
+        }
+        uniqueIds.forEach((id) => requestedMetadataIds.add(id));
         try {
           const metadata = await api.getQueuePromptMetadata(uniqueIds);
           set((state) => ({
@@ -529,6 +559,9 @@ export const useQueueStore = create<QueueState>()(
             }),
           }));
         } catch (err) {
+          // Un-mark on failure: a network blip must not permanently hide
+          // these ids' metadata for the rest of the session.
+          uniqueIds.forEach((id) => requestedMetadataIds.delete(id));
           console.warn('Failed to fetch mobile queue metadata:', err);
         }
       },

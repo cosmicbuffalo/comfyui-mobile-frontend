@@ -1,4 +1,5 @@
 import type { Workflow, WorkflowNode, WorkflowSubgraphDefinition } from "@/api/types";
+import { withBranchConnectionEdits } from '@/utils/branchNode';
 import {
   MOBILE_INSTANCE_NUMBER_PROPERTY,
   getMobileDefMeta,
@@ -7,6 +8,7 @@ import {
   resolveScopeForHierarchicalKey,
   updateNodeInScope,
   withMobileDefMeta,
+  findSubgraph,
 } from "@/utils/canonicalWorkflowOps";
 import {
   collectReachableSubgraphIds,
@@ -54,7 +56,8 @@ function patchDefinition(
   };
 }
 
-export function createSubgraphTypeActions(set: WorkflowSet, get: WorkflowGet) {
+export function createSubgraphTypeActions(rawSet: WorkflowSet, get: WorkflowGet) {
+  const set = withBranchConnectionEdits(rawSet);
 
 const setPromotedWidgetLabel: WorkflowState["setPromotedWidgetLabel"] = (
   subgraphId,
@@ -148,7 +151,7 @@ const replaceSubgraphInstance: WorkflowState["replaceSubgraphInstance"] = (
   const { workflow, hiddenItems, itemKeyByPointer, pointerByHierarchicalKey } = get();
   if (!workflow) return null;
 
-  const result = replaceSubgraphInstancePure(workflow, itemKey, newDefId);
+  const result = replaceSubgraphInstancePure(workflow, itemKey, newDefId, get().nodeTypes);
   if (!result) return null;
 
   // Rebuild placeholder slot lists from the definitions the way load does, so
@@ -290,7 +293,7 @@ const renameSubgraphType: WorkflowState["renameSubgraphType"] = (subgraphId, nam
   // A blank or unchanged name is a genuine no-op: writing a fresh workflow
   // object would dirty the tab and churn subscribers for nothing.
   if (!trimmed) return;
-  const current = (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === subgraphId);
+  const current = findSubgraph(workflow, subgraphId);
   if (!current || current.name === trimmed) return;
   const next = patchDefinition(workflow, subgraphId, (sg) => ({ ...sg, name: trimmed }));
   if (next) set({ workflow: next });

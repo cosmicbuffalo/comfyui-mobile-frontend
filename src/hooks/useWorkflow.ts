@@ -50,7 +50,8 @@ export { stripWorkflowClientMetadata };
 
 // Extracted pure-logic modules (see ./useWorkflow/): layout ops, seed
 // expansion, combo normalization, session helpers, workflow signatures.
-import { generateSessionId, normalizeSessionInPlace, reconcileRehydratedSessions, stripLatentPreviewsFromSnapshots } from "./useWorkflow/sessions";
+import { generateSessionId, legacyActiveWorkflowSource, normalizeSessionInPlace, reconcileRehydratedSessions, stripLatentPreviewsFromSnapshots } from "./useWorkflow/sessions";
+import {useRecentWorkflowsStore} from "./useRecentWorkflows";
 import type {SessionNormalizable} from "./useWorkflow/sessions";
 import {createNodeControlActions} from "./useWorkflow/nodeControl";
 import {createGraphEditActions} from "./useWorkflow/graphEdit";
@@ -68,8 +69,6 @@ import type {
 // Re-exports: preserve the public API of `@/hooks/useWorkflow` for the
 // modules that imported these symbols before the split.
 export type {
-  DenoVideoCompareAudio,
-  DenoVideoCompareMetadata,
   NodeComparerOutput,
   WorkflowSource,
 } from "./useWorkflow/state";
@@ -115,6 +114,9 @@ export const useWorkflowStore = create<WorkflowState>()(
         updateNodeWidget,
         renameSetGetNode,
         updateNodeWidgets,
+        applyNodeEdit,
+        editNodeSlots,
+        replaceMissingNodeType,
         setPowerPuterOutputs,
         updateSubgraphInnerNodeWidget,
         updateNodeProperties,
@@ -123,18 +125,19 @@ export const useWorkflowStore = create<WorkflowState>()(
         toggleBypass,
         scrollToNode,
         jumpToWorkflowItem,
-        cycleConnectionHighlight,
         setConnectionHighlightMode,
         setItemHidden,
         revealNodeWithParents,
         showAllHiddenNodes,
         setItemCollapsed,
         bypassAllInContainer,
+        setContainerModes,
+        setNodeModes,
         deleteContainer,
         updateContainerTitle,
         updateWorkflowItemColor,
       } = createNodeControlActions(set, get);
-      const { setScopeInstance, setScopeTrail, deleteNode, collapseSetGetNodes, connectNodes, disconnectInput, addNode, duplicateNode, pasteClipboard, copyContainer, duplicateContainer, pasteIntoContainer, addGroupNearNode, copySelectedItems, deleteSelectedItems, createGroupFromItems, createSubgraphFromItems, moveItemsIntoSubgraph, removeHarvestedNodes, popNodeOutToRoot, addNodeAndConnect, ensureWidgetInputSlot, setWidgetLabel, popWidgetToPrimitive, enterSubgraph, exitSubgraph, exitToRoot, exitToDepth, navigateToSubgraphTrail } = createGraphEditActions(set, get);
+      const { setScopeInstance, setScopeTrail, deleteNode, collapseSetGetNodes, connectNodes, disconnectInput, addNode, duplicateNode, pasteClipboard, addSubgraphInstance, copyContainer, duplicateContainer, pasteIntoContainer, addGroupNearNode, copySelectedItems, deleteSelectedItems, createGroupFromItems, createSubgraphFromItems, moveItemsIntoSubgraph, removeHarvestedNodes, popNodeOutToRoot, addNodeAndConnect, ensureWidgetInputSlot, setWidgetLabel, popWidgetToPrimitive, enterSubgraph, exitSubgraph, exitToRoot, exitToDepth, navigateToSubgraphTrail } = createGraphEditActions(set, get);
       const {
         connectBoundaryInput,
         connectBoundaryOutput,
@@ -149,19 +152,21 @@ export const useWorkflowStore = create<WorkflowState>()(
         setBoundarySlotLabel,
       } = createBoundaryEditActions(set, get);
       const { setPromotedWidgetLabel, setInstanceWidgetLabel, forkSubgraphType, replaceSubgraphInstance, renameSubgraphType, deleteSubgraphType } = createSubgraphTypeActions(set, get);
-      const { setNodeBoundingBoxResult, setExecutionState, setNodeOutput, setNodeComparerOutput, setNodeTextOutput, clearNodeOutputs, setLatentPreviewTiles, setLatentPreview, clearAllLatentPreviews, setQueueLatentPreviewTiles, setQueueLatentPreview, clearQueueLatentPreviews, addPromptOutputs, clearPromptOutputs, setRunCount, setInfiniteLoop, setIsStopping, setSavingSessionId, setFollowQueue, applyControlAfterGenerate, queueWorkflow } = createExecutionActions(set, get);
-      const { setMobileLayout, commitRepositionLayout, switchToSession, closeSession, resolveCloseForNewWorkflow, cancelCloseForNewWorkflow, loadWorkflow, unloadWorkflow, setSavedWorkflow, setNodeTypes, addInputComboOption, saveCurrentWorkflowState, setSearchQuery, setSearchOpen, requestAddNodeModal, clearAddNodeModalRequest, clearEditContainerLabelRequest, prepareRepositionScrollTarget, toggleConnectionButtonsVisible, updateWorkflowDuration, clearWorkflowCache, ensureHierarchicalKeysAndRepair } = createSessionActions(set, get);
+      const { markConsumedHiddenInput, setNodeBoundingBoxResult, setExecutionState, setNodeOutput, setNodeComparerOutput, setNodeTextOutput, clearNodeOutputs, setLatentPreviewTiles, setLatentPreview, clearAllLatentPreviews, setQueueLatentPreviewTiles, setQueueLatentPreview, clearQueueLatentPreviews, addPromptOutputs, clearPromptOutputs, setRunCount, setInfiniteLoop, setIsStopping, setSavingSessionId, setFollowQueue, queueWorkflow } = createExecutionActions(set, get);
+      const { commitRepositionLayout, switchToSession, closeSession, openEmptySession, repointSavedWorkflow, resolveCloseForNewWorkflow, cancelCloseForNewWorkflow, loadWorkflow, unloadWorkflow, setSavedWorkflow, setNodeTypes, addInputComboOption, saveCurrentWorkflowState, setSearchQuery, setSearchOpen, requestAddNodeModal, clearAddNodeModalRequest, clearEditContainerLabelRequest, prepareRepositionScrollTarget, toggleConnectionButtonsVisible, updateWorkflowDuration, clearWorkflowCache, ensureHierarchicalKeysAndRepair } = createSessionActions(set, get);
 
       // Wrapped so every undoable action names itself in the Undo/Redo toast
       // (and commits as one undo step) — see utils/undoActionLabels.
       return withUndoActionLabels({
         workflowSource: null,
+        openedFrom: null,
         workflow: null,
         originalWorkflow: null,
         diffBaseWorkflow: null,
         lastEnqueuedWorkflow: null,
         scopeStack: [{ type: "root" as const }],
         workflowPanelScrollTops: {},
+        workflowPanelScrollAnchors: {},
         currentFilename: null,
         filenameIsPlaceholder: false,
         currentWorkflowKey: null,
@@ -178,17 +183,17 @@ export const useWorkflowStore = create<WorkflowState>()(
         expandedNodeIdMap: {},
         expandedNodePathMap: {},
         executionStartTime: null,
-        currentNodeStartTime: null,
-        nodeDurationStats: {},
         workflowDurationStats: {},
         nodeOutputs: {},
         nodeComparerOutputs: {},
+        nodeKjPreviews: {},
         nodeTextOutputs: {},
         nodeBoundingBoxOutputs: {},
         latentPreviews: {},
         latentPreviewTiles: {},
         promptOutputs: {},
         runCount: 1,
+        consumedHiddenInput: false,
         infiniteLoop: false,
         infiniteLoopAwaitingRun: false,
         isStopping: false,
@@ -217,7 +222,6 @@ export const useWorkflowStore = create<WorkflowState>()(
         itemKeyByPointer: {},
         pointerByHierarchicalKey: {},
         mobileLayout: createEmptyMobileLayout(),
-        setMobileLayout,
         commitRepositionLayout,
 
         // Workflow editing related
@@ -231,6 +235,7 @@ export const useWorkflowStore = create<WorkflowState>()(
         collapseSetGetNodes,
         duplicateNode,
         pasteClipboard,
+        addSubgraphInstance,
         copyContainer,
         duplicateContainer,
         pasteIntoContainer,
@@ -277,8 +282,13 @@ export const useWorkflowStore = create<WorkflowState>()(
         clearEditContainerLabelRequest,
         toggleBypass,
         bypassAllInContainer,
+        setContainerModes,
+        setNodeModes,
         updateNodeWidget,
         updateNodeWidgets,
+        applyNodeEdit,
+        editNodeSlots,
+        replaceMissingNodeType,
         setPowerPuterOutputs,
         renameSetGetNode,
         updateSubgraphInnerNodeWidget,
@@ -296,17 +306,16 @@ export const useWorkflowStore = create<WorkflowState>()(
         addPromptOutputs,
         clearPromptOutputs,
         queueWorkflow,
-        applyControlAfterGenerate,
 
         // bottom bar button related
         setRunCount,
+        markConsumedHiddenInput,
         setInfiniteLoop,
         setIsStopping,
         setSavingSessionId,
         setFollowQueue,
 
         // Cosmetic navigation
-        cycleConnectionHighlight,
         setConnectionHighlightMode,
         toggleConnectionButtonsVisible,
         setSearchQuery,
@@ -328,6 +337,8 @@ export const useWorkflowStore = create<WorkflowState>()(
         unloadWorkflow,
         switchToSession,
         closeSession,
+        openEmptySession,
+        repointSavedWorkflow,
         resolveCloseForNewWorkflow,
         cancelCloseForNewWorkflow,
         setSavedWorkflow,
@@ -356,8 +367,13 @@ export const useWorkflowStore = create<WorkflowState>()(
         // parkedSessions (which by invariant never contains the active id).
         workflow: state.workflow,
         originalWorkflow: state.originalWorkflow,
+        // Where the active tab came from, for Reload and its tab menu's
+        // Reveal rows; parked tabs carry theirs in the snapshot.
+        workflowSource: state.workflowSource,
+        openedFrom: state.openedFrom,
         scopeStack: state.scopeStack,
         workflowPanelScrollTops: state.workflowPanelScrollTops,
+        workflowPanelScrollAnchors: state.workflowPanelScrollAnchors,
         currentFilename: state.currentFilename,
         filenameIsPlaceholder: state.filenameIsPlaceholder,
         currentWorkflowKey: state.currentWorkflowKey,
@@ -369,6 +385,9 @@ export const useWorkflowStore = create<WorkflowState>()(
         workflowLoadedAt: state.workflowLoadedAt,
         savedWorkflowStates: state.savedWorkflowStates,
         runCount: state.runCount,
+        // The tab took in a hidden file, so its runs stay hidden after a
+        // reload; parked tabs carry theirs in the snapshot.
+        consumedHiddenInput: state.consumedHiddenInput,
         hiddenItems: state.hiddenItems,
         collapsedItems: state.collapsedItems,
         itemKeyByPointer: state.itemKeyByPointer,
@@ -382,8 +401,6 @@ export const useWorkflowStore = create<WorkflowState>()(
         executingPromptId: state.executingPromptId,
         progress: state.progress,
         executionStartTime: state.executionStartTime,
-        currentNodeStartTime: state.currentNodeStartTime,
-        nodeDurationStats: state.nodeDurationStats,
         workflowDurationStats: state.workflowDurationStats,
         // Node outputs are server file references (not blob URLs), so they
         // re-render after a refresh — persist them so the previous run's images
@@ -404,6 +421,16 @@ export const useWorkflowStore = create<WorkflowState>()(
         infiniteLoopAwaitingRun: state.infiniteLoopAwaitingRun,
         promptToSession: state.promptToSession,
       }),
+      merge: (persisted, current) => {
+        const saved = (persisted ?? {}) as Partial<WorkflowState>;
+        if (!saved.workflow || "workflowSource" in saved) return { ...current, ...saved };
+        return {
+          ...current,
+          ...saved,
+          workflowSource: legacyActiveWorkflowSource(
+            saved.currentFilename, saved.filenameIsPlaceholder, useRecentWorkflowsStore.getState().entries),
+        };
+      },
       onRehydrateStorage: () => (state) => {
         if (!state) return;
 
@@ -459,6 +486,8 @@ export const useWorkflowStore = create<WorkflowState>()(
           state.savedWorkflowStates = state.savedWorkflowStates ?? {};
           state.workflowPanelScrollTops =
             state.workflowPanelScrollTops ?? {};
+          state.workflowPanelScrollAnchors =
+            state.workflowPanelScrollAnchors ?? {};
         }
 
         // Defensive reconciliation against a corrupt or partially-written

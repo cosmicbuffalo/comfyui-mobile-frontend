@@ -70,6 +70,29 @@ describe('useWorkflowUndoShortcuts', () => {
     expect(undo).not.toHaveBeenCalled();
   });
 
+  it('leaves the chord to an open modal, including one that handles it later', () => {
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    const button = document.createElement('button');
+    dialog.appendChild(button);
+    document.body.appendChild(dialog);
+    const own = vi.fn((event: KeyboardEvent) => event.preventDefault());
+    document.addEventListener('keydown', own);
+    try {
+      button.focus();
+      const undoEvent = new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true });
+      button.dispatchEvent(undoEvent);
+      button.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', metaKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+      expect(own).toHaveBeenCalledTimes(2);
+      expect(undo).not.toHaveBeenCalled();
+      expect(redo).not.toHaveBeenCalled();
+    } finally {
+      document.removeEventListener('keydown', own);
+      dialog.remove();
+    }
+  });
+
   it('does not handle shortcuts when the Workflow panel is hidden', async () => {
     await act(async () => {
       root.render(<Harness visible={false} />);

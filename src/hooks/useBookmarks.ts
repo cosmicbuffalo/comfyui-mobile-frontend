@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
+import { accountLocalStorage } from '@/utils/accountLocalStorage';
 import type { Workflow, WorkflowNode } from '@/api/types';
 import { useWorkflowStore, type SeedMode } from '@/hooks/useWorkflow';
 import { useSeedStore } from '@/hooks/useSeed';
@@ -184,6 +185,7 @@ export const useBookmarksStore = create<BookmarksState>()(
         set({ bookmarkedItems: nextBookmarkedItems });
       },
       clearBookmarks: () => {
+        const cleared = get().bookmarkedItems;
         const { currentWorkflowKey, savedWorkflowStates } = useWorkflowStore.getState();
         if (currentWorkflowKey && savedWorkflowStates[currentWorkflowKey]) {
           const savedState = savedWorkflowStates[currentWorkflowKey] as SavedWorkflowState;
@@ -199,7 +201,15 @@ export const useBookmarksStore = create<BookmarksState>()(
         }
         const lineageId = useWorkflowStore.getState().currentLineageId;
         if (lineageId) {
-          useWorkflowLineageStore.getState().setBookmarks(lineageId, []);
+          // Clear only what this variant shows, as toggleBookmark removes only
+          // its own mark: the family's set also holds marks on nodes this
+          // variant lacks, which nothing here could ever put back.
+          const lineageStore = useWorkflowLineageStore.getState();
+          const shown = new Set(cleared);
+          lineageStore.setBookmarks(
+            lineageId,
+            lineageStore.getBookmarks(lineageId).filter((key) => !shown.has(key)),
+          );
         }
         set({ bookmarkedItems: [] });
       },
@@ -220,7 +230,7 @@ export const useBookmarksStore = create<BookmarksState>()(
     }),
     {
       name: 'bookmark-bar-storage',
-      storage: createJSONStorage(() => localStorage),
+      storage: createJSONStorage(accountLocalStorage),
       partialize: (state) => ({
         bookmarkBarSide: state.bookmarkBarSide,
         bookmarkBarTop: state.bookmarkBarTop,

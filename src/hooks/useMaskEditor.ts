@@ -17,22 +17,16 @@ import {
   type Tool,
 } from '@/utils/maskEditor/types';
 
-/**
- * What the editor was opened on, and where a successful save writes back.
- *
- * The editor is only ever opened on a LoadImage-style node's input image --
- * the desktop-equivalent flow, where the saved image replaces that node's
- * `image` widget value. A result has no node to write back to, so it is not
- * maskable.
- */
+/** An adapter and the source selected when the editor opened. */
 export interface MaskEditorTarget {
   itemKey: string;
+  adapterKey: string;
   nodeId: number;
   nodeTitle: string;
   ref: ImageRef;
 }
 
-const SETTINGS_STORAGE_KEY = 'mobile-mask-editor-settings';
+const SETTINGS_STORAGE_KEY = 'cueforge-mask-editor-settings';
 
 /** Settings that outlive one editing session, mirroring what desktop caches. */
 interface PersistedSettings {

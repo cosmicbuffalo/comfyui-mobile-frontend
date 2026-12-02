@@ -1,6 +1,12 @@
 import { useEffect, useRef } from 'react';
 import { shouldDismissOnScroll } from '@/utils/scrollInterrupt';
 
+// Every open queue menu's dismisser, so code that moves the list on the
+// user's behalf — the keyboard nav's card jump scrolls programmatically and
+// therefore never trips scroll-to-dismiss — can close menus explicitly
+// instead of leaving them floating over content it just moved.
+const openMenuDismissers = new Set<() => void>();
+
 export function useQueueMenuDismiss(
   open: boolean,
   onDismiss: () => void,
@@ -28,9 +34,11 @@ export function useQueueMenuDismiss(
       if (menuEl && target && menuEl.contains(target)) return;
       onDismiss();
     };
+    openMenuDismissers.add(onDismiss);
     document.addEventListener('scroll', handleScroll, true);
     document.addEventListener('mousedown', handleClick);
     return () => {
+      openMenuDismissers.delete(onDismiss);
       document.removeEventListener('scroll', handleScroll, true);
       document.removeEventListener('mousedown', handleClick);
     };

@@ -7,15 +7,16 @@ import {
 
 vi.mock('@/api/client', () => ({
   loadWorkflowHiddenFromServer: vi.fn().mockResolvedValue(null),
-  saveWorkflowHiddenToServer: vi.fn().mockResolvedValue(undefined),
+  saveWorkflowHiddenToServer: vi.fn().mockResolvedValue(undefined as string[] | undefined),
 }));
 
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(loadWorkflowHiddenFromServer).mockResolvedValue(null);
-  vi.mocked(saveWorkflowHiddenToServer).mockResolvedValue(undefined);
+  vi.mocked(saveWorkflowHiddenToServer).mockImplementation(async (hidden) => hidden);
   useWorkflowHiddenStore.setState({
     hidden: [],
+    serverBase: null,
     serverSynced: false,
     serverDirty: false,
   });
@@ -73,7 +74,7 @@ describe('useWorkflowHidden', () => {
 
     await useWorkflowHiddenStore.getState().syncFromServer();
 
-    expect(saveWorkflowHiddenToServer).toHaveBeenCalledWith(['mobile-only.json']);
+    expect(saveWorkflowHiddenToServer).toHaveBeenCalledWith(['mobile-only.json'], null);
     expect(useWorkflowHiddenStore.getState().serverDirty).toBe(false);
   });
 
@@ -87,7 +88,7 @@ describe('useWorkflowHidden', () => {
     await useWorkflowHiddenStore.getState().syncFromServer();
 
     expect(loadWorkflowHiddenFromServer).not.toHaveBeenCalled();
-    expect(saveWorkflowHiddenToServer).toHaveBeenCalledWith(['offline-change.json']);
+    expect(saveWorkflowHiddenToServer).toHaveBeenCalledWith(['offline-change.json'], null);
   });
 
   it('does not overwrite local state when the server read fails', async () => {
@@ -100,13 +101,23 @@ describe('useWorkflowHidden', () => {
     expect(saveWorkflowHiddenToServer).not.toHaveBeenCalled();
   });
 
+  it('keeps visibility pending until an offline edit receives an authoritative response', async () => {
+    useWorkflowHiddenStore.setState({ hidden: ['local.json'], serverDirty: true });
+    vi.mocked(saveWorkflowHiddenToServer).mockResolvedValueOnce(undefined);
+    await useWorkflowHiddenStore.getState().syncFromServer();
+    expect(useWorkflowHiddenStore.getState().serverDirty).toBe(true);
+
+    vi.mocked(saveWorkflowHiddenToServer).mockResolvedValueOnce(['local.json', 'server.json']);
+    await useWorkflowHiddenStore.getState().syncFromServer();
+    expect(useWorkflowHiddenStore.getState().hidden).toEqual(['local.json', 'server.json']);
+  });
+
   it('serializes rapid changes so the newest hidden list is saved last', async () => {
     let resolveFirstSave: (() => void) | undefined;
     vi.mocked(saveWorkflowHiddenToServer)
-      .mockImplementationOnce(() => new Promise<void>((resolve) => {
-        resolveFirstSave = resolve;
-      }))
-      .mockResolvedValue(undefined);
+      .mockImplementationOnce((hidden) => new Promise<string[]>((resolve) => {
+        resolveFirstSave = () => resolve(hidden);
+      }));
     useWorkflowHiddenStore.setState({ serverSynced: true });
 
     useWorkflowHiddenStore.getState().toggleHidden('a.json');
@@ -115,8 +126,8 @@ describe('useWorkflowHidden', () => {
     resolveFirstSave?.();
     await syncing;
 
-    expect(saveWorkflowHiddenToServer).toHaveBeenNthCalledWith(1, ['a.json']);
-    expect(saveWorkflowHiddenToServer).toHaveBeenNthCalledWith(2, ['a.json', 'b.json']);
+    expect(saveWorkflowHiddenToServer).toHaveBeenNthCalledWith(1, ['a.json'], null);
+    expect(saveWorkflowHiddenToServer).toHaveBeenNthCalledWith(2, ['a.json', 'b.json'], ['a.json']);
   });
 
   it('preserves a local change made while the initial server read is in flight', async () => {
@@ -133,6 +144,43 @@ describe('useWorkflowHidden', () => {
     await syncing;
 
     expect(useWorkflowHiddenStore.getState().hidden).toEqual(['new-local.json']);
-    expect(saveWorkflowHiddenToServer).toHaveBeenCalledWith(['new-local.json']);
+    expect(saveWorkflowHiddenToServer).toHaveBeenCalledWith(['new-local.json'], null);
+  });
+
+  it('sends edits against the last server copy and adopts the merged list', async () => {
+    vi.mocked(loadWorkflowHiddenFromServer).mockResolvedValue(['a.json']);
+    await useWorkflowHiddenStore.getState().syncFromServer();
+    // Another admin hid b.json on the shared list meanwhile.
+    vi.mocked(saveWorkflowHiddenToServer).mockResolvedValueOnce(['b.json', 'c.json']);
+
+    // Unhide a.json, hide c.json (one edit, so a single save carries both).
+    useWorkflowHiddenStore.setState({ hidden: ['c.json'], serverDirty: true });
+    await useWorkflowHiddenStore.getState().syncToServer();
+
+    expect(saveWorkflowHiddenToServer).toHaveBeenCalledWith(['c.json'], ['a.json']);
+    expect(useWorkflowHiddenStore.getState().hidden).toEqual(['b.json', 'c.json']);
+    expect(useWorkflowHiddenStore.getState().serverBase).toEqual(['b.json', 'c.json']);
+    expect(useWorkflowHiddenStore.getState().serverDirty).toBe(false);
+  });
+
+  it('keeps an edit made during a save on top of the merged list', async () => {
+    let resolveSave: ((merged: string[]) => void) | undefined;
+    vi.mocked(saveWorkflowHiddenToServer)
+      .mockImplementationOnce(() => new Promise<string[]>((resolve) => {
+        resolveSave = resolve;
+      }))
+      .mockImplementation(async (hidden) => hidden);
+    useWorkflowHiddenStore.setState({ serverSynced: true, serverBase: [] });
+
+    useWorkflowHiddenStore.getState().toggleHidden('a.json');
+    useWorkflowHiddenStore.getState().toggleHidden('d.json');
+    // The first save carried only a.json; the server also holds other.json.
+    const syncing = useWorkflowHiddenStore.getState().syncToServer();
+    resolveSave?.(['other.json', 'a.json']);
+    await syncing;
+
+    expect(saveWorkflowHiddenToServer).toHaveBeenNthCalledWith(
+      2, ['other.json', 'a.json', 'd.json'], ['other.json', 'a.json']);
+    expect(useWorkflowHiddenStore.getState().hidden).toEqual(['other.json', 'a.json', 'd.json']);
   });
 });

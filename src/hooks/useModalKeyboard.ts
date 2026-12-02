@@ -37,6 +37,9 @@ export function useModalKeyboard(
 
       const container = containerRef.current;
       if (!container) return;
+      // A Dialog portalled over this modal keeps Tab to itself.
+      const dialog = (document.activeElement as HTMLElement | null)?.closest('[data-dialog-root="true"]');
+      if (dialog && !container.contains(dialog)) return;
       const focusable = Array.from(
         container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
         // getClientRects (not offsetParent) so visible position:fixed controls

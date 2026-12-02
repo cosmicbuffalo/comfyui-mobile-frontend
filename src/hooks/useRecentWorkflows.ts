@@ -1,10 +1,16 @@
 import { create } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
+import { accountLocalStorage } from "@/utils/accountLocalStorage";
 import type { WorkflowSource } from "@/hooks/useWorkflow";
 import {
   loadRecentWorkflowsFromServer,
   saveRecentWorkflowsToServer,
 } from "@/api/client";
+import {
+  accountSyncAllowed,
+  createOwnedPersist,
+  registerHydratedAccountSync,
+} from "@/utils/accountSync";
 
 export interface RecentWorkflowEntry {
   /** Display name shown to user */
@@ -89,6 +95,10 @@ export function mergeEntries(
     .slice(0, MAX_RECENT);
 }
 
+const owned = createOwnedPersist((state: RecentWorkflowsState) => ({
+  entries: state.entries,
+}));
+
 export const useRecentWorkflowsStore = create<RecentWorkflowsState>()(
   persist(
     (set, get) => ({
@@ -117,6 +127,10 @@ export const useRecentWorkflowsStore = create<RecentWorkflowsState>()(
       },
 
       syncFromServer: async () => {
+        if (!accountSyncAllowed()) return;
+        // Entries another account left behind are not this account's to push.
+        if (owned.hydratedForeign()) set({ entries: [] });
+        owned.settle();
         const remote = await loadRecentWorkflowsFromServer();
         const validRemote = remote.filter(isValidEntry);
         if (validRemote.length === 0) {
@@ -132,14 +146,16 @@ export const useRecentWorkflowsStore = create<RecentWorkflowsState>()(
       },
 
       syncToServer: async () => {
+        if (!accountSyncAllowed()) return;
         const { entries } = get();
         await saveRecentWorkflowsToServer(entries);
       },
     }),
     {
       name: "recent-workflows-storage",
-      storage: createJSONStorage(() => localStorage),
-      partialize: (state) => ({ entries: state.entries }),
+      storage: createJSONStorage(accountLocalStorage),
+      partialize: owned.partialize,
+      merge: (persisted, current) => ({ ...current, ...owned.accept(persisted) }),
     },
   ),
 );
@@ -156,8 +172,9 @@ function scheduleServerSync() {
   }, 5000);
 }
 
-// Pull from server once on startup after hydration
-const unsub = useRecentWorkflowsStore.persist.onFinishHydration(() => {
-  unsub();
-  useRecentWorkflowsStore.getState().syncFromServer();
-});
+// Pull from the server once the account is settled. localStorage hydrates
+// synchronously, before any onFinishHydration listener could be added, so the
+// helper checks hasHydrated() first (a bare listener never fired).
+registerHydratedAccountSync(useRecentWorkflowsStore.persist, () =>
+  useRecentWorkflowsStore.getState().syncFromServer(),
+);

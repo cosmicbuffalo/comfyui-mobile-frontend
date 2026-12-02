@@ -56,13 +56,24 @@ export function buildNodeErrorsByItemKey(
 }
 
 export function createApplyNodeErrors(set: WorkflowSet, get: WorkflowGet) {
+/**
+ * `sid` is the tab the run was queued from. When it is not the tab on screen
+ * its errors are resolved against its own snapshot and kept with it (restored
+ * by the session switch); when it has been closed they are dropped.
+ */
 const applyNodeErrors = (
   rawErrors: Record<string, NodeError[]>,
   fromRun = false,
+  sid?: string | null,
 ) => {
-  const { hiddenItems, workflow, itemKeyByPointer, expandedNodeIdMap } = get();
+  const state = get();
+  const parked = sid && sid !== state.activeSessionId ? state.parkedSessions[sid] : undefined;
+  if (sid && sid !== state.activeSessionId && !parked) return;
+  const { hiddenItems, workflow, itemKeyByPointer } = parked ?? state;
+  const expandedNodeIdMap = parked?.expandedNodeIdMap ?? state.expandedNodeIdMap;
+  const errorsStore = useWorkflowErrorsStore.getState();
   if (!workflow) {
-    useWorkflowErrorsStore.getState().setNodeErrors(rawErrors, fromRun);
+    if (!parked) errorsStore.setNodeErrors(rawErrors, fromRun);
     return;
   }
   // A bypassed node (mode 4) is excluded from the queued prompt and never
@@ -77,29 +88,45 @@ const applyNodeErrors = (
   const errorNodeIds = Object.keys(errors);
 
   const resolveErrorNodeHierarchicalKeys = (id: string): string[] =>
-    resolveErrorNodeItemKeys(workflow, itemKeyByPointer, expandedNodeIdMap, id);
+    resolveErrorNodeItemKeys(workflow, itemKeyByPointer ?? {}, expandedNodeIdMap ?? {}, id);
 
   const nodesToUnhide = errorNodeIds.filter((id) => {
     return resolveErrorNodeHierarchicalKeys(id).some(
-      (itemKey) => Boolean(hiddenItems[itemKey]),
+      (itemKey) => Boolean(hiddenItems?.[itemKey]),
     );
   });
+  let nextHidden = hiddenItems;
   if (nodesToUnhide.length > 0) {
-    const newHiddenNodes = { ...hiddenItems };
+    nextHidden = { ...hiddenItems };
     for (const id of nodesToUnhide) {
       for (const itemKey of resolveErrorNodeHierarchicalKeys(id)) {
-        delete newHiddenNodes[itemKey];
+        delete nextHidden[itemKey];
       }
     }
-    set({ hiddenItems: newHiddenNodes });
   }
-  useWorkflowErrorsStore
-    .getState()
-    .setNodeErrors(
-      errors,
-      fromRun,
-      buildNodeErrorsByItemKey(workflow, itemKeyByPointer, expandedNodeIdMap, errors),
+  const byItemKey = buildNodeErrorsByItemKey(
+    workflow,
+    itemKeyByPointer ?? {},
+    expandedNodeIdMap ?? {},
+    errors,
+  );
+  if (parked) {
+    if (nextHidden !== hiddenItems) {
+      set((s) => ({
+        parkedSessions: {
+          ...s.parkedSessions,
+          [sid!]: { ...s.parkedSessions[sid!], hiddenItems: nextHidden },
+        },
+      }));
+    }
+    errorsStore.setSessionNodeErrors(
+      sid!,
+      errorNodeIds.length > 0 ? { errors, byItemKey } : null,
     );
+    return;
+  }
+  if (nextHidden !== hiddenItems) set({ hiddenItems: nextHidden });
+  errorsStore.setNodeErrors(errors, fromRun, byItemKey);
 };
   return applyNodeErrors;
 }

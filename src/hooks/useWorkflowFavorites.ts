@@ -1,10 +1,17 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
+import { accountLocalStorage } from '@/utils/accountLocalStorage';
 import {
   loadWorkflowFavoritesFromServer,
   saveWorkflowFavoritesToServer,
 } from '@/api/client';
 import { isPathAtOrUnder, remapRenamedPath } from '@/utils/pathPrefix';
+import { applyPathListEdit, rebasePathListEdits } from '@/utils/pathListEdit';
+import {
+  accountSyncAllowed,
+  createOwnedPersist,
+  registerHydratedAccountSync,
+} from '@/utils/accountSync';
 
 /**
  * Server-synced favorites for saved workflows and folders, keyed by the path
@@ -15,6 +22,13 @@ import { isPathAtOrUnder, remapRenamedPath } from '@/utils/pathPrefix';
  */
 interface WorkflowFavoritesState {
   favorites: string[];
+  /**
+   * The list as last received from (or written to) the server, or null when
+   * there is none. A save applies only what changed since this to the
+   * server's current list, so a bookmark another device made since is kept
+   * (the scheme useWorkflowHidden uses).
+   */
+  serverBase: string[] | null;
   serverSynced: boolean;
   serverDirty: boolean;
   toggleFavorite: (path: string) => void;
@@ -28,10 +42,17 @@ interface WorkflowFavoritesState {
 
 let serverSyncPromise: Promise<void> | null = null;
 
+const owned = createOwnedPersist((state: WorkflowFavoritesState) => ({
+  favorites: state.favorites,
+  serverBase: state.serverBase,
+  serverDirty: state.serverDirty,
+}));
+
 export const useWorkflowFavoritesStore = create<WorkflowFavoritesState>()(
   persist(
     (set, get) => ({
       favorites: [],
+      serverBase: null,
       serverSynced: false,
       serverDirty: false,
 
@@ -65,6 +86,11 @@ export const useWorkflowFavoritesStore = create<WorkflowFavoritesState>()(
       },
 
       syncFromServer: async () => {
+        if (!accountSyncAllowed()) return;
+        // Local state another account left behind is not this account's to
+        // push: start from the server's copy instead.
+        if (owned.hydratedForeign()) set({ favorites: [], serverBase: null, serverDirty: false });
+        owned.settle();
         if (get().serverDirty) {
           set({ serverSynced: true });
           await get().syncToServer();
@@ -92,23 +118,36 @@ export const useWorkflowFavoritesStore = create<WorkflowFavoritesState>()(
           return;
         }
 
-        set({ favorites: remote, serverSynced: true, serverDirty: false });
+        set({ favorites: remote, serverBase: remote, serverSynced: true, serverDirty: false });
       },
 
       syncToServer: async () => {
-        if (!get().serverSynced) return;
+        if (!get().serverSynced || !accountSyncAllowed()) return;
         if (serverSyncPromise) return serverSyncPromise;
 
         serverSyncPromise = (async () => {
-          while (get().serverSynced && get().serverDirty) {
+          while (get().serverSynced && get().serverDirty && accountSyncAllowed()) {
             const favorites = get().favorites;
+            // Read, apply this device's edit, write: another device may have
+            // changed the list since this one last saw it.
+            const remote = await loadWorkflowFavoritesFromServer();
+            // Unreachable: keep the dirty flag so the next start retries.
+            if (remote === undefined || !accountSyncAllowed()) return;
+            const result = applyPathListEdit(remote ?? [], get().serverBase, favorites);
             try {
-              await saveWorkflowFavoritesToServer(favorites);
+              await saveWorkflowFavoritesToServer(result);
             } catch {
               // Keep the dirty flag so the next panel open/startup retries.
               return;
             }
-            if (get().favorites === favorites) set({ serverDirty: false });
+            const now = get().favorites;
+            if (now === favorites) {
+              set({ favorites: result, serverBase: result, serverDirty: false });
+            } else {
+              // Edited again while saving: carry those edits onto the saved
+              // list, and send them next time round against it.
+              set({ favorites: rebasePathListEdits(favorites, now, result), serverBase: result });
+            }
           }
         })().finally(() => {
           serverSyncPromise = null;
@@ -118,28 +157,15 @@ export const useWorkflowFavoritesStore = create<WorkflowFavoritesState>()(
     }),
     {
       name: 'workflow-favorites-storage',
-      storage: createJSONStorage(() => localStorage),
-      partialize: (state) => ({
-        favorites: state.favorites,
-        serverDirty: state.serverDirty,
-      }),
+      storage: createJSONStorage(accountLocalStorage),
+      partialize: owned.partialize,
+      merge: (persisted, current) => ({ ...current, ...owned.accept(persisted) }),
     },
   ),
 );
 
-function syncAfterHydration() {
-  void useWorkflowFavoritesStore.getState().syncFromServer();
-}
-
-// Match useWorkflowHidden: skip startup network side-effects in test mode
-// where the API barrel is often mocked narrowly.
-if (import.meta.env.MODE !== 'test') {
-  if (useWorkflowFavoritesStore.persist.hasHydrated()) {
-    syncAfterHydration();
-  } else {
-    const unsubscribe = useWorkflowFavoritesStore.persist.onFinishHydration(() => {
-      unsubscribe();
-      syncAfterHydration();
-    });
-  }
-}
+// Started by useAuth once the browser is reconciled with the signed-in
+// account, never at module load: see accountSync.ts.
+registerHydratedAccountSync(useWorkflowFavoritesStore.persist, () =>
+  useWorkflowFavoritesStore.getState().syncFromServer(),
+);

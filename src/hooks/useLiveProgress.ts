@@ -13,6 +13,10 @@ export interface LiveProgressSnapshot {
 
 interface LiveProgressState {
   snapshot: LiveProgressSnapshot | null;
+  /** Another account's job is running and this viewer may not watch it. The
+   *  server sends a sanitized idle-shaped frame carrying only this marker,
+   *  so the queue panel can say why pending items are not moving. */
+  foreignBusy: boolean;
   isConnected: boolean;
   hasEverConnected: boolean;
   setConnected: (connected: boolean) => void;
@@ -92,6 +96,7 @@ export function parseLiveProgressSnapshot(message: unknown): LiveProgressSnapsho
 
 export const useLiveProgressStore = create<LiveProgressState>((set) => ({
   snapshot: null,
+  foreignBusy: false,
   isConnected: false,
   hasEverConnected: false,
   setConnected: (connected) => set(
@@ -125,12 +130,14 @@ export const useLiveProgressStore = create<LiveProgressState>((set) => ({
     if (typeof record.type === 'string' || !('prompt_id' in record)) return state;
     return {
       snapshot: parseLiveProgressSnapshot(record),
+      foreignBusy: record.foreign_busy === true,
       isConnected: true,
       hasEverConnected: true,
     };
   }),
   reset: () => set({
     snapshot: null,
+    foreignBusy: false,
     isConnected: false,
     hasEverConnected: false,
   }),

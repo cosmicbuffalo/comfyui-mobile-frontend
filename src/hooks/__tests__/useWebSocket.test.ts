@@ -3,36 +3,46 @@ import { createRoot, type Root } from 'react-dom/client';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { connectProgressWebSocket, connectWebSocket, getHistory, getQueue } from '@/api/client';
+import { connectProgressWebSocket, connectWebSocket, getHistory, getQueue, promptHasHistory, queuePrompt } from '@/api/client';
 import { useQueueStore } from '@/hooks/useQueue';
 import { useWorkflowErrorsStore } from '@/hooks/useWorkflowErrors';
 import { useWorkflowStore } from '@/hooks/useWorkflow';
 import { useGenerationSettingsStore } from '@/hooks/useGenerationSettings';
 import { useLiveProgressStore } from '@/hooks/useLiveProgress';
 import type { Workflow } from '@/api/types';
+import { useWebSocket } from '../useWebSocket';
+import { extractTextPreviewFromOutput, collectExecutedMediaOutputs } from '../useWebSocket/outputExtraction';
+import { parseBinaryPreviewMessage } from '../useWebSocket/binaryPreview';
 import {
   BACKEND_LOST_NOTICE_MIN_DOWNTIME_MS,
-  extractTextPreviewFromOutput,
-  collectExecutedMediaOutputs,
-  collectDenoVideoCompareOutput,
   getBackendReconnectMessage,
-  parseBinaryPreviewMessage,
   runQueuePollTick,
-  useWebSocket,
-} from '../useWebSocket';
+} from '../useWebSocket/queuePolling';
 
-vi.mock('@/api/client', () => ({
-  clientId: 'test-client',
+const clientIdentity = vi.hoisted(() => ({ current: 'test-client', inUse: false, rotations: 0 }));
+
+vi.mock('@/api/client', async () => ({
+  get clientId() { return clientIdentity.current; },
+  isClientIdInUse: vi.fn(async () => clientIdentity.inUse),
+  rotateClientId: vi.fn(() => {
+    clientIdentity.rotations += 1;
+    clientIdentity.current = `rotated-${clientIdentity.rotations}`;
+    return clientIdentity.current;
+  }),
+  reconnectDelayMs: (await vi.importActual<typeof import('@/api/client/clientIdentity')>('@/api/client/clientIdentity')).reconnectDelayMs,
   connectProgressWebSocket: vi.fn(),
   connectWebSocket: vi.fn(),
   getQueue: vi.fn(),
   getHistory: vi.fn(),
+  // Resolving null is a server without the history-page route: window paging.
+  getHistoryPage: vi.fn().mockResolvedValue(null),
   getHistoryCount: vi.fn().mockResolvedValue(null),
   getQueuePromptMetadata: vi.fn(async () => ({})),
   remapQueuePromptMetadata: vi.fn(async () => undefined),
   // Genuinely-lost jobs in these tests never ran, so they have no backend
   // history; the reconnect reconciliation keeps them flagged.
   promptHasHistory: vi.fn().mockResolvedValue(false),
+  queuePrompt: vi.fn(),
 }));
 
 type ConnectArgs = Parameters<typeof connectWebSocket>;
@@ -139,7 +149,6 @@ describe('backend reconnect notices', () => {
       executingPromptId: 'lost-prompt',
       progress: 42,
       executionStartTime: Date.now() - 10_000,
-      currentNodeStartTime: Date.now() - 5_000,
       isStopping: true,
       infiniteLoop: true,
       infiniteLoopSessionId: 'lost-session',
@@ -200,6 +209,67 @@ describe('backend reconnect notices', () => {
       await callbacks[1].onOpen?.();
     });
   }
+
+  async function renderAndFailHandshake(index: number, inUse: boolean) {
+    clientIdentity.inUse = inUse;
+    await act(async () => {
+      setSocketReadyState(sockets[index], WebSocket.CLOSED);
+      callbacks[index].onClose?.();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+  }
+
+  describe('client id refused or server unreachable', () => {
+    beforeEach(() => {
+      clientIdentity.current = 'test-client';
+      clientIdentity.inUse = false;
+      clientIdentity.rotations = 0;
+    });
+
+    it('takes a new client id at once when another socket holds this one, instead of retrying it', async () => {
+      await act(async () => {
+        root.render(createElement(WebSocketHarness));
+      });
+      expect(mockConnectWebSocket.mock.calls[0][0]).toBe('test-client');
+
+      await renderAndFailHandshake(0, true);
+
+      expect(mockConnectWebSocket).toHaveBeenCalledTimes(2);
+      expect(mockConnectWebSocket.mock.calls[1][0]).toBe('rotated-1');
+    });
+
+    it('keeps its client id and backs off while the handshake keeps failing for another reason', async () => {
+      await act(async () => {
+        root.render(createElement(WebSocketHarness));
+      });
+
+      await renderAndFailHandshake(0, false);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1999); });
+      expect(mockConnectWebSocket).toHaveBeenCalledTimes(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(mockConnectWebSocket).toHaveBeenCalledTimes(2);
+
+      await renderAndFailHandshake(1, false);
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      expect(mockConnectWebSocket).toHaveBeenCalledTimes(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      expect(mockConnectWebSocket).toHaveBeenCalledTimes(3);
+      expect(mockConnectWebSocket.mock.calls.map((call) => call[0])).toEqual(['test-client', 'test-client', 'test-client']);
+    });
+
+    it('starts the backoff over once a connection opens', async () => {
+      await act(async () => {
+        root.render(createElement(WebSocketHarness));
+      });
+      await renderAndFailHandshake(0, false);
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      await act(async () => { await callbacks[1].onOpen?.(); });
+
+      await renderAndFailHandshake(1, false);
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      expect(mockConnectWebSocket).toHaveBeenCalledTimes(3);
+    });
+  });
 
   it('surfaces a backend interruption only after a long outage that lost jobs', async () => {
     seedRecoverableJob('lost-prompt');
@@ -502,8 +572,12 @@ describe('backend reconnect notices', () => {
 });
 
 describe('extractTextPreviewFromOutput', () => {
+  it.each([0, 42, -7])('shows Display Int numeric text %s', value => {
+    expect(extractTextPreviewFromOutput({ text: [value] })).toBe(String(value));
+  });
+
   it('shows no text for a Preview 3D result, which reports its model path', () => {
-    expect(extractTextPreviewFromOutput({ result: ['mobile-0.40-showcase/torus-knot.glb', { zoom: 1 }, null] })).toBeNull();
+    expect(extractTextPreviewFromOutput({ result: ['example-outputs/torus-knot.glb', { zoom: 1 }, null] })).toBeNull();
     expect(extractTextPreviewFromOutput({
       '3d': [{ filename: 'mesh.glb', subfolder: '', type: 'output' }], result: ['mesh.glb'],
     })).toBeNull();
@@ -543,8 +617,6 @@ describe('collectExecutedMediaOutputs', () => {
     // skipped and the reason it was skipped was misdescribed.
     expect(collectExecutedMediaOutputs(null)).toEqual([]);
     expect(collectExecutedMediaOutputs(undefined)).toEqual([]);
-    expect(collectDenoVideoCompareOutput(null)).toBeNull();
-    expect(collectDenoVideoCompareOutput(undefined)).toBeNull();
   });
 
   it('collects video descriptors regardless of the standard bucket a node uses', () => {
@@ -603,31 +675,6 @@ describe('collectExecutedMediaOutputs', () => {
       type: 'output',
       cacheToken: 'prompt-new',
     }]);
-  });
-});
-
-describe('collectDenoVideoCompareOutput', () => {
-  it('normalizes frame sequences and raw PCM metadata for the mobile player', () => {
-    const output = collectDenoVideoCompareOutput({
-      deno_video_compare: [{
-        mode: 'Difference', split_position: 0.4, toggle_image: 'A', swap: true,
-        fps: 30, source_fps: 60, duration: 2, frame_count: 60,
-        subfolder: 'deno_vcmp_abc', have_a: true, have_b: true,
-        files_a: ['a_000000.webp', 'a_000001.webp'],
-        files_b: ['b_000000.webp', 'b_000001.webp'],
-        a_src_w: 1920, a_src_h: 1080, a_count: 60,
-        b_src_w: 1280, b_src_h: 720, b_count: 60,
-        audio_a: { filename: 'a_audio.f32', channels: 2, samples: 96000, sample_rate: 48000 },
-      }],
-    });
-    expect(output?.a[0]).toEqual({
-      filename: 'a_000000.webp', subfolder: 'deno_vcmp_abc', type: 'temp',
-    });
-    expect(output?.video).toMatchObject({
-      mode: 'Difference', splitPosition: 0.4, toggleImage: 'A', swapped: true,
-      fps: 30, sourceFps: 60, duration: 2, frameCount: 60,
-      audioA: { filename: 'a_audio.f32', channels: 2, sample_rate: 48000 },
-    });
   });
 });
 
@@ -736,6 +783,22 @@ describe('parseBinaryPreviewMessage', () => {
     // wrap them in a mislabeled Blob.
     const truncated = bytes.slice(0, 8 + json.length + 2);
     expect(parseBinaryPreviewMessage(truncated.buffer)).toBeNull();
+  });
+
+  it('keeps the metadata a modern envelope names, as stock hands it to b_preview_with_metadata', () => {
+    const json = new TextEncoder().encode(JSON.stringify({
+      image_type: 'image/png', node_id: '7', display_node_id: '8', parent_node_id: '9', real_node_id: '7', prompt_id: 'job-1',
+    }));
+    const bytes = new Uint8Array(8 + json.length + 4);
+    const view = new DataView(bytes.buffer);
+    view.setUint32(0, 4, false);
+    view.setUint32(4, json.length, false);
+    bytes.set(json, 8);
+    bytes.set([0x89, 0x50, 0x4e, 0x47], 8 + json.length);
+    expect(parseBinaryPreviewMessage(bytes.buffer)).toMatchObject({
+      kind: 'image',
+      metadata: { nodeId: '7', displayNodeId: '8', parentNodeId: '9', realNodeId: '7', jobId: 'job-1' },
+    });
   });
 
   it('does not mistake ordinary JPEG payload bytes for a VHS envelope', () => {
@@ -936,6 +999,7 @@ describe('orphaned closed-tab run routing', () => {
       promptToSession: { 'orphan-prompt': 'closed-session' },
       workflow: emptyWorkflow,
       nodeOutputs: {},
+      nodeKjPreviews: {},
       promptOutputs: {},
       isExecuting: false,
       executingNodeId: null,
@@ -972,6 +1036,51 @@ describe('orphaned closed-tab run routing', () => {
     });
   }
 
+  it.each(['active', 'bg'])('keeps SaveImageWebsocket binary frames after completion in %s', async owner => {
+    let seq = 0;
+    const revoke = vi.fn();
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = () => `blob:binary-${++seq}`;
+      static revokeObjectURL = revoke;
+    });
+    const workflow = { ...emptyWorkflow, nodes: [{
+      id: 9, itemKey: 'root/node:9', type: 'SaveImageWebsocket', inputs: [], outputs: [],
+      pos: [0, 0], size: [200, 200], flags: {}, order: 0, mode: 0, properties: {}, widgets_values: [],
+    }] } as Workflow;
+    useWorkflowStore.setState({
+      workflow, expandedNodeIdMap: { '9': 'root/node:9' }, expandedNodePathMap: {},
+      promptToSession: { 'binary-prompt': owner },
+      parkedSessions: owner === 'bg' ? { bg: {
+        workflow, expandedNodeIdMap: { '9': 'root/node:9' }, expandedNodePathMap: {}, pointerByHierarchicalKey: {},
+        promptOutputs: {}, nodeOutputs: {}, latentPreviews: {}, latentPreviewTiles: {},
+      } as never } : {},
+    });
+    await mount();
+    await fire({ type: 'executing', data: { node: '9', prompt_id: 'binary-prompt' } });
+    const bytes = new Uint8Array(12);
+    new DataView(bytes.buffer).setUint32(0, 1, false);
+    new DataView(bytes.buffer).setUint32(4, 1, false);
+    bytes.set([0xff, 0xd8, 0xff, 0xd9], 8);
+    useGenerationSettingsStore.setState({ lowResourceMode: false });
+    await act(async () => { onBinaryMessage?.(bytes.buffer); });
+    const session = () => owner === 'bg' ? useWorkflowStore.getState().parkedSessions.bg : useWorkflowStore.getState();
+    const frame = session().latentPreviews['root/node:9'];
+    expect(frame).toMatch(/^blob:binary-/);
+    const queueFrame = useWorkflowStore.getState().latentPreviewByPrompt['binary-prompt'].url;
+    expect(frame).not.toBe(queueFrame);
+    await fire({ type: 'executing', data: { node: null, prompt_id: 'binary-prompt' } });
+    await fire({ type: 'status', data: { status: { exec_info: { queue_remaining: 0 } } } });
+    expect(session().latentPreviews['root/node:9']).toBe(frame);
+    expect(revoke).not.toHaveBeenCalledWith(frame);
+    useWorkflowStore.getState().clearQueueLatentPreviews();
+    expect(revoke).toHaveBeenCalledWith(queueFrame);
+    expect(revoke).not.toHaveBeenCalledWith(frame);
+    await fire({ type: 'executing', data: { node: '9', prompt_id: 'binary-prompt' } });
+    await act(async () => { onBinaryMessage?.(bytes.buffer); });
+    expect(session().latentPreviews['root/node:9']).not.toBe(frame);
+    expect(revoke).toHaveBeenCalledWith(frame);
+  });
+
   it.each([
     { end: 'finishes', msg: { type: 'executing', data: { node: null, prompt_id: 'bg-prompt' } } },
     { end: 'errors', msg: { type: 'execution_error', data: { prompt_id: 'bg-prompt', node_id: '9', exception_message: 'boom' } } },
@@ -998,6 +1107,50 @@ describe('orphaned closed-tab run routing', () => {
     expect(revoke).toHaveBeenCalledWith('blob:tile');
     // The tab in front keeps its own live preview.
     expect(useWorkflowStore.getState().latentPreviews).toEqual({ 'root/node:3': 'blob:foreground' });
+  });
+
+  it.each(['active', 'parked', 'closed'])('routes KJ step previews to the %s owning session without editing the workflow', async owner => {
+    const workflow = { ...emptyWorkflow, nodes: [{
+      id: 5, itemKey: 'root/node:5', type: 'ModelPreviewOverrideKJ', inputs: [], outputs: [],
+      pos: [0, 0], size: [360, 480], flags: {}, order: 0, mode: 0,
+      properties: { kjPovPanelH: 140 }, widgets_values: [512, 85, true, 1, 12, 'none'],
+    }] } as Workflow;
+    const before = JSON.stringify(workflow);
+    const mapping = { '5': 'root/node:5' };
+    useWorkflowStore.setState({
+      workflow, expandedNodeIdMap: mapping, expandedNodePathMap: {},
+      promptToSession: { kjPrompt: owner },
+      parkedSessions: owner === 'parked' ? { parked: {
+        workflow, expandedNodeIdMap: mapping, expandedNodePathMap: {}, pointerByHierarchicalKey: {},
+      } as never } : {},
+    });
+    await mount();
+    await fire({ type: 'executing', data: { node: '5', prompt_id: 'kjPrompt' } });
+    const preview = () => {
+      const target = owner === 'parked' ? useWorkflowStore.getState().parkedSessions.parked : useWorkflowStore.getState();
+      return (target as unknown as { nodeKjPreviews?: Record<string, unknown> }).nodeKjPreviews?.['root/node:5'];
+    };
+    await fire({ type: 'kj_preview_override', data: { node_id: '5', step: 0, total: 4, sigmas: [1, 0.5, 0] } });
+    await fire({ type: 'kj_preview_override', data: { node_id: '5', step: 1, total: 4, image: 'YQ==', mime: 'image/webp' } });
+    if (owner === 'closed') {
+      expect(preview()).toBeUndefined();
+      return;
+    }
+    expect(preview()).toMatchObject({ total: 4, frames: [{ step: 1, src: 'data:image/webp;base64,YQ==', mime: 'image/webp' }] });
+    await fire({ type: 'kj_preview_override', data: { node_id: '5', step: 3, total: 4, image: 'Yg==', mime: 'video/mp4' } });
+    expect(preview()).toMatchObject({ frames: [
+      { step: 1 }, { step: 3, src: 'data:video/mp4;base64,Yg==' },
+    ] });
+    // An initial sigma schedule starts a fresh sample, even without an image.
+    await fire({ type: 'kj_preview_override', data: { node_id: '5', step: 0, total: 2, sigmas: [1, 0] } });
+    expect(preview()).toMatchObject({ total: 2, frames: [] });
+    await fire({ type: 'kj_preview_override', data: { node_id: '5', step: -1, total: 2, image: 'YQ==' } });
+    expect(preview()).toMatchObject({ frames: [] });
+    useGenerationSettingsStore.setState({ lowResourceMode: true });
+    await fire({ type: 'kj_preview_override', data: { node_id: '5', step: 1, total: 2, image: 'YQ==' } });
+    expect(preview()).toMatchObject({ frames: [] });
+    useGenerationSettingsStore.setState({ lowResourceMode: false });
+    expect(JSON.stringify(workflow)).toBe(before);
   });
 
   it.each(['active', 'parked', 'closed'])('routes binary text to its %s owning session even in low resource mode', async owner => {
@@ -1489,6 +1642,264 @@ describe('orphaned closed-tab run routing', () => {
     expect(useWorkflowStore.getState().latentPreviews).toEqual({});
     expect(useWorkflowStore.getState().latentPreviewByPrompt['p-parked']?.url)
       .toMatch(/^blob:parked-/);
+  });
+
+  it('resolves a reconnect frame without a prompt id from the queue before marking any tab executing', async () => {
+    useWorkflowStore.setState({
+      sessions: [{ id: 'active' }, { id: 'bg' }],
+      activeSessionId: 'active',
+      promptToSession: { 'bg-prompt': 'bg' },
+      parkedSessions: { bg: {
+        workflow: emptyWorkflow, expandedNodeIdMap: {}, expandedNodePathMap: {}, pointerByHierarchicalKey: {},
+        promptOutputs: {}, nodeOutputs: {},
+      } as never },
+    });
+    await mount();
+    // Ownership unknown: nothing is marked.
+    useQueueStore.setState({ running: [], pending: [], completing: [] });
+    await fire({ type: 'executing', data: { node: '5' } as never });
+    expect(useWorkflowStore.getState().isExecuting).toBe(false);
+    expect(useWorkflowStore.getState().parkedSessions.bg.isExecuting).toBeFalsy();
+    // The queue names the owner: the background tab, not the one on screen.
+    useQueueStore.setState({ running: [{ number: 1, prompt_id: 'bg-prompt', prompt: {}, extra: {}, outputs_to_execute: [] } as never], pending: [], completing: [] });
+    await fire({ type: 'executing', data: { node: '5' } as never });
+    expect(useWorkflowStore.getState().isExecuting).toBe(false);
+    expect(useWorkflowStore.getState().executingPromptId).toBeNull();
+    expect(useWorkflowStore.getState().parkedSessions.bg.executingPromptId).toBe('bg-prompt');
+  });
+
+  it('holds the first reconnect node frame until the refreshed queue names its owner', async () => {
+    // Tab A's run ended while the socket was down and a queued run from tab B
+    // started. The cached queue still lists A's prompt as running.
+    useWorkflowStore.setState({
+      sessions: [{ id: 'a' }, { id: 'b' }],
+      activeSessionId: 'a',
+      promptToSession: { 'a-prompt': 'a', 'b-prompt': 'b' },
+      parkedSessions: { b: {
+        workflow: emptyWorkflow, expandedNodeIdMap: {}, expandedNodePathMap: {}, pointerByHierarchicalKey: {},
+        promptOutputs: {}, nodeOutputs: {},
+      } as never },
+    });
+    await mount();
+    useWorkflowStore.setState({ isExecuting: true, executingPromptId: 'a-prompt' });
+    useQueueStore.setState({ running: [{ number: 1, prompt_id: 'a-prompt', prompt: {}, extra: {}, outputs_to_execute: [] } as never], pending: [], completing: [] });
+    let resolveQueue: (value: { queue_running: unknown[][]; queue_pending: unknown[] }) => void = () => {};
+    mockGetQueue.mockReturnValueOnce(new Promise((resolve) => { resolveQueue = resolve as typeof resolveQueue; }) as never);
+
+    let opened: Promise<void> | undefined;
+    await act(async () => { opened = Promise.resolve(callbacks[0].onOpen?.()); await Promise.resolve(); });
+    await fire({ type: 'executing', data: { node: '5' } as never });
+    // Nothing is assigned from the stale cache while the refresh is pending.
+    expect(useWorkflowStore.getState().executingPromptId).toBe('a-prompt');
+    expect(useWorkflowStore.getState().parkedSessions.b.executingNodePath).toBeFalsy();
+
+    await act(async () => {
+      resolveQueue({ queue_running: [[2, 'b-prompt', {}, {}, ['5']]], queue_pending: [] });
+      await opened;
+    });
+    const state = useWorkflowStore.getState();
+    expect(state.isExecuting).toBe(false);
+    expect(state.executingPromptId).toBeNull();
+    expect(state.parkedSessions.b.executingPromptId).toBe('b-prompt');
+    expect(state.parkedSessions.b.executingNodePath).toBe('5');
+  });
+
+  describe('reconnect reconciliation', () => {
+    const runningItem = (number: number, promptId: string) =>
+      [number, promptId, {}, {}, ['5']] as unknown[];
+    const parkedTab = {
+      workflow: emptyWorkflow, expandedNodeIdMap: {}, expandedNodePathMap: {}, pointerByHierarchicalKey: {},
+      promptOutputs: {}, nodeOutputs: {},
+    } as never;
+    const openSocket = async (index = callbacks.length - 1) => {
+      let opened: Promise<void> | undefined;
+      await act(async () => { opened = Promise.resolve(callbacks[index].onOpen?.()); await Promise.resolve(); });
+      return { settled: opened as Promise<void> };
+    };
+
+    it('keeps the tab\'s own next run when it started while disconnected', async () => {
+      useWorkflowStore.setState({
+        sessions: [{ id: 'a' }],
+        activeSessionId: 'a',
+        promptToSession: { a1: 'a', a2: 'a' },
+      });
+      await mount();
+      useWorkflowStore.setState({ isExecuting: true, executingPromptId: 'a1' });
+      mockGetQueue.mockResolvedValueOnce({ queue_running: [runningItem(2, 'a2')], queue_pending: [] } as never);
+      await act(async () => { await callbacks[0].onOpen?.(); });
+      const state = useWorkflowStore.getState();
+      expect(state.isExecuting).toBe(true);
+      expect(state.executingPromptId).toBe('a2');
+    });
+
+    it('still clears a tab whose run ended while another tab\'s run is live', async () => {
+      useWorkflowStore.setState({
+        sessions: [{ id: 'a' }, { id: 'b' }],
+        activeSessionId: 'a',
+        promptToSession: { a1: 'a', b1: 'b' },
+        parkedSessions: { b: parkedTab },
+      });
+      await mount();
+      useWorkflowStore.setState({ isExecuting: true, executingPromptId: 'a1' });
+      mockGetQueue.mockResolvedValueOnce({ queue_running: [runningItem(2, 'b1')], queue_pending: [] } as never);
+      await act(async () => { await callbacks[0].onOpen?.(); });
+      const state = useWorkflowStore.getState();
+      expect(state.isExecuting).toBe(false);
+      expect(state.executingPromptId).toBeNull();
+      expect(state.parkedSessions.b.executingPromptId).toBe('b1');
+    });
+
+    it('does not apply the held node frame to the stale cache when the queue read fails', async () => {
+      useWorkflowStore.setState({
+        sessions: [{ id: 'a' }, { id: 'b' }],
+        activeSessionId: 'a',
+        promptToSession: { 'a-prompt': 'a', 'b-prompt': 'b' },
+        parkedSessions: { b: parkedTab },
+      });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+      await mount();
+      useWorkflowStore.setState({ isExecuting: true, executingPromptId: 'a-prompt', executingNodePath: null });
+      useQueueStore.setState({ running: [{ number: 1, prompt_id: 'a-prompt', prompt: {}, extra: {}, outputs_to_execute: [] } as never], pending: [], completing: [] });
+      mockGetQueue.mockRejectedValueOnce(new Error('offline'));
+      const opened = (await openSocket(0)).settled;
+      await fire({ type: 'executing', data: { node: '5' } as never });
+      await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+      expect(useWorkflowStore.getState().executingNodePath).toBeNull();
+
+      // The poll interval also reads the queue, so the answer must persist.
+      mockGetQueue.mockResolvedValue({ queue_running: [runningItem(2, 'b-prompt')], queue_pending: [] } as never);
+      await vi.advanceTimersByTimeAsync(2100);
+      await opened;
+      const state = useWorkflowStore.getState();
+      expect(state.executingPromptId).toBeNull();
+      expect(state.parkedSessions.b.executingPromptId).toBe('b-prompt');
+      expect(state.parkedSessions.b.executingNodePath).toBe('5');
+    });
+
+    it('resolves the held node frame before the history read finishes', async () => {
+      useWorkflowStore.setState({
+        sessions: [{ id: 'a' }, { id: 'b' }],
+        activeSessionId: 'a',
+        promptToSession: { 'a-prompt': 'a', 'b-prompt': 'b' },
+        parkedSessions: { b: parkedTab },
+      });
+      await mount();
+      let releaseHistory: (value: Record<string, never>) => void = () => {};
+      mockGetHistory.mockReturnValueOnce(new Promise((resolve) => { releaseHistory = resolve as never; }) as never);
+      mockGetQueue.mockResolvedValueOnce({ queue_running: [runningItem(1, 'a-prompt')], queue_pending: [] } as never);
+      const opened = (await openSocket(0)).settled;
+      await fire({ type: 'executing', data: { node: '5' } as never });
+      await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+      // History still pending; the node is already on its owner.
+      expect(useWorkflowStore.getState().executingPromptId).toBe('a-prompt');
+      expect(useWorkflowStore.getState().executingNodePath).toBe('5');
+      // The next tab's run begins and is identified before history lands.
+      await fire({ type: 'progress', data: { value: 7, max: 10, node: '9', prompt_id: 'b-prompt' } as never });
+      await act(async () => { releaseHistory({}); await opened; });
+      const parked = useWorkflowStore.getState().parkedSessions.b;
+      expect(parked.executingPromptId).toBe('b-prompt');
+      expect(parked.progress).toBe(70);
+    });
+
+    it('preserves a newer identified run when an older queue snapshot lands', async () => {
+      useWorkflowStore.setState({
+        sessions: [{ id: 'a' }, { id: 'b' }], activeSessionId: 'a',
+        promptToSession: { 'a-prompt': 'a', 'b-prompt': 'b' },
+        parkedSessions: { b: parkedTab },
+      });
+      await act(async () => { root.render(createElement(WebSocketHarness)); });
+      let releaseQueue!: (value: unknown) => void;
+      mockGetQueue.mockReturnValueOnce(new Promise((resolve) => { releaseQueue = resolve; }) as never);
+      const { settled } = await openSocket(0);
+      await fire({ type: 'executing', data: { node: '5' } });
+      await fire({ type: 'executing', data: { node: null, prompt_id: 'a-prompt' } });
+      await fire({ type: 'progress', data: { value: 7, max: 10, node: '9', prompt_id: 'b-prompt' } });
+      expect(useWorkflowStore.getState().parkedSessions.b.progress).toBe(70);
+      await act(async () => {
+        releaseQueue({ queue_running: [runningItem(1, 'a-prompt')], queue_pending: [runningItem(2, 'b-prompt')] });
+        await settled;
+      });
+      expect(useWorkflowStore.getState()).toMatchObject({
+        executingPromptId: null,
+        parkedSessions: { b: { executingPromptId: 'b-prompt', progress: 70 } },
+      });
+    });
+
+    it('does not submit the same lost job from both reconnect continuations', async () => {
+      vi.useFakeTimers();
+      const autoRestore = useGenerationSettingsStore.getState().autoRestoreLostQueueJobs;
+      const historyProbe = vi.mocked(promptHasHistory);
+      const queuePost = vi.mocked(queuePrompt);
+      let releaseFirstProbe!: (present: boolean) => void;
+      const firstProbe = new Promise<boolean>((resolve) => { releaseFirstProbe = resolve; });
+      let finishPosts!: (result: { prompt_id: string }) => void;
+      const posts = new Promise<{ prompt_id: string }>((resolve) => { finishPosts = resolve; });
+      let first!: Promise<void>;
+      let second!: Promise<void>;
+      try {
+        await act(async () => { root.render(createElement(WebSocketHarness)); });
+        useGenerationSettingsStore.setState({ autoRestoreLostQueueJobs: true });
+        useQueueStore.getState().recordQueuedPrompt('lost', { prompt: {}, client_id: 'test-client' });
+        historyProbe.mockClear();
+        historyProbe.mockReturnValueOnce(firstProbe);
+        queuePost.mockReturnValue(posts as never);
+        first = (await openSocket(0)).settled;
+        expect(historyProbe).toHaveBeenCalledTimes(1);
+        await act(async () => {
+          setSocketReadyState(sockets[0], WebSocket.CLOSED);
+          callbacks[0].onClose?.();
+          await vi.advanceTimersByTimeAsync(5000);
+        });
+        expect(callbacks).toHaveLength(2);
+        second = (await openSocket(1)).settled;
+        expect(queuePost).toHaveBeenCalledTimes(1);
+        await act(async () => { releaseFirstProbe(false); });
+        expect(queuePost).toHaveBeenCalledTimes(1);
+      } finally {
+        finishPosts({ prompt_id: 'restored' });
+        await act(async () => { await Promise.all([first, second]); });
+        useGenerationSettingsStore.setState({ autoRestoreLostQueueJobs: autoRestore });
+        queuePost.mockReset();
+      }
+    });
+
+    it('drops the held node frame once an identified frame arrives', async () => {
+      useWorkflowStore.setState({
+        sessions: [{ id: 'a' }, { id: 'b' }],
+        activeSessionId: 'a',
+        promptToSession: { 'a-prompt': 'a', 'b-prompt': 'b' },
+        parkedSessions: { b: parkedTab },
+      });
+      await mount();
+      let resolveQueue: (value: unknown) => void = () => {};
+      mockGetQueue.mockReturnValueOnce(new Promise((resolve) => { resolveQueue = resolve; }) as never);
+      const opened = (await openSocket(0)).settled;
+      await fire({ type: 'executing', data: { node: '5' } as never });
+      await fire({ type: 'executing', data: { node: '9', prompt_id: 'b-prompt' } });
+      await act(async () => {
+        resolveQueue({ queue_running: [runningItem(2, 'b-prompt')], queue_pending: [] });
+        await opened;
+      });
+      expect(useWorkflowStore.getState().parkedSessions.b.executingNodePath).toBe('9');
+    });
+
+    it('ignores a superseded socket\'s sync when a newer socket has opened', async () => {
+      await mount();
+      let releaseQueue: (value: unknown) => void = () => {};
+      mockGetQueue.mockReturnValueOnce(new Promise((resolve) => { releaseQueue = resolve; }) as never);
+      mockGetHistory.mockClear();
+      const firstOpen = (await openSocket(0)).settled;
+      // The first socket drops and a second one opens before the read lands.
+      await act(async () => { callbacks[0].onClose?.(); });
+      callbacks.push({ ...callbacks[0] });
+      const secondOpen = (await openSocket(callbacks.length - 1)).settled;
+      await act(async () => {
+        releaseQueue({ queue_running: [], queue_pending: [] });
+        await Promise.all([firstOpen, secondOpen]);
+      });
+      // Only the current connection finishes its sync.
+      expect(mockGetHistory).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('does not raise the global error banner for an orphaned prompt', async () => {

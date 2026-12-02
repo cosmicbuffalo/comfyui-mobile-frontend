@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
+import { persistedWritesSuspended } from '@/utils/idbStorage';
 import type { StateStorage } from 'zustand/middleware';
 
 /**
@@ -17,6 +18,17 @@ export type AutoHideMinutes = number | null;
 export const AUTO_HIDE_MINUTE_CHOICES = [0, 5, 10, 20, 30, 60, 90] as const;
 export const DEFAULT_AUTO_HIDE_MINUTES = 5;
 
+/** How often the idle wait is checked while the app is on screen. */
+export const IDLE_POLL_MS = 30_000;
+
+/**
+ * A gap this long since the page was last seen running means it was suspended,
+ * i.e. away. The iOS app's web view can be frozen in the background without
+ * the page being told it left, or only being told once it is back, so the
+ * visibility events alone measure that absence as nothing.
+ */
+const SUSPENDED_GAP_MS = 3 * IDLE_POLL_MS;
+
 interface ShowHiddenState {
   showHidden: boolean;
   autoHideMinutes: AutoHideMinutes;
@@ -27,6 +39,8 @@ interface ShowHiddenState {
    * this visit, and a cold start is settled by `backgroundedAt` instead.
    */
   lastActiveAt: number | null;
+  /** Last moment the page was known to be running on screen. */
+  seenAt: number | null;
   setShowHidden: (showHidden: boolean) => void;
   toggleShowHidden: () => void;
   setAutoHideMinutes: (minutes: AutoHideMinutes) => void;
@@ -81,6 +95,7 @@ function quotaSafeLocalStorage(): StateStorage {
   return {
     getItem: (name) => storage.getItem(name),
     setItem: (name, value) => {
+      if (persistedWritesSuspended()) return;
       try {
         storage.setItem(name, value);
       } catch {
@@ -102,6 +117,7 @@ export const useShowHiddenStore = create<ShowHiddenState>()(
       autoHideMinutes: DEFAULT_AUTO_HIDE_MINUTES,
       backgroundedAt: null,
       lastActiveAt: null,
+      seenAt: null,
       // Turning the switch on IS activity, and it has to count as some: the
       // capture listener saw the toggling tap while the switch was still off
       // and ignored it, so without a seed the idle check reads null forever
@@ -110,15 +126,17 @@ export const useShowHiddenStore = create<ShowHiddenState>()(
         showHidden,
         backgroundedAt: null,
         lastActiveAt: showHidden ? Date.now() : null,
+        seenAt: showHidden ? Date.now() : null,
       }),
       toggleShowHidden: () => set((state) => ({
         showHidden: !state.showHidden,
         backgroundedAt: null,
         lastActiveAt: state.showHidden ? null : Date.now(),
+        seenAt: state.showHidden ? null : Date.now(),
       })),
       setAutoHideMinutes: (autoHideMinutes) => set({ autoHideMinutes }),
       noteBackgrounded: (at) => {
-        const { showHidden, autoHideMinutes, backgroundedAt } = get();
+        const { showHidden, autoHideMinutes, backgroundedAt, seenAt } = get();
         if (!showHidden || autoHideMinutes === null) return false;
         // iOS fires both visibilitychange and pagehide on the way out, and a
         // second report is the same absence continuing — overwriting the mark
@@ -128,17 +146,25 @@ export const useShowHiddenStore = create<ShowHiddenState>()(
         // rather than on the way back: the app switcher shows a card of the
         // page as it was left, and that card would still be showing the files.
         if (autoHideMinutes === 0) {
-          set({ showHidden: false, backgroundedAt: null });
+          set({ showHidden: false, backgroundedAt: null, seenAt: null });
           return true;
         }
-        set({ backgroundedAt: at });
+        // Told only on the way back: the absence began when the page was last seen.
+        set({ backgroundedAt: seenAt !== null && at - seenAt > SUSPENDED_GAP_MS ? seenAt : at });
         return false;
       },
       noteForegrounded: (at) => {
-        const { showHidden, autoHideMinutes, backgroundedAt } = get();
-        if (backgroundedAt === null) return false;
+        const { showHidden, autoHideMinutes, seenAt } = get();
         if (!showHidden || autoHideMinutes === null) {
-          set({ backgroundedAt: null });
+          // Only a stored mark needs clearing; deriving one from a stale
+          // `seenAt` here would write the store on every touch.
+          if (get().backgroundedAt !== null) set({ backgroundedAt: null });
+          return false;
+        }
+        const backgroundedAt = get().backgroundedAt
+          ?? (seenAt !== null && at - seenAt > SUSPENDED_GAP_MS ? seenAt : null);
+        if (backgroundedAt === null) {
+          set({ seenAt: at });
           return false;
         }
         // A clock that went backwards (a device time change, a resumed
@@ -150,6 +176,7 @@ export const useShowHiddenStore = create<ShowHiddenState>()(
           showHidden: expired ? false : showHidden,
           backgroundedAt: null,
           lastActiveAt: at,
+          seenAt: expired ? null : at,
         });
         return expired;
       },
@@ -158,6 +185,9 @@ export const useShowHiddenStore = create<ShowHiddenState>()(
         set({ lastActiveAt: at });
       },
       noteIdleCheck: (at) => {
+        // A missed departure is settled first, so the tick after a silent
+        // suspension judges the time away rather than the time idle.
+        if (get().noteForegrounded(at)) return true;
         const { showHidden, autoHideMinutes, lastActiveAt, backgroundedAt } = get();
         // Zero means "as soon as I leave the app", and there is no leaving to
         // detect while it is on screen — applying it to idleness would clear
@@ -171,7 +201,7 @@ export const useShowHiddenStore = create<ShowHiddenState>()(
           return false;
         }
         if (idle < autoHideMinutes * 60_000) return false;
-        set({ showHidden: false, lastActiveAt: null });
+        set({ showHidden: false, lastActiveAt: null, seenAt: null });
         return true;
       },
     }),
@@ -184,6 +214,7 @@ export const useShowHiddenStore = create<ShowHiddenState>()(
         // Persisted so a cold start is judged the same way a return from the
         // background is: the app being closed IS time spent away.
         backgroundedAt: state.backgroundedAt,
+        seenAt: state.seenAt,
       }),
     },
   ),

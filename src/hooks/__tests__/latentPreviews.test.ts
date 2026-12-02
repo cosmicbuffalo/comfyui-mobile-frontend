@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { useWorkflowStore } from '../useWorkflow';
+import type { Workflow, WorkflowNode } from '@/api/types';
 
 // Mock URL.revokeObjectURL since jsdom doesn't support blob URLs
 const revokeObjectURL = vi.fn();
@@ -7,7 +8,7 @@ vi.stubGlobal('URL', { ...globalThis.URL, revokeObjectURL });
 
 beforeEach(() => {
   revokeObjectURL.mockClear();
-  useWorkflowStore.setState({ latentPreviews: {}, latentPreviewByPrompt: {} });
+  useWorkflowStore.setState({ workflow: null, activeSessionId: 'active', parkedSessions: {}, nodeOutputs: {}, latentPreviews: {}, latentPreviewTiles: {}, latentPreviewByPrompt: {} });
 });
 
 describe('setLatentPreview', () => {
@@ -60,6 +61,34 @@ describe('clearAllLatentPreviews', () => {
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:url-2');
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:url-3');
     expect(useWorkflowStore.getState().latentPreviews).toEqual({});
+  });
+
+  it('retains only a binary-only output frame at completion, then releases it on an explicit reset', () => {
+    const nodes = ['SaveImageWebsocket', 'KSampler', 'SaveImageWebsocket'].map((type, i) => ({
+      id: i + 1, itemKey: `root/node:${i + 1}`, type,
+    } as WorkflowNode));
+    useWorkflowStore.setState({
+      workflow: { nodes } as Workflow,
+      nodeOutputs: { '3': [{ filename: 'output.png', subfolder: '', type: 'output' }] },
+      latentPreviews: { 'root/node:1': 'blob:binary', 'root/node:2': 'blob:sampler', 'root/node:3': 'blob:has-output' },
+    });
+    useWorkflowStore.getState().clearAllLatentPreviews(undefined, true);
+    expect(useWorkflowStore.getState().latentPreviews).toEqual({ 'root/node:1': 'blob:binary' });
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:sampler');
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:has-output');
+    expect(revokeObjectURL).not.toHaveBeenCalledWith('blob:binary');
+    useWorkflowStore.getState().clearAllLatentPreviews();
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:binary');
+    expect(useWorkflowStore.getState().latentPreviews).toEqual({});
+  });
+
+  it('does not let a closed session clear or write the foreground preview', () => {
+    useWorkflowStore.getState().setLatentPreview('blob:active', 'root/node:1');
+    useWorkflowStore.getState().clearAllLatentPreviews('closed', true);
+    useWorkflowStore.getState().setLatentPreview('blob:orphan', 'root/node:1', 'closed');
+    expect(useWorkflowStore.getState().latentPreviews).toEqual({ 'root/node:1': 'blob:active' });
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:orphan');
+    expect(revokeObjectURL).not.toHaveBeenCalledWith('blob:active');
   });
 
   it('does nothing when there are no previews', () => {

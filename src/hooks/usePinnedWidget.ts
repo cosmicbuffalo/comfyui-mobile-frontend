@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
+import { accountLocalStorage } from '@/utils/accountLocalStorage';
 import type { Workflow } from '@/api/types';
 
 export interface PinnedWidget {
@@ -136,7 +137,7 @@ export const usePinnedWidgetStore = create<PinnedWidgetState>()(
     }),
     {
       name: 'pinned-widget-storage',
-      storage: createJSONStorage(() => localStorage),
+      storage: createJSONStorage(accountLocalStorage),
       partialize: (state) => ({
         pinnedWidgets: state.pinnedWidgets,
         pinnedWidget: state.pinnedWidget,

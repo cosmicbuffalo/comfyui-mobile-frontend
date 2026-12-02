@@ -4,7 +4,11 @@ import type { FeedbackIssueStatus } from '@/utils/feedbackApi';
 import { hasUnseenActivity, isFollowExpired, useFeedbackFollowsStore } from '../useFeedbackFollows';
 
 const DAY = 24 * 60 * 60_000;
-const T0 = Date.parse('2026-10-01T00:00:00Z');
+// Yesterday, not a calendar date. The refresh tests below run against the
+// real clock, and a follow expires after 90 quiet days: a fixed date turns
+// them red by itself once it is 90 days old. The pure-function tests pass
+// their own `now` relative to T0, so they do not care what T0 is.
+const T0 = Date.now() - DAY;
 
 function follow(overrides: Partial<FeedbackFollow> = {}): FeedbackFollow {
   return { number: 7, title: 't', canReply: true, followedAt: T0, seenAt: T0, ...overrides };

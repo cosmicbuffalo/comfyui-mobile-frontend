@@ -1,4 +1,4 @@
-import { act, useRef, useState } from 'react';
+import { act, Profiler, useRef, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useDismissOnOutsideClick } from '@/hooks/useDismissOnOutsideClick';
@@ -17,6 +17,14 @@ function Harness({ onDismiss }: { onDismiss: () => void }) {
       <div data-testid="elsewhere">elsewhere</div>
     </>
   );
+}
+
+function ClosedHarness({ onDismiss }: { onDismiss: () => void }) {
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  useDismissOnOutsideClick({ open, onDismiss, triggerRef, contentRef });
+  return <button type="button" ref={triggerRef} onClick={() => setOpen(true)}>trigger</button>;
 }
 
 describe('useDismissOnOutsideClick', () => {
@@ -209,5 +217,33 @@ describe('a menu belongs to the panel it was opened on', () => {
     });
 
     expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not re-render a closed menu when the panel changes, and still dismisses once opened', async () => {
+    useNavigationStore.getState().setCurrentPanel('workflow');
+    const onDismiss = vi.fn();
+    const onRender = vi.fn();
+    await act(async () => {
+      root.render(<Profiler id="menu" onRender={onRender}><ClosedHarness onDismiss={onDismiss} /></Profiler>);
+    });
+    onRender.mockClear();
+    await act(async () => {
+      useNavigationStore.getState().setCurrentPanel('queue');
+    });
+    await act(async () => {
+      useNavigationStore.getState().setCurrentPanel('workflow');
+    });
+    expect(onRender).not.toHaveBeenCalled();
+
+    await act(async () => {
+      container.querySelector('button')?.click();
+    });
+    await act(async () => {
+      useNavigationStore.getState().setCurrentPanel('outputs');
+    });
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      useNavigationStore.getState().setCurrentPanel('workflow');
+    });
   });
 });

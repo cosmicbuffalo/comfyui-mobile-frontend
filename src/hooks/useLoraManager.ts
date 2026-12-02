@@ -14,7 +14,6 @@ import {
 } from "@/utils/canonicalWorkflowOps";
 import type { ScopeFrame } from "@/utils/canonicalWorkflowOps";
 import {
-  applyLoraValuesToText,
   extractLoraList,
   findLoraListIndex,
   isLoraChainProviderNodeType,
@@ -25,6 +24,7 @@ import {
   isLoraTextLoaderNodeType,
   mergeLoras,
 } from "@/utils/loraManager";
+import { applyLoraValuesToText } from "@/utils/loraSyntax";
 import {
   buildTriggerWordListFromMessage,
   extractTriggerWordList,
@@ -96,14 +96,6 @@ function updateScopedNodeWidgets(
     () => useWorkflowStore.setState({ workflow: nextWorkflow }),
     'Edit LoRAs',
   );
-}
-
-function updateScopedNodeWidget(
-  scoped: ScopedNode,
-  index: number,
-  value: unknown,
-): void {
-  updateScopedNodeWidgets(scoped, { [index]: value });
 }
 
 function resolveNodeTypeKey(nodeTypes: NodeTypes | null, nodeType: string): string | null {
@@ -604,7 +596,7 @@ export const useLoraManagerStore = create<LoraManagerState>((set, get) => {
       }
 
       if (!Array.isArray(node.widgets_values)) {
-        updateScopedNodeWidget(scoped, 0, nextValue);
+        updateScopedNodeWidgets(scoped, { 0: nextValue });
         return;
       }
 
@@ -642,14 +634,7 @@ export const useLoraManagerStore = create<LoraManagerState>((set, get) => {
         }
 
         if (textIndex !== null && listValue) {
-          const currentText =
-            typeof node.widgets_values[textIndex] === "string"
-              ? (node.widgets_values[textIndex] as string)
-              : "";
-          updates[textIndex] = applyLoraValuesToText(
-            currentText,
-            listValue as Array<{ name: string; strength: number | string }>,
-          );
+          updates[textIndex] = applyLoraValuesToText(node.widgets_values[textIndex], listValue);
         }
 
         if (Object.keys(updates).length > 0) {
@@ -660,7 +645,7 @@ export const useLoraManagerStore = create<LoraManagerState>((set, get) => {
       }
 
       if (index !== null) {
-        updateScopedNodeWidget(scoped, index, nextValue);
+        updateScopedNodeWidgets(scoped, { [index]: nextValue });
         if (
           isLoraManagerNode &&
           (widgetName === "cycler_config" || widgetName === "randomizer_config")

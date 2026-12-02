@@ -1,22 +1,25 @@
+import { resetDisconnectedPrimitiveNumber, updateWiredNumberConnection, syncWiredNumberValues } from '@/utils/wiredNumbers';
 import type {NodeTypes, Workflow, WorkflowGroup, WorkflowInput, WorkflowLink, WorkflowNode, WorkflowSubgraphLink} from "@/api/types";
+import { matchTypeTemplate } from '@/utils/matchType';
+import { getActiveNodeInputDefinitions } from '@/utils/workflowInputs/dynamicComboRebuild';
+import { withBranchConnectionEdits } from '@/utils/branchNode';
 import {runUndoTransaction} from "@/utils/undoTransaction";
 import {closeAnyRowMenu} from "@/hooks/useRowMenuStore";
 import {useConnectionSectionFoldsStore} from "@/hooks/useConnectionSectionFolds";
 import {useParameterSectionFoldsStore} from "@/hooks/useParameterSectionFolds";
 import {useWorkflowClipboardStore, type WorkflowClipboardPayload} from "@/hooks/useWorkflowClipboard";
-import {applyClipboardPaste, buildGroupClipboardPayload, buildNodeClipboardPayload, buildMultiNodeClipboardPayload, collectGroupMoveSelection, placeGroupsIntoGroup, placePastedNodesIntoGroup} from "@/utils/workflowClipboard";
+import {applyClipboardPaste, type PasteResult, buildGroupClipboardPayload, buildNodeClipboardPayload, buildMultiNodeClipboardPayload, collectGroupMoveSelection, placeGroupsIntoGroup, placePastedNodesIntoGroup} from "@/utils/workflowClipboard";
 import {isComboType, buildDefaultConnectionInputs, buildDefaultWidgetValues} from "@/utils/workflowInputs";
+import { nativeNewNode } from "@/utils/workflowInputs/nativeNewNode";
 import {growAutogrowNode} from '@/utils/workflowInputs/dynamicComboRebuild';
-import {collectMoveIntoSubgraphTargets} from "@/utils/moveIntoSubgraphTargets";
+import { growSwitchSockets } from "@/utils/dynamicSwitchSockets";
+import {collectMoveIntoSubgraphTargets, subgraphTypesAddableIn} from "@/utils/moveIntoSubgraphTargets";
 import {nodeTypeStripsSeedControl} from "@/utils/seedUtils";
-import {areTypesCompatible} from "@/utils/connectionUtils";
+import {areTypesCompatible, commonSlotType} from "@/utils/connectionUtils";
 import {type ItemRef, type MobileLayout, type ContainerId, makeLocationPointer, parseLocationPointer, collectScopedMembership, scopedNodeKey, findItemInLayout, findTopmostMatchingItemInLayout, moveItemInLayout, removeNodeFromLayout, addNodeToLayout, placeLayoutItemAfter, placeLayoutItemBefore} from "@/utils/mobileLayout";
 import {clampPositionToGroup, getBottomPlacement, getBottomPlacementForScope, getPositionNearNode} from "@/utils/nodePositioning";
-import {resolveCurrentScope, resolveScopeForHierarchicalKey, resolveNodeByHierarchicalKey, getLinkId, getLinkOriginId, getLinkOriginSlot, getLinkTargetId, getLinkTargetSlot, getLinkType, isSubgraphPlaceholder, makeScopeLink, maxNodeIdAcrossScopes, updateNodeInScope, type ScopeContext} from "@/utils/canonicalWorkflowOps";
+import { resolveCurrentScope, resolveScopeForHierarchicalKey, resolveNodeByHierarchicalKey, getLinkId, getLinkOriginId, getLinkOriginSlot, getLinkTargetId, getLinkTargetSlot, getLinkType, makeScopeLink, maxNodeIdAcrossScopes, updateNodeInScope, findSubgraph, scopeGroups, scopeNodes } from "@/utils/canonicalWorkflowOps";
 import {collapseSetGetNodes as collapseSetGetNodesPure} from "@/utils/collapseSetGetNodes";
-import {getPrimitiveInlineValue} from "@/utils/workflowInputs/widgetSlots";
-import {getWidgetIndexForInput} from "@/utils/seedUtils";
-import {getPlaceholderWidgetIndexForInput} from "@/utils/widgetDefinitions";
 import {duplicateWorkflowNode} from "@/utils/duplicateNode";
 import {type ContainerIdentity, type HierarchicalKey, annotateWorkflowWithHierarchicalKeys, buildScopeStackForSubgraphTrail, collectBypassGroupTargetNodes, collectNodeHierarchicalKeys, collectNodeStateKeys, layoutRecordFromPointerRecord, normalizeMobileLayoutGroupKeys, reconcilePointerRegistry, resolveContainerIdentityFromHierarchicalKey, resolveNodeIdentityFromHierarchicalKey} from "@/utils/workflowHierarchy";
 import {findScopeTrailForPlaceholder} from "@/utils/subgraphInstanceNavigation";
@@ -27,80 +30,26 @@ import {harvestSiblingInstanceValues} from "@/utils/harvestSiblingInstanceValues
 import {popNodeOutOfSubgraph} from "@/utils/popNodeOutOfSubgraph";
 import {normalizeSubgraphPlaceholders} from "@/utils/normalizeSubgraphPlaceholders";
 import {boundaryWidgetNames, reconcileInstanceWidgetValues} from "@/utils/instanceWidgetValues";
-import {pruneOrphanedBoundarySlots} from "@/utils/pruneOrphanedBoundarySlots";
+import {demoteOrphanedBoundarySlots} from "@/utils/pruneOrphanedBoundarySlots";
+import {applyPrimitiveToGraph} from "@/utils/primitiveWriteThrough";
 import {themeColors} from "@/theme/colors";
 import {computeTidyWorkflowGeometry} from "@/utils/tidyLayout";
 import {buildLayoutForWorkflow} from "./layoutOps";
+import {noteNodeAdded} from "@/domHost/bridge";
 import type {WorkflowGet, WorkflowSet, WorkflowState} from "./state";
 
 let editContainerLabelRequestId = 0;
 
-interface WidgetWriteBack {
-  widgetIndex: number;
-  widgetName: string | undefined;
-  value: unknown;
-}
+// Comfy.SaveImageExtraOutput gives every other node type a `Node name for S&R`
+// property in onNodeCreated; these keep their filename_prefix replacement instead.
+const STOCK_SAVE_NODE_TYPES = new Set([
+  'SaveImage', 'SaveImageAdvanced', 'SaveSVGNode', 'SaveVideo', 'SaveAnimatedWEBP', 'SaveWEBM', 'SaveAudio',
+  'SaveAudioMP3', 'SaveAudioOpus', 'SaveAudioAdvanced', 'SaveGLB', 'Save3DAdvanced', 'SaveGaussianSplat',
+  'SavePointCloud', 'SaveAnimatedPNG', 'CLIPSave', 'VAESave', 'ModelSave', 'LoraSave', 'SaveLatent',
+]);
 
-// Removing a primitive node's feed (delete or disconnect) un-hides the target's
-// widget control, which would otherwise resurface whatever stale value sat in
-// widgets_values from before the connection. Collect the primitive's current
-// value for every widget-backed input the given links feed, so the caller can
-// bake it in during the same state update. Boundary sentinels, pure connection
-// slots, and slots the caller re-feeds (bridges) are excluded via the inputs.
-function collectPrimitiveWriteBacks(
-  workflow: Workflow,
-  scope: ScopeContext,
-  nodeTypes: WorkflowState["nodeTypes"],
-  sourceNode: WorkflowNode,
-  links: Array<WorkflowLink | WorkflowSubgraphLink>,
-  skipTargetKeys?: Map<string, number> | Set<string>,
-): Map<number, WidgetWriteBack[]> {
-  const writeBacks = new Map<number, WidgetWriteBack[]>();
-  const value = getPrimitiveInlineValue(sourceNode);
-  if (value === undefined) return writeBacks;
-
-  for (const link of links) {
-    if (getLinkOriginId(link) !== sourceNode.id) continue;
-    const targetId = getLinkTargetId(link);
-    if (targetId < 0) continue; // boundary sentinel, not a node
-    const targetSlot = getLinkTargetSlot(link);
-    if (skipTargetKeys?.has(`${targetId}:${targetSlot}`)) continue;
-    const targetNode = scope.nodes.find((n) => n.id === targetId);
-    const targetInput = targetNode?.inputs?.[targetSlot];
-    if (!targetNode || !targetInput || targetInput.widget == null) continue;
-
-    const widgetIndex = isSubgraphPlaceholder(targetNode, workflow)
-      ? getPlaceholderWidgetIndexForInput(targetNode, targetSlot, workflow)
-      : getWidgetIndexForInput(workflow, nodeTypes, targetNode, targetInput.name);
-    if (widgetIndex == null) continue;
-
-    const adds = writeBacks.get(targetId) ?? [];
-    adds.push({ widgetIndex, widgetName: targetInput.widget.name ?? targetInput.name, value });
-    writeBacks.set(targetId, adds);
-  }
-  return writeBacks;
-}
-
-// Set widgets_values[widgetIndex] (array form, padding sparse gaps with null so
-// the value lands at the right index) or widgets_values[widgetName] (record form).
-function applyWidgetWriteBacks(node: WorkflowNode, adds: WidgetWriteBack[]): WorkflowNode {
-  const values = node.widgets_values;
-  if (values && !Array.isArray(values) && typeof values === "object") {
-    const record = { ...(values as Record<string, unknown>) };
-    for (const wb of adds) {
-      if (wb.widgetName) record[wb.widgetName] = wb.value;
-    }
-    return { ...node, widgets_values: record };
-  }
-  const arr = Array.isArray(values) ? [...values] : [];
-  for (const wb of adds) {
-    while (arr.length < wb.widgetIndex) arr.push(null);
-    arr[wb.widgetIndex] = wb.value;
-  }
-  return { ...node, widgets_values: arr };
-}
-
-export function createGraphEditActions(set: WorkflowSet, get: WorkflowGet) {
+export function createGraphEditActions(rawSet: WorkflowSet, get: WorkflowGet) {
+  const set = withBranchConnectionEdits(rawSet);
 
 const deleteNode: WorkflowState["deleteNode"] = (
   itemKey,
@@ -181,18 +130,6 @@ const deleteNode: WorkflowState["deleteNode"] = (
     ...bridgeLinks,
   ];
 
-  // Deleting a primitive bakes its current value into every widget-backed
-  // input it fed (except slots a bridge re-feeds), so the resurfacing widget
-  // control shows what the primitive held, not the stale pre-pop-out value.
-  const writeBacks = collectPrimitiveWriteBacks(
-    workflow,
-    scope,
-    nodeTypes,
-    node,
-    outgoingLinks,
-    bridgeInputLinks,
-  );
-
   const newNodes = scope.nodes
     .filter((n) => n.id !== nodeId)
     .map((n) => {
@@ -222,9 +159,7 @@ const deleteNode: WorkflowState["deleteNode"] = (
         };
       });
 
-      const withLinks = { ...n, inputs: nextInputs, outputs: nextOutputs };
-      const adds = writeBacks.get(n.id);
-      return adds ? applyWidgetWriteBacks(withLinks, adds) : withLinks;
+      return resetDisconnectedPrimitiveNumber({ ...n, inputs: nextInputs, outputs: nextOutputs });
     });
 
   // Clean up UI state
@@ -270,10 +205,10 @@ const deleteNode: WorkflowState["deleteNode"] = (
     last_link_id: nextLastLinkId,
   });
   // A delete inside a subgraph can orphan the boundary slot whose interior
-  // link the node carried; the slot goes with it, values carried by name.
+  // link the node carried; the slot stays, demoted, values carried by name.
   const prunedWorkflow = subgraphId == null
     ? patchedWorkflow
-    : pruneOrphanedBoundarySlots(workflow, patchedWorkflow, nodeTypes, subgraphId);
+    : demoteOrphanedBoundarySlots(workflow, patchedWorkflow, nodeTypes, subgraphId);
   const nextWorkflowWithHierarchicalKeys = annotateWorkflowWithHierarchicalKeys(
     prunedWorkflow,
     reconciled.layoutToStable,
@@ -356,8 +291,15 @@ const connectNodes: WorkflowState["connectNodes"] = (
   const srcNode = resolveNodeByHierarchicalKey(scope.nodes, srcHierarchicalKey);
   const tgtNode = resolveNodeByHierarchicalKey(scope.nodes, tgtHierarchicalKey);
   if (!srcNode || !tgtNode) return;
+  const targetDef = nodeTypes?.[tgtNode.type];
+  const matchInput = targetDef && getActiveNodeInputDefinitions(targetDef, tgtNode).find(field => field.inputIndex === tgtSlot);
+  if (matchInput && matchTypeTemplate(matchInput.inputDef) && !areTypesCompatible(srcNode.outputs[srcSlot]?.type, tgtNode.inputs[tgtSlot]?.type)) return;
   const srcNodeId = srcNode.id;
   const tgtNodeId = tgtNode.id;
+  const inputType = tgtNode.inputs[tgtSlot]?.type;
+  const outputType = srcNode.outputs[srcSlot]?.type;
+  const linkType = (inputType && outputType && commonSlotType(inputType, outputType))
+    || inputType || outputType || type;
 
   let newLinks = [...scope.links];
   let nextLastLinkId = scope.linkIdBase;
@@ -370,14 +312,14 @@ const connectNodes: WorkflowState["connectNodes"] = (
 
   nextLastLinkId++;
   const newLinkId = nextLastLinkId;
-  const newLink = makeScopeLink(newLinkId, srcNodeId, srcSlot, tgtNodeId, tgtSlot, type, scope.subgraphId);
+  const newLink = makeScopeLink(newLinkId, srcNodeId, srcSlot, tgtNodeId, tgtSlot, linkType, scope.subgraphId);
   newLinks.push(newLink);
 
   const newNodes = scope.nodes.map((n) => {
     if (n.id === tgtNodeId) {
       const newInputs = [...n.inputs];
       newInputs[tgtSlot] = { ...newInputs[tgtSlot], link: newLinkId };
-      return growAutogrowNode({ ...n, inputs: newInputs }, nodeTypes?.[n.type]);
+      return growSwitchSockets(growAutogrowNode({ ...n, inputs: newInputs }, nodeTypes?.[n.type]), tgtSlot, linkType);
     }
     if (n.id === srcNodeId) {
       const newOutputs = [...n.outputs];
@@ -409,13 +351,13 @@ const connectNodes: WorkflowState["connectNodes"] = (
           }
           return o;
         });
-        return { ...n, outputs: newOutputs };
+        return resetDisconnectedPrimitiveNumber({ ...n, outputs: newOutputs });
       }
     }
     return n;
   });
 
-  const nextWorkflow = scope.applyPatch(workflow, {
+  let nextWorkflow = scope.applyPatch(workflow, {
     nodes: newNodes,
     links: newLinks.map(link => {
       if (getLinkTargetId(link) !== tgtNodeId) return link;
@@ -426,12 +368,23 @@ const connectNodes: WorkflowState["connectNodes"] = (
     }) as typeof scope.links,
     last_link_id: nextLastLinkId,
   });
+  const updatedSource = newNodes.find(n => n.id === srcNodeId)!;
+  const taken = srcSlot === 0 ? updateWiredNumberConnection(srcNode, updatedSource, nextWorkflow, nodeTypes) : updatedSource;
+  if (!taken) return;
+  if (taken !== updatedSource) nextWorkflow = scope.applyPatch(nextWorkflow, {
+    nodes: newNodes.map(n => n.id === srcNodeId ? taken : n),
+  });
+  nextWorkflow = syncWiredNumberValues(nextWorkflow, nodeTypes, node => node.type !== 'PrimitiveNode');
+  // PrimitiveNode.onConnectOutput copies its value after merging the new config.
+  if (srcSlot === 0 && srcNode.outputs[0]?.links?.length) {
+    nextWorkflow = applyPrimitiveToGraph(nextWorkflow, scope.subgraphId, srcNodeId, nodeTypes);
+  }
   set({
     // Replacing an input's existing link can displace a boundary link and
-    // orphan its slot — same sweep as delete/disconnect.
+    // orphan its slot — same demotion as delete/disconnect.
     workflow: scope.subgraphId == null
       ? nextWorkflow
-      : pruneOrphanedBoundarySlots(workflow, nextWorkflow, nodeTypes, scope.subgraphId),
+      : demoteOrphanedBoundarySlots(workflow, nextWorkflow, nodeTypes, scope.subgraphId),
   });
 };
 
@@ -449,24 +402,12 @@ const disconnectInput: WorkflowState["disconnectInput"] = (
   const linkId = node.inputs[inputIndex]?.link;
   if (linkId == null) return;
 
-  // Unplugging a primitive leaves the same stale-value hole as deleting it —
-  // bake its current value into the widget the severed link fed.
-  const severedLink = scope.links.find((l) => getLinkId(l) === linkId);
-  const sourceNode = severedLink
-    ? scope.nodes.find((n) => n.id === getLinkOriginId(severedLink))
-    : undefined;
-  const writeBacks = severedLink && sourceNode
-    ? collectPrimitiveWriteBacks(workflow, scope, nodeTypes, sourceNode, [severedLink])
-    : new Map<number, WidgetWriteBack[]>();
-
   const newLinks = scope.links.filter((l) => getLinkId(l) !== linkId);
   const newNodes = scope.nodes.map((n) => {
     if (n.id === nodeId) {
       const newInputs = [...n.inputs];
       newInputs[inputIndex] = { ...newInputs[inputIndex], link: null };
-      const adds = writeBacks.get(n.id);
-      const next = { ...n, inputs: newInputs };
-      return adds ? applyWidgetWriteBacks(next, adds) : next;
+      return { ...n, inputs: newInputs };
     }
     // Clean up source node's output links
     const hadLink = n.outputs.some((o) => o.links?.includes(linkId));
@@ -478,23 +419,30 @@ const disconnectInput: WorkflowState["disconnectInput"] = (
         }
         return o;
       });
-      return { ...n, outputs: newOutputs };
+      return resetDisconnectedPrimitiveNumber({ ...n, outputs: newOutputs });
     }
     return n;
   });
 
-  const nextWorkflow = scope.applyPatch(workflow, {
+  let nextWorkflow = scope.applyPatch(workflow, {
     nodes: newNodes,
     links: scope.subgraphId == null
       ? (newLinks as WorkflowLink[])
       : (newLinks as WorkflowSubgraphLink[]),
   });
+  const removed = scope.links.find(link => getLinkId(link) === linkId);
+  const source = removed && newNodes.find(n => n.id === getLinkOriginId(removed));
+  const output = source?.outputs[0];
+  if (source?.type === 'PrimitiveNode' && (output?.type === 'INT' || output?.type === 'FLOAT') && (output.links?.length ?? 0) > 1) {
+    nextWorkflow = syncWiredNumberValues(nextWorkflow, nodeTypes, node => node === source);
+    nextWorkflow = applyPrimitiveToGraph(nextWorkflow, scope.subgraphId, source.id, nodeTypes);
+  }
   set({
-    // Disconnecting a boundary link (origin -10 / target -20) can orphan its
-    // slot the same way a delete does; same sweep, same by-name value carry.
+    // Disconnecting a boundary link (origin -10) can orphan its slot the same
+    // way a delete does; same demotion, same by-name value carry.
     workflow: scope.subgraphId == null
       ? nextWorkflow
-      : pruneOrphanedBoundarySlots(workflow, nextWorkflow, nodeTypes, scope.subgraphId),
+      : demoteOrphanedBoundarySlots(workflow, nextWorkflow, nodeTypes, scope.subgraphId),
   });
 };
 
@@ -522,7 +470,7 @@ const addNode: WorkflowState["addNode"] = (nodeType, options) => {
   // Build outputs from type definition
   const outputs = (typeDef.output ?? []).map((type, i) => ({
     name: typeDef.output_name?.[i] ?? type,
-    type,
+    type: typeDef.output_matchtypes?.[i] ? '*' : type,
     links: null as number[] | null,
     slot_index: i,
   }));
@@ -530,16 +478,16 @@ const addNode: WorkflowState["addNode"] = (nodeType, options) => {
   // Build default widget values in slot order, including the sub-inputs a
   // DynamicCombo's default option contributes and any schema-declared
   // control_after_generate slot that follows an INT seed.
-  const widgetsValues = buildDefaultWidgetValues(typeDef, {
+  const { widgets_values: widgetsValues, properties: nativeProperties } = nativeNewNode(nodeType, typeDef, buildDefaultWidgetValues(typeDef, {
     emitSeedControl: !nodeTypeStripsSeedControl(nodeType),
-  });
+  }));
 
   // Resolve the canonical scope where this node belongs.
   // If inSubgraphId is specified explicitly, use that subgraph's node list;
   // otherwise use the root node list.
   const targetSgId = options?.inSubgraphId ?? null;
   const targetSg = targetSgId
-    ? (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === targetSgId)
+    ? findSubgraph(workflow, targetSgId)
     : null;
   if (targetSgId && !targetSg) return null; // Unknown subgraph ID
   const scopedNodes: WorkflowNode[] = targetSg ? (targetSg.nodes ?? []) : workflow.nodes;
@@ -617,8 +565,11 @@ const addNode: WorkflowState["addNode"] = (nodeType, options) => {
     mode: 0,
     inputs,
     outputs,
-    properties: {},
+    properties: STOCK_SAVE_NODE_TYPES.has(nodeType) ? {} : { 'Node name for S&R': nodeType, ...nativeProperties },
     widgets_values: widgetsValues,
+    // Stock's node constructor: "Mark API Nodes yellow by default"
+    // (LGraphCanvas.node_colors.yellow).
+    ...(typeDef.api_node ? { color: '#432', bgcolor: '#653' } : {}),
   };
 
   // Insert the new node into the correct canonical scope.
@@ -647,6 +598,8 @@ const addNode: WorkflowState["addNode"] = (nodeType, options) => {
     groupId: inGroupId,
     subgraphId: options?.inSubgraphId ?? undefined,
   });
+  // A desktop extension builds this node fresh, not from the placeholder size.
+  noteNodeAdded(makeLocationPointer({ type: "node", nodeId: newId, subgraphId: targetSgId ?? null }), newNode);
   const { itemKeyByPointer, pointerByHierarchicalKey } = get();
   const reconciled = reconcilePointerRegistry(
     nextMobileLayout,
@@ -720,7 +673,7 @@ const duplicateNode: WorkflowState["duplicateNode"] = (itemKey) => {
 };
 
 const pasteClipboard: WorkflowState["pasteClipboard"] = (belowNodeKey) => {
-  const { workflow, scopeStack, hiddenItems, itemKeyByPointer, pointerByHierarchicalKey } = get();
+  const { workflow, scopeStack } = get();
   if (!workflow) return null;
   const payload = useWorkflowClipboardStore.getState().payload;
   if (!payload) return null;
@@ -729,7 +682,58 @@ const pasteClipboard: WorkflowState["pasteClipboard"] = (belowNodeKey) => {
 
   const result = applyClipboardPaste(workflow, payload, targetSubgraphId);
   if (!result) return null;
+  return commitPaste(result, belowNodeKey);
+};
 
+/**
+ * A fresh instance of a subgraph type, pasted like a copy of one would be: the
+ * paste numbers it among its type's instances and places it at the bottom of
+ * the scope on screen.
+ */
+const addSubgraphInstance: WorkflowState["addSubgraphInstance"] = (subgraphId) => {
+  const { workflow, scopeStack, nodeTypes } = get();
+  if (!workflow) return null;
+  const currentFrame = scopeStack[scopeStack.length - 1];
+  const targetSubgraphId = currentFrame?.type === "subgraph" ? currentFrame.id : null;
+  if (!subgraphTypesAddableIn(workflow, targetSubgraphId).includes(subgraphId)) return null;
+  const definition = findSubgraph(workflow, subgraphId);
+  if (!definition) return null;
+
+  const placeholder: WorkflowNode = {
+    id: 0,
+    type: subgraphId,
+    pos: [0, 0],
+    size: [240, 100],
+    flags: {},
+    order: 0,
+    mode: 0,
+    inputs: (definition.inputs ?? []).map((slot, index) => ({
+      name: slot.name ?? `input_${index}`,
+      type: String(slot.type ?? "*"),
+      link: null,
+    })),
+    outputs: (definition.outputs ?? []).map((slot, index) => ({
+      name: slot.name ?? `output_${index}`,
+      type: String(slot.type ?? "*"),
+      links: null,
+    })),
+    properties: {},
+    widgets_values: [],
+  };
+  const result = applyClipboardPaste(
+    workflow,
+    { nodes: [placeholder], links: [], subgraphs: [structuredClone(definition)], group: null, summary: "subgraph" },
+    targetSubgraphId,
+  );
+  if (!result) return null;
+  // Built from the boundary, so its widget-backed inputs still need seating on
+  // the definition, as a loaded workflow's placeholders get.
+  commitPaste({ ...result, workflow: normalizeSubgraphPlaceholders(result.workflow, nodeTypes) });
+  return result.newNodeIds[0] ?? null;
+};
+
+function commitPaste(result: PasteResult, belowNodeKey?: HierarchicalKey | null): number[] {
+  const { hiddenItems, itemKeyByPointer, pointerByHierarchicalKey } = get();
   let nextLayout = buildLayoutForWorkflow(
     result.workflow,
     layoutRecordFromPointerRecord(hiddenItems, pointerByHierarchicalKey),
@@ -763,7 +767,7 @@ const pasteClipboard: WorkflowState["pasteClipboard"] = (belowNodeKey) => {
     pointerByHierarchicalKey: reconciled.stableToLayout,
   });
   return result.newNodeIds;
-};
+}
 
 function buildContainerPayload(
   workflow: Workflow,
@@ -772,9 +776,7 @@ function buildContainerPayload(
   let payload: WorkflowClipboardPayload | null = null;
   if (identity.type === "group") {
     const groups =
-      identity.subgraphId == null
-        ? workflow.groups ?? []
-        : workflow.definitions?.subgraphs?.find((sg) => sg.id === identity.subgraphId)?.groups ?? [];
+      scopeGroups(workflow, identity.subgraphId);
     const group = groups.find((g) => g.id === identity.groupId);
     if (!group) return null;
     // Direct members in the group's own scope (placeholder nodes ride along;
@@ -1194,12 +1196,12 @@ const reconcileChangedBoundaries = (
   nodeTypes: NodeTypes | null,
 ): Workflow => {
   const previousByDef = new Map(
-    (before.definitions?.subgraphs ?? []).map((sg) => [sg.id, boundaryWidgetNames(sg)]),
+    (before.definitions?.subgraphs ?? []).map((sg) => [sg.id, boundaryWidgetNames(sg, nodeTypes, before)]),
   );
   let next = after;
   for (const sg of after.definitions?.subgraphs ?? []) {
     const previous = previousByDef.get(sg.id) ?? [];
-    const current = boundaryWidgetNames(sg);
+    const current = boundaryWidgetNames(sg, nodeTypes, after);
     const unchanged =
       previous.length === current.length &&
       previous.every((name, index) => name === current[index]);
@@ -1529,7 +1531,7 @@ const createSubgraphFromItems: WorkflowState["createSubgraphFromItems"] = (
       pointerByHierarchicalKey: reconciled.stableToLayout,
     });
     const placeholder = (subgraphId
-      ? annotated.definitions?.subgraphs?.find((sg) => sg.id === subgraphId)?.nodes
+      ? findSubgraph(annotated, subgraphId)?.nodes
       : annotated.nodes
     )?.find((node) => node.id === created.placeholderNodeId);
     result = {
@@ -1554,10 +1556,7 @@ const createGroupFromItems: WorkflowState["createGroupFromItems"] = (itemKeys) =
   if (!workflow) return;
   const subgraphId = currentScopeSubgraphId();
   const subgraphDefs = workflow.definitions?.subgraphs ?? [];
-  const scopeNodes =
-    subgraphId == null
-      ? workflow.nodes
-      : subgraphDefs.find((sg) => sg.id === subgraphId)?.nodes ?? [];
+  const nodesInScope = scopeNodes(workflow, subgraphId);
 
   // Selected GROUPS move into the new group as intact units — their members
   // travel with them instead of being pulled out into the new group directly
@@ -1587,7 +1586,7 @@ const createGroupFromItems: WorkflowState["createGroupFromItems"] = (itemKeys) =
     const identity = resolveNodeIdentityFromHierarchicalKey(workflow, key);
     if (identity && identity.subgraphId === subgraphId) idSet.add(identity.nodeId);
   }
-  const memberIds = scopeNodes
+  const memberIds = nodesInScope
     .filter((n) => idSet.has(n.id) && !groupMoveSelection.nodeIds.has(n.id))
     .map((n) => n.id);
   if (memberIds.length === 0 && selectedGroupIds.length === 0) return;
@@ -1604,7 +1603,7 @@ const createGroupFromItems: WorkflowState["createGroupFromItems"] = (itemKeys) =
       if (item.type === "node") return idSet.has(item.id);
       if (item.type === "subgraph") {
         const placeholderNodeId = item.nodeId
-          ?? scopeNodes.find((node) => node.type === item.id)?.id;
+          ?? nodesInScope.find((node) => node.type === item.id)?.id;
         return placeholderNodeId != null && idSet.has(placeholderNodeId);
       }
       if (item.type === "group") return selectedGroupIds.includes(item.id);
@@ -1740,6 +1739,7 @@ const addNodeAndConnect: WorkflowState["addNodeAndConnect"] = (
   nodeType,
   targetHierarchicalKey,
   targetInputIndex,
+  sourceOutputIndex,
 ) => {
   const { workflow, nodeTypes, pointerByHierarchicalKey } = get();
   if (!workflow || !nodeTypes) return null;
@@ -1753,11 +1753,7 @@ const addNodeAndConnect: WorkflowState["addNodeAndConnect"] = (
 
   // Resolve the target in its own scope — the key may point inside a subgraph.
   const targetScopeNodes =
-    targetIdentity.subgraphId == null
-      ? workflow.nodes
-      : (workflow.definitions?.subgraphs?.find(
-          (sg) => sg.id === targetIdentity.subgraphId,
-        )?.nodes ?? []);
+    scopeNodes(workflow, targetIdentity.subgraphId);
   const targetNode = targetScopeNodes.find((n) => n.id === targetNodeId);
   if (!targetNode) return null;
 
@@ -1767,11 +1763,26 @@ const addNodeAndConnect: WorkflowState["addNodeAndConnect"] = (
   const typeDef = nodeTypes[nodeType];
   if (!typeDef) return null;
 
-  // Find compatible output slot
+  // The output slot the caller picked (the connection picker's add-node sheet
+  // lets the user choose), as long as it fits; otherwise the first that does.
   const inputType = targetInput.type.toUpperCase();
-  const outputIndex = (typeDef.output ?? []).findIndex((outType) =>
-    areTypesCompatible(String(outType), inputType),
-  );
+  const outputs = typeDef.output ?? [];
+  // A MatchType output takes its type from what it is wired to, so until
+  // then it fits any input. This is the rule the picker lists these nodes by
+  // (connectionUtils) and addNode builds the slot with ('*'); comparing the
+  // raw COMFY_MATCHTYPE_V3 token instead refused every node the picker
+  // offered for it.
+  const outputType = (index: number) =>
+    typeDef.output_matchtypes?.[index] ? "*" : String(outputs[index]);
+  const outputIndex =
+    sourceOutputIndex != null &&
+    sourceOutputIndex >= 0 &&
+    sourceOutputIndex < outputs.length &&
+    areTypesCompatible(outputType(sourceOutputIndex), inputType)
+      ? sourceOutputIndex
+      : outputs.findIndex((_, index) =>
+          areTypesCompatible(outputType(index), inputType),
+        );
   if (outputIndex < 0) return null;
 
   const newId = get().addNode(nodeType, {
@@ -1885,11 +1896,7 @@ const ensureWidgetInputSlot: WorkflowState["ensureWidgetInputSlot"] = (
     pointerByHierarchicalKey,
   );
   if (!identity) return null;
-  const scopeNodes =
-    identity.subgraphId == null
-      ? workflow.nodes
-      : (workflow.definitions?.subgraphs?.find((sg) => sg.id === identity.subgraphId)?.nodes ?? []);
-  const node = scopeNodes.find((n) => n.id === identity.nodeId);
+  const node = scopeNodes(workflow, identity.subgraphId).find((n) => n.id === identity.nodeId);
   if (!node) return null;
   const existing = node.inputs.findIndex((inp) => inp.name === inputName);
   if (existing >= 0) return existing;
@@ -1941,11 +1948,7 @@ const popWidgetToPrimitive: WorkflowState["popWidgetToPrimitive"] = (
   );
   if (!targetIdentity) return null;
   const targetScopeNodes =
-    targetIdentity.subgraphId == null
-      ? workflow.nodes
-      : (workflow.definitions?.subgraphs?.find(
-          (sg) => sg.id === targetIdentity.subgraphId,
-        )?.nodes ?? []);
+    scopeNodes(workflow, targetIdentity.subgraphId);
   const targetNode = targetScopeNodes.find((n) => n.id === targetIdentity.nodeId);
   if (!targetNode) return null;
 
@@ -2170,7 +2173,7 @@ const setScopeTrail: WorkflowState["setScopeTrail"] = (trail) => {
     const placeholder = nodes.find(
       (n) => n.id === frame.placeholderNodeId && n.type === frame.id,
     );
-    const definition = (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === frame.id);
+    const definition = findSubgraph(workflow, frame.id);
     if (!placeholder || !definition) return;
     nodes = definition.nodes ?? [];
   }
@@ -2214,5 +2217,5 @@ const navigateToSubgraphTrail: WorkflowState["navigateToSubgraphTrail"] = (
   return true;
 };
 
-  return { setScopeInstance, setScopeTrail, deleteNode, collapseSetGetNodes, connectNodes, disconnectInput, addNode, duplicateNode, pasteClipboard, copyContainer, duplicateContainer, pasteIntoContainer, addGroupNearNode, copySelectedItems, deleteSelectedItems, createGroupFromItems, createSubgraphFromItems, moveItemsIntoSubgraph, removeHarvestedNodes, popNodeOutToRoot, addNodeAndConnect, ensureWidgetInputSlot, setWidgetLabel, popWidgetToPrimitive, enterSubgraph, exitSubgraph, exitToRoot, exitToDepth, navigateToSubgraphTrail };
+  return { setScopeInstance, setScopeTrail, deleteNode, collapseSetGetNodes, connectNodes, disconnectInput, addNode, duplicateNode, pasteClipboard, addSubgraphInstance, copyContainer, duplicateContainer, pasteIntoContainer, addGroupNearNode, copySelectedItems, deleteSelectedItems, createGroupFromItems, createSubgraphFromItems, moveItemsIntoSubgraph, removeHarvestedNodes, popNodeOutToRoot, addNodeAndConnect, ensureWidgetInputSlot, setWidgetLabel, popWidgetToPrimitive, enterSubgraph, exitSubgraph, exitToRoot, exitToDepth, navigateToSubgraphTrail };
 }

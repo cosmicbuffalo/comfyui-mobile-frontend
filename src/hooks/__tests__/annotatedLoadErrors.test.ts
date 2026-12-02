@@ -53,6 +53,11 @@ describe('load errors for a value that names its own directory', () => {
     expect(collectWorkflowLoadErrors(workflow(loadImage(1, value)), NODE_TYPES)).toEqual({});
   });
 
+  it('does not report a bare subfolder path on an upload combo', () => {
+    // The desktop mask editor writes its saves this way.
+    expect(collectWorkflowLoadErrors(workflow(loadImage(1, 'clipspace/clipspace-painted-masked-3.png')), NODE_TYPES)).toEqual({});
+  });
+
   it('still reports a bare top-level value the server does not have', () => {
     const errors = collectWorkflowLoadErrors(workflow(loadImage(1, 'gone.png')), NODE_TYPES);
     expect(errors['1']?.[0]).toMatchObject({ type: 'workflow_load', inputName: 'image' });

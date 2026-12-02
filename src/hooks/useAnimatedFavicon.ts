@@ -34,6 +34,29 @@ function getFaviconLink(): HTMLLinkElement {
   return link;
 }
 
+/**
+ * A desktop extension the app hosts may set the tab icon to its own (a pack's
+ * "favicon status" script does, on every status change). The tab shows this
+ * app's dot: a change to the link is put back, and an icon link an extension
+ * adds is removed.
+ */
+export function keepFavicon(link: HTMLLinkElement, current: () => string): () => void {
+  if (typeof MutationObserver === 'undefined') return () => {};
+  const observer = new MutationObserver(() => {
+    for (const other of document.head.querySelectorAll<HTMLLinkElement>('link[rel~="icon"]')) {
+      if (other !== link) other.remove();
+    }
+    if (!link.isConnected) document.head.appendChild(link);
+    const wanted = current();
+    if (wanted && link.getAttribute('href') !== wanted) {
+      link.type = 'image/png';
+      link.href = wanted;
+    }
+  });
+  observer.observe(document.head, { childList: true, subtree: true, attributes: true, attributeFilter: ['href', 'rel', 'type'] });
+  return () => observer.disconnect();
+}
+
 function drawDot(
   ctx: CanvasRenderingContext2D,
   color: string,
@@ -62,18 +85,21 @@ export function useAnimatedFavicon(active: boolean, animate = true): void {
     const link = getFaviconLink();
     link.type = 'image/png';
 
+    let current = '';
     const paint = (color: string, scale: number, alpha: number) => {
       drawDot(ctx, color, scale, alpha);
-      link.href = canvas.toDataURL('image/png');
+      current = canvas.toDataURL('image/png');
+      link.href = current;
     };
+    const stopGuard = keepFavicon(link, () => current);
 
     if (!active) {
       paint(IDLE_COLOR, 1, 1);
-      return;
+      return stopGuard;
     }
     if (!animate) {
       paint(`rgb(${ACTIVE_BRIGHT.join(',')})`, 1, 1);
-      return;
+      return stopGuard;
     }
 
     const render = () => {
@@ -86,6 +112,6 @@ export function useAnimatedFavicon(active: boolean, animate = true): void {
     };
     render();
     const timer = window.setInterval(render, 120);
-    return () => window.clearInterval(timer);
+    return () => { window.clearInterval(timer); stopGuard(); };
   }, [active, animate]);
 }

@@ -1,10 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
 import { createEmptyMobileLayout, makeLocationPointer } from '@/utils/mobileLayout';
-import { useWorkflowStore, MAX_WORKFLOW_SESSIONS, reconcileRehydratedSessions } from '../useWorkflow';
+import { useWorkflowStore, isWorkflowModified, MAX_WORKFLOW_SESSIONS, reconcileRehydratedSessions } from '../useWorkflow';
+import { useWorkflowUndoStore } from '../useWorkflowUndo';
+import { buildPromptFromWorkflow } from '@/utils/buildPromptFromWorkflow';
+import { expandWorkflowSubgraphs } from '@/utils/expandWorkflowSubgraphs';
+import { registerWebcam } from '@/utils/webcamCapture';
 import { useSeedStore } from '../useSeed';
 import { useWorkflowErrorsStore } from '../useWorkflowErrors';
 import { useQueueStore } from '../useQueue';
+import { useLinkJumpStore } from '../useLinkJump';
+import { useConnectionOverflowStore } from '../useConnectionOverflow';
 
 const anyNodeTypes: NodeTypes = {
   Any: {
@@ -67,6 +73,40 @@ function makeWorkflow(nodes: WorkflowNode[]): Workflow {
   };
 }
 
+const queueNodeTypes: NodeTypes = {
+  ...anyNodeTypes,
+  Any: { ...anyNodeTypes.Any, input: { required: { amount: ['INT', { default: 5 }] } } },
+  VHS_VideoCombine: { ...anyNodeTypes.Any, name: 'VHS_VideoCombine' },
+  WebcamCapture: { ...anyNodeTypes.Any, name: 'WebcamCapture', input: { required: { image: ['STRING', {}] } } },
+};
+
+function recordPrompts(settings: () => Response | Promise<Response> = () => new Response('{}')) {
+  const prompts: Record<string, { inputs: Record<string, unknown> }>[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url === '/api/settings') return settings();
+    if (url === '/api/prompt') {
+      prompts.push(JSON.parse(String(init?.body)).prompt);
+      return new Response(JSON.stringify({ prompt_id: `p${prompts.length}`, number: prompts.length }));
+    }
+    if (url === '/api/queue') return new Response('{"queue_running":[],"queue_pending":[]}');
+    return new Response('{}');
+  }));
+  return prompts;
+}
+
+function legacyPromotion(value: number): Workflow {
+  const subgraphType = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const workflow = makeWorkflow([makeNode(100, {
+    type: subgraphType, properties: { proxyWidgets: [['5', 'amount']] }, widgets_values: [value],
+  })]);
+  workflow.definitions = { subgraphs: [{
+    id: subgraphType, name: 'Example', inputs: [], outputs: [], groups: [], links: [],
+    nodes: [makeNode(5, { widgets_values: [8] })],
+  }] };
+  return workflow;
+}
+
 beforeEach(() => {
   useWorkflowStore.setState({
     workflow: null,
@@ -97,6 +137,7 @@ beforeEach(() => {
     isLoadingBySession: {},
     lastPromptSignatureBySession: {},
     closeForNewWorkflowRequest: null,
+    consumedHiddenInput: false,
   });
   useSeedStore.setState({ seedModes: {}, seedLastValues: {} });
   useWorkflowErrorsStore.setState({
@@ -110,6 +151,97 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe('preparing a session to queue', () => {
+  const store = useWorkflowStore.getState;
+
+  it('queues the clicked tab when node definitions arrive after a tab switch', async () => {
+    store().loadWorkflow(makeWorkflow([makeNode(1)]), 'a.json');
+    const first = store().activeSessionId!;
+    store().loadWorkflow(makeWorkflow([makeNode(2)]), 'b.json');
+    const second = store().activeSessionId!;
+    store().switchToSession(first);
+    const prompts = recordPrompts();
+
+    const run = store().queueWorkflow(1);
+    store().switchToSession(second);
+    store().setNodeTypes(anyNodeTypes);
+
+    expect(await run).toBe(true);
+    expect(prompts.map(Object.keys)).toEqual([['1']]);
+  });
+
+  it('keeps a widget edit made while reading queue settings', async () => {
+    store().setNodeTypes(queueNodeTypes);
+    store().loadWorkflow(makeWorkflow([makeNode(1, { widgets_values: [5] })]), 'example.json');
+    let release!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { release = resolve; });
+    const settings = vi.fn(() => pending);
+    const prompts = recordPrompts(settings);
+
+    const run = store().queueWorkflow(1);
+    await vi.waitFor(() => expect(settings).toHaveBeenCalled());
+    store().updateNodeWidget(store().workflow!.nodes[0].itemKey!, 0, 77, 'amount');
+    release(new Response('{}'));
+
+    expect(await run).toBe(true);
+    expect(store().workflow!.nodes[0].widgets_values).toEqual([77]);
+    expect(prompts[0]['1'].inputs.amount).toBe(77);
+  });
+
+  it('keeps a live edit and the captured frame when a webcam holds the run', async () => {
+    store().setNodeTypes(queueNodeTypes);
+    store().loadWorkflow(makeWorkflow([
+      makeNode(1, { widgets_values: [5] }),
+      makeNode(2, { type: 'WebcamCapture', widgets_values: ['previous.png'] }),
+    ]), 'example.json');
+    let release!: (path: string) => void;
+    const pending = new Promise<string>((resolve) => { release = resolve; });
+    const capture = vi.fn(() => pending);
+    const unregister = registerWebcam(store().workflow!.nodes[1].itemKey!, capture, store().activeSessionId);
+    const prompts = recordPrompts();
+
+    try {
+      const run = store().queueWorkflow(1);
+      await vi.waitFor(() => expect(capture).toHaveBeenCalled());
+      store().updateNodeWidget(store().workflow!.nodes[0].itemKey!, 0, 77, 'amount');
+      release('new-frame.png');
+
+      expect(await run).toBe(true);
+      expect(store().workflow!.nodes.map((node) => node.widgets_values)).toEqual([[77], ['new-frame.png']]);
+      expect(prompts[0]['2'].inputs.image).toBe('new-frame.png');
+    } finally {
+      unregister();
+    }
+  });
+
+  it('migrates and queues legacy promoted values in active and parked tabs when definitions arrive', async () => {
+    store().loadWorkflow(legacyPromotion(31), 'a.json');
+    const parked = store().activeSessionId!;
+    store().loadWorkflow(legacyPromotion(42), 'b.json');
+    const active = store().activeSessionId!;
+    const prompts = recordPrompts();
+    // Two loads in one millisecond share a load time, so the second reads as an edit of the first.
+    useWorkflowUndoStore.setState({ histories: {} });
+
+    store().setNodeTypes(queueNodeTypes);
+    expect(await store().queueWorkflow(1, parked)).toBe(true);
+    expect(await store().queueWorkflow(1, active)).toBe(true);
+    expect(prompts.map((prompt) => prompt['100:5'].inputs.amount)).toEqual([31, 42]);
+    for (const tab of [store(), store().parkedSessions[parked]]) {
+      expect(tab.workflow!.nodes[0].properties?.proxyWidgets).toBeUndefined();
+      expect(isWorkflowModified(tab.workflow, tab.originalWorkflow)).toBe(false);
+    }
+    expect(useWorkflowUndoStore.getState().histories[active]?.undo ?? []).toHaveLength(0);
+    expect(useWorkflowUndoStore.getState().histories[parked]?.undo ?? []).toHaveLength(0);
+  });
+
+  it('uses node definitions for legacy promoted values when building a prompt directly', () => {
+    const workflow = legacyPromotion(31);
+    expect((buildPromptFromWorkflow(workflow, queueNodeTypes)['100:5'] as { inputs: Record<string, unknown> }).inputs.amount).toBe(31);
+    expect(expandWorkflowSubgraphs(workflow, queueNodeTypes).workflow.nodes[0].widgets_values).toEqual([31]);
+  });
 });
 
 describe('multi-workflow sessions', () => {
@@ -189,6 +321,37 @@ describe('multi-workflow sessions', () => {
     expect(state.currentFilename).toBe('b.json');
   });
 
+  it('goes to the tab that already holds a saved workflow instead of opening a copy', () => {
+    const store = useWorkflowStore.getState();
+    const user = (filename: string) => ({ fresh: true, source: { type: 'user' as const, filename } });
+    store.loadWorkflow(makeWorkflow([makeNode(1)]), 'a.json', user('a.json'));
+    const aId = useWorkflowStore.getState().activeSessionId!;
+    // An unsaved edit in that tab survives going back to it.
+    useWorkflowStore.setState({ workflow: makeWorkflow([makeNode(1), makeNode(9)]) });
+    store.loadWorkflow(makeWorkflow([makeNode(2)]), 'b.json', user('b.json'));
+    const bId = useWorkflowStore.getState().activeSessionId!;
+
+    store.loadWorkflow(makeWorkflow([makeNode(1)]), 'a.json', user('a.json'));
+    let state = useWorkflowStore.getState();
+    expect(state.sessions).toHaveLength(2);
+    expect(state.activeSessionId).toBe(aId);
+    expect(state.workflow?.nodes.map((n) => n.id)).toEqual([1, 9]);
+
+    // The tab in front: nothing to open.
+    const loadedAt = state.workflowLoadedAt;
+    store.loadWorkflow(makeWorkflow([makeNode(1)]), 'a.json', user('a.json'));
+    state = useWorkflowStore.getState();
+    expect(state.sessions).toHaveLength(2);
+    expect(state.activeSessionId).toBe(aId);
+    expect(state.workflowLoadedAt).toBe(loadedAt);
+
+    // Reload from disk still replaces the tab in place.
+    store.loadWorkflow(makeWorkflow([makeNode(1)]), 'a.json', { ...user('a.json'), replaceActive: true });
+    state = useWorkflowStore.getState();
+    expect(state.workflow?.nodes.map((n) => n.id)).toEqual([1]);
+    expect(state.parkedSessions[bId]).toBeTruthy();
+  });
+
   it('remints an Oasis io_id when the same saved workflow opens in a second tab', () => {
     const oasisNode = (id: number) => makeNode(id, {
       type: 'VideoOasisPreview',
@@ -232,6 +395,20 @@ describe('multi-workflow sessions', () => {
     expect(back.parkedSessions[firstId]).toBeUndefined();
   });
 
+  it('gives a tab parked before a per-node output map existed an empty map on switching to it', () => {
+    const store = useWorkflowStore.getState();
+    store.loadWorkflow(makeWorkflow([makeNode(1)]), 'a.json');
+    const firstId = useWorkflowStore.getState().activeSessionId!;
+    store.loadWorkflow(makeWorkflow([makeNode(2)]), 'b.json');
+    const parked = { ...useWorkflowStore.getState().parkedSessions[firstId] } as Record<string, unknown>;
+    delete parked.nodeBoundingBoxOutputs;
+    delete parked.nodeTextOutputs;
+    useWorkflowStore.setState({ parkedSessions: { [firstId]: parked as never } });
+    useWorkflowStore.getState().switchToSession(firstId);
+    expect(useWorkflowStore.getState().nodeBoundingBoxOutputs).toEqual({});
+    expect(useWorkflowStore.getState().nodeTextOutputs).toEqual({});
+  });
+
   it('keeps a background tab error off the foreground, then surfaces it on entering the tab', () => {
     const store = useWorkflowStore.getState();
     store.loadWorkflow(makeWorkflow([makeNode(1)]), 'a.json');
@@ -246,10 +423,10 @@ describe('multi-workflow sessions', () => {
     expect(useWorkflowErrorsStore.getState().error).toBeNull();
     expect(useWorkflowErrorsStore.getState().sessionErrors[firstId]).toBe('boom on a.json');
 
-    // Entering that tab promotes the error to the banner and clears the marker.
+    // Entering that tab promotes the error to the banner; the tab keeps its own
+    // copy so leaving and returning finds it again.
     useWorkflowStore.getState().switchToSession(firstId);
     expect(useWorkflowErrorsStore.getState().error).toBe('boom on a.json');
-    expect(useWorkflowErrorsStore.getState().sessionErrors[firstId]).toBeUndefined();
   });
 
   it('clears a tab error marker when the tab is closed', () => {
@@ -602,6 +779,14 @@ describe('reconcileRehydratedSessions', () => {
     expect(state.parkedSessions.a).toBeUndefined();
   });
 
+  it('gives a promoted snapshot without a per-node output map an empty map', () => {
+    const snap = { workflow: makeWorkflow([makeNode(9)]) } as never;
+    const state = makeState({ sessions: [{ id: 'a' }], activeSessionId: 'a', workflow: null, parkedSessions: { a: snap } });
+    reconcileRehydratedSessions(state);
+    expect(state.nodeBoundingBoxOutputs).toEqual({});
+    expect(state.nodeOutputs).toEqual({});
+  });
+
   it('clears to an empty state when nothing is recoverable', () => {
     const state = makeState({
       sessions: [{ id: 'x' }],
@@ -641,5 +826,118 @@ describe('reconcileRehydratedSessions', () => {
     expect(state.activeSessionId).toBe('a');
     expect(state.parkedSessions.b).toBeDefined();
     expect(state.infiniteLoopSessionId).toBe('a');
+  });
+});
+
+describe('empty, duplicated and renamed tabs (R2·3)', () => {
+  it('opens an empty tab that the next load fills in place', () => {
+    const store = useWorkflowStore.getState();
+    store.loadWorkflow(makeWorkflow([makeNode(1)]), 'a.json');
+    const firstId = useWorkflowStore.getState().activeSessionId!;
+
+    expect(useWorkflowStore.getState().openEmptySession()).toBe(true);
+    let state = useWorkflowStore.getState();
+    expect(state.sessions).toHaveLength(2);
+    expect(state.activeSessionId).not.toBe(firstId);
+    expect(state.workflow).toBeNull();
+    expect(state.currentFilename).toBeNull();
+    expect(state.parkedSessions[firstId]?.currentFilename).toBe('a.json');
+
+    // Asking again on the empty tab doesn't stack another one.
+    expect(useWorkflowStore.getState().openEmptySession()).toBe(true);
+    expect(useWorkflowStore.getState().sessions).toHaveLength(2);
+
+    const emptyId = useWorkflowStore.getState().activeSessionId;
+    useWorkflowStore.getState().loadWorkflow(makeWorkflow([makeNode(2)]), 'b.json');
+    state = useWorkflowStore.getState();
+    expect(state.sessions).toHaveLength(2);
+    expect(state.activeSessionId).toBe(emptyId);
+    expect(state.currentFilename).toBe('b.json');
+  });
+
+  it('refuses an empty tab once every slot is taken', () => {
+    for (let i = 0; i < MAX_WORKFLOW_SESSIONS; i += 1) {
+      useWorkflowStore.getState().loadWorkflow(makeWorkflow([makeNode(i + 1)]), `w${i}.json`);
+    }
+    expect(useWorkflowStore.getState().sessions).toHaveLength(MAX_WORKFLOW_SESSIONS);
+    expect(useWorkflowStore.getState().openEmptySession()).toBe(false);
+    expect(useWorkflowStore.getState().sessions).toHaveLength(MAX_WORKFLOW_SESSIONS);
+  });
+
+  it("opens a new tab without the previous tab's hidden-input mark", () => {
+    useWorkflowStore.getState().loadWorkflow(makeWorkflow([makeNode(1)]), 'a.json');
+    const firstId = useWorkflowStore.getState().activeSessionId!;
+    useWorkflowStore.getState().markConsumedHiddenInput();
+
+    useWorkflowStore.getState().loadWorkflow(makeWorkflow([makeNode(2)]), 'b.json');
+
+    let state = useWorkflowStore.getState();
+    expect(state.activeSessionId).not.toBe(firstId);
+    expect(state.consumedHiddenInput).toBe(false);
+    // The mark stays with the tab that took the hidden file in.
+    expect(state.parkedSessions[firstId]?.consumedHiddenInput).toBe(true);
+    state.switchToSession(firstId);
+    state = useWorkflowStore.getState();
+    expect(state.consumedHiddenInput).toBe(true);
+  });
+
+  it('keeps the hidden-input mark when the same tab is reloaded in place', () => {
+    const workflow = makeWorkflow([makeNode(1)]);
+    useWorkflowStore.getState().loadWorkflow(workflow, 'a.json');
+    useWorkflowStore.getState().markConsumedHiddenInput();
+
+    useWorkflowStore.getState().loadWorkflow(structuredClone(workflow), 'a.json', { replaceActive: true });
+
+    expect(useWorkflowStore.getState().sessions).toHaveLength(1);
+    expect(useWorkflowStore.getState().consumedHiddenInput).toBe(true);
+  });
+
+});
+
+describe('link jump trail across tabs', () => {
+  function seedJumpTrail() {
+    useLinkJumpStore.getState().recordJump({
+      scopeKey: 'root',
+      origin: { nodeId: 1, direction: 'output', slotIndex: 0, itemKey: rootKey(1), nodeLabel: 'A', slotLabel: null },
+      landed: { nodeId: 2, direction: 'input', slotIndex: 0, itemKey: rootKey(2), nodeLabel: 'B', slotLabel: null },
+    });
+    useConnectionOverflowStore.getState().reveal(rootKey(2), 'input', 3);
+  }
+  function expectTrailCleared() {
+    expect(useLinkJumpStore.getState().lastJump).toBeNull();
+    expect(useConnectionOverflowStore.getState().revealedByItemKey).toEqual({});
+  }
+
+  it('drops the Back pill and revealed rows on switching tabs', () => {
+    const store = useWorkflowStore.getState();
+    store.loadWorkflow(makeWorkflow([makeNode(1)]), 'a.json');
+    const firstId = useWorkflowStore.getState().activeSessionId!;
+    store.loadWorkflow(makeWorkflow([makeNode(1), makeNode(2)]), 'b.json');
+    seedJumpTrail();
+    useWorkflowStore.getState().switchToSession(firstId);
+    expectTrailCleared();
+  });
+
+  it('drops them on opening an empty tab', () => {
+    useWorkflowStore.getState().loadWorkflow(makeWorkflow([makeNode(1), makeNode(2)]), 'a.json');
+    seedJumpTrail();
+    expect(useWorkflowStore.getState().openEmptySession()).toBe(true);
+    expectTrailCleared();
+  });
+
+  it('drops them on closing the active tab, but not on closing a parked one', () => {
+    const store = useWorkflowStore.getState();
+    store.loadWorkflow(makeWorkflow([makeNode(1)]), 'a.json');
+    const firstId = useWorkflowStore.getState().activeSessionId!;
+    store.loadWorkflow(makeWorkflow([makeNode(1), makeNode(2)]), 'b.json');
+    const secondId = useWorkflowStore.getState().activeSessionId!;
+    store.loadWorkflow(makeWorkflow([makeNode(1), makeNode(2)]), 'c.json');
+    seedJumpTrail();
+    useWorkflowStore.getState().closeSession(firstId);
+    expect(useLinkJumpStore.getState().lastJump).not.toBeNull();
+    useWorkflowStore.getState().switchToSession(secondId);
+    seedJumpTrail();
+    useWorkflowStore.getState().closeSession(secondId);
+    expectTrailCleared();
   });
 });

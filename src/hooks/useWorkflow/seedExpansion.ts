@@ -125,30 +125,51 @@ export function applySeedOverridesForExpansion(
   nodeTypes: NodeTypes | null,
   seedOverrides: Record<string, number>,
 ): Workflow {
-  const patches: Array<{ nodeId: number; seedIndex: number; value: number }> = [];
-  for (const node of workflow.nodes) {
-    const override = seedOverrides[String(node.id)];
-    if (override === undefined) continue;
-    if (!isSubgraphPlaceholder(node, workflow)) continue;
-    const descriptors = buildSubgraphSeedWidgetDescriptors(workflow, nodeTypes, node);
-    const seedIndex = findSeedWidgetIndex(workflow, nodeTypes, node, {
-      widgetDescriptors: descriptors,
+  // A placeholder nested inside another subgraph's definition is keyed
+  // "<definitionId>:<nodeId>", the scope its executable inner node resolves by.
+  const patchNodes = (
+    nodes: WorkflowNode[],
+    keyFor: (node: WorkflowNode) => string,
+  ): WorkflowNode[] => {
+    let changed = false;
+    const patched = nodes.map((node) => {
+      const override = seedOverrides[keyFor(node)];
+      if (override === undefined || !Array.isArray(node.widgets_values)) return node;
+      if (!isSubgraphPlaceholder(node, workflow)) return node;
+      const descriptors = buildSubgraphSeedWidgetDescriptors(workflow, nodeTypes, node);
+      const seedIndex = findSeedWidgetIndex(workflow, nodeTypes, node, {
+        widgetDescriptors: descriptors,
+      });
+      if (seedIndex === null) return node;
+      changed = true;
+      const newValues = [...node.widgets_values];
+      newValues[seedIndex] = override;
+      return { ...node, widgets_values: newValues };
     });
-    if (seedIndex === null) continue;
-    patches.push({ nodeId: node.id, seedIndex, value: override });
+    return changed ? patched : nodes;
+  };
+
+  const rootNodes = patchNodes(workflow.nodes, (n) => String(n.id));
+  const definitions = workflow.definitions?.subgraphs;
+  let nextDefinitions = definitions;
+  if (definitions) {
+    let defsChanged = false;
+    const mapped = definitions.map((sg) => {
+      const nodes = patchNodes(sg.nodes ?? [], (n) => `${sg.id}:${n.id}`);
+      if (nodes === (sg.nodes ?? [])) return sg;
+      defsChanged = true;
+      return { ...sg, nodes };
+    });
+    if (defsChanged) nextDefinitions = mapped;
   }
-  if (patches.length === 0) return workflow;
-  const patchByNodeId = new Map(patches.map((p) => [p.nodeId, p]));
+  if (rootNodes === workflow.nodes && nextDefinitions === definitions) return workflow;
   return {
     ...workflow,
-    nodes: workflow.nodes.map((node) => {
-      const patch = patchByNodeId.get(node.id);
-      if (!patch || !Array.isArray(node.widgets_values)) return node;
-      const newValues = [...node.widgets_values];
-      newValues[patch.seedIndex] = patch.value;
-      return { ...node, widgets_values: newValues };
+    nodes: rootNodes,
+    ...(nextDefinitions !== definitions && {
+      definitions: { ...workflow.definitions, subgraphs: nextDefinitions },
     }),
-  };
+  } as Workflow;
 }
 
 export function inferSeedMode(

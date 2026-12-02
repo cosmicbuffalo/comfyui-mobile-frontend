@@ -17,6 +17,13 @@ import { ensureViewerImageIdentity, type ViewerImage } from '@/utils/viewerImage
 export interface ViewerPickAction {
   /** Button label, already translated by whoever registered the action. */
   label: string;
+  /**
+   * Label for the item the picker has already chosen — paging onto it turns the
+   * offer into "keep what you have" rather than a change. Falls back to `label`.
+   */
+  selectedLabel?: string;
+  /** True for the item the picker currently holds as its selection. */
+  isSelected?: (item: ViewerImage) => boolean;
   /** False for an item this picker cannot accept (wrong media type, a folder). */
   canPick?: (item: ViewerImage) => boolean;
   onPick: (item: ViewerImage) => void;

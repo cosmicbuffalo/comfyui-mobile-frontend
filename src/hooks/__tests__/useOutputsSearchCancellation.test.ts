@@ -19,11 +19,30 @@ function deferredSearch() {
 
 beforeEach(() => {
   search.mockReset();
-  useOutputsStore.setState({ source: 'output', currentFolder: null, favorites: [], rejected: [], isLoading: false });
+  useOutputsStore.setState({ source: 'output', currentFolder: null, favorites: [], rejected: [], isLoading: false, tabViews: {} });
   useOutputsStore.getState().clearPromptSearch();
 });
 
 describe('prompt search request lifetime', () => {
+  it('isolates a pending search across same-location tabs and resumes it on return', async () => {
+    useOutputsStore.setState({
+      tabs: [{ id: 'a', source: 'output', folder: null }, { id: 'b', source: 'output', folder: null }],
+      activeTabId: 'a',
+    });
+    const pending = deferredSearch();
+    const files: FileItem[] = [{ id: 'output/cat.png', name: 'cat.png', type: 'image' }];
+    search.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(files);
+    const running = useOutputsStore.getState().runPromptSearch('cat');
+    await vi.waitFor(() => expect(search).toHaveBeenCalledOnce());
+    useOutputsStore.getState().switchToTab('b');
+    pending.resolve(files);
+    await running;
+    expect(useOutputsStore.getState()).toMatchObject({ promptSearchActive: false, promptSearchLoading: false });
+    useOutputsStore.getState().switchToTab('a');
+    await vi.waitFor(() => expect(useOutputsStore.getState().promptSearchQuery).toBe('cat'));
+    expect(search).toHaveBeenCalledTimes(2);
+    expect(useOutputsStore.getState().promptSearchResults).toEqual(files);
+  });
   it('applies a completed search while it is still current', async () => {
     const files: FileItem[] = [{ id: 'output/cat.png', name: 'cat.png', type: 'image' }];
     search.mockResolvedValueOnce(files);

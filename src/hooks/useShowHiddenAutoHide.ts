@@ -1,8 +1,5 @@
 import { useEffect } from 'react';
-import { useShowHiddenStore } from './useShowHidden';
-
-/** How often the idle wait is checked while the app is on screen. */
-const IDLE_POLL_MS = 30_000;
+import { IDLE_POLL_MS, useShowHiddenStore } from './useShowHidden';
 
 /** Events that count as someone still being here. */
 const ACTIVITY_EVENTS = ['pointerdown', 'keydown', 'wheel', 'touchstart', 'focus'] as const;
@@ -38,7 +35,12 @@ export function useShowHiddenAutoHide() {
       else noteForegrounded(Date.now());
     };
     const handleHide = () => { noteBackgrounded(Date.now()); };
-    const handleActivity = () => { noteActivity(Date.now()); };
+    // Settle a departure the page was never told about before the first touch
+    // (or the window focus on return) restarts the idle wait.
+    const handleActivity = () => {
+      if (document.visibilityState === 'visible') noteForegrounded(Date.now());
+      noteActivity(Date.now());
+    };
 
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('pagehide', handleHide);

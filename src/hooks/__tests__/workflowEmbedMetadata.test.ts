@@ -247,18 +247,29 @@ describe('embed workflow metadata', () => {
     expect(embedded.extra?.VHS_latentpreviewrate).toBe(0);
   });
 
-  it('pauses latent previews in low resource mode without changing the saved method', async () => {
+  it('sends preview method "none" in low resource mode, as stock sends any method but default, without changing the saved method', async () => {
     useWorkflowStore.getState().setNodeTypes({} as NodeTypes);
     useWorkflowStore.getState().loadWorkflow(loadFixtureWorkflow(), 'low-resource.json', { fresh: true });
     useGenerationSettingsStore.setState({ previewMethod: 'taesd', lowResourceMode: true });
     const request = await queueAndGetPromptRequest();
     const embedded = (request.extra_data?.extra_pnginfo as { workflow?: Workflow } | undefined)?.workflow as Workflow;
-    expect(request.extra_data?.preview_method).toBeUndefined();
+    expect(request.extra_data?.preview_method).toBe('none');
     expect(embedded.extra?.VHS_latentpreview).toBe(false);
     expect(useGenerationSettingsStore.getState().previewMethod).toBe('taesd');
   });
 
-  it('disables imported VHS latent animation when mobile previews are off', async () => {
+  it('stamps the user VHS output settings over the ones the workflow saved, as VHS graphToPrompt does', async () => {
+    const workflow = { ...loadFixtureWorkflow(), extra: { VHS_MetadataImage: false, VHS_KeepIntermediate: false, VHS_latentpreviewrate: 8 } };
+    useWorkflowStore.getState().setNodeTypes({ VHS_VideoCombine: { input: { required: {} }, output: [], name: 'VHS_VideoCombine' } } as unknown as NodeTypes);
+    useWorkflowStore.getState().loadWorkflow(workflow, 'author-vhs.json', { fresh: true });
+
+    const embedded = await queueAndGetEmbeddedWorkflow();
+    expect(embedded.extra?.VHS_MetadataImage).toBe(true);
+    expect(embedded.extra?.VHS_KeepIntermediate).toBe(true);
+    expect(embedded.extra?.VHS_latentpreviewrate).toBe(0);
+  });
+
+  it('disables imported VHS latent animation and sends preview method "none" when mobile previews are off', async () => {
     const workflow = { ...loadFixtureWorkflow(), extra: { VHS_latentpreview: true } };
     useWorkflowStore.getState().setNodeTypes({} as NodeTypes);
     useWorkflowStore.getState().loadWorkflow(workflow, 'desktop-vhs.json', { fresh: true });
@@ -266,7 +277,7 @@ describe('embed workflow metadata', () => {
 
     const request = await queueAndGetPromptRequest();
     const embedded = (request.extra_data?.extra_pnginfo as { workflow?: Workflow } | undefined)?.workflow as Workflow;
-    expect(request.extra_data?.preview_method).toBeUndefined();
+    expect(request.extra_data?.preview_method).toBe('none');
     expect(embedded.extra?.VHS_latentpreview).toBe(false);
   });
 });

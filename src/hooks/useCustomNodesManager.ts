@@ -1,18 +1,28 @@
 import { create } from 'zustand';
-import type { CustomNodeFilterValue } from '@/utils/customNodesManager';
+
+/** The custom nodes manager's tabs. */
+export type CustomNodesTab = 'installed' | 'updates' | 'discover' | 'workflow';
+
+export interface CustomNodesManagerRequest {
+  tab?: CustomNodesTab;
+  search?: string;
+}
 
 interface CustomNodesManagerState {
-  // A pending request to open the Custom Nodes Manager, optionally pre-filtered
-  // (e.g. to "Missing" from the missing-nodes dialog) and pre-searched (e.g. a
-  // specific missing node type from its on-canvas popover). AppMenu (which owns
-  // the modal) consumes it. `''` filter means the default "All" view.
-  request: { filter: CustomNodeFilterValue; search?: string } | null;
-  open: (filter?: CustomNodeFilterValue, search?: string) => void;
+  // A pending request to open the custom nodes manager (Settings › Custom
+  // nodes on desktop, its own page on phones), optionally on a tab, searched,
+  // or with a pack selected. AppMenu opens it; the manager reads `view`.
+  request: CustomNodesManagerRequest | null;
+  /** The latest request, for the manager to show (it compares identity, so
+   *  asking again while it's open still applies). */
+  view: CustomNodesManagerRequest | null;
+  open: (request?: CustomNodesManagerRequest) => void;
   consume: () => void;
 }
 
 export const useCustomNodesManager = create<CustomNodesManagerState>((set) => ({
   request: null,
-  open: (filter, search) => set({ request: { filter: filter ?? '', search } }),
+  view: null,
+  open: (request = {}) => set({ request, view: request }),
   consume: () => set({ request: null }),
 }));

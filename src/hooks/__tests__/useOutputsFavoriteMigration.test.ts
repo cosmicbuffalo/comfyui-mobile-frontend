@@ -28,13 +28,13 @@ describe('legacy favorite migration', () => {
   });
 
   it('completes even when a favorited file has since been deleted', async () => {
-    // The server refuses a path with nothing on disk (409). Counting that as a
+    // The server answers 404 for a path with nothing on disk. Counting that as a
     // failure pins the source as unmigrated forever, so every listing first
     // re-POSTs the entire favorites list, one sequential request at a time.
     useOutputsStore.setState({ favorites: ['output/gone.png', 'output/kept.png'] });
     mockSetFileState.mockImplementation(async (_source, path) => {
       if (path === 'gone.png') {
-        throw new FileStateError('File is not ready or changed while being read; retry', 409);
+        throw new FileStateError('File not found', 404);
       }
     });
 

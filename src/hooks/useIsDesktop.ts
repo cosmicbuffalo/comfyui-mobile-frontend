@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useState } from 'react';
 
 // Width at/above which the app switches to its "desktop" form factor: roomier
 // queue layout (items can fill the screen, outputs arranged in a row), no
@@ -16,8 +16,18 @@ export function isDesktopViewport(): boolean {
   return window.matchMedia(DESKTOP_QUERY).matches;
 }
 
-// Reactive desktop-form-factor flag that updates on viewport resize.
-export function useIsDesktop(): boolean {
+/**
+ * Marks a subtree that renders at phone width even on a desktop screen: the
+ * Queue and Outputs drawers beside the Workflow panel. Inside it the desktop
+ * flag reads false, so their cards take the narrow layout they get on a phone.
+ */
+const NarrowLayoutContext = createContext(false);
+
+/**
+ * The screen's form factor, ignoring any narrow subtree: for layout that
+ * spans the whole screen (the desktop drawers themselves).
+ */
+export function useIsDesktopViewport(): boolean {
   const [isDesktop, setIsDesktop] = useState(isDesktopViewport);
 
   useEffect(() => {
@@ -30,4 +40,11 @@ export function useIsDesktop(): boolean {
   }, []);
 
   return isDesktop;
+}
+
+// Reactive desktop-form-factor flag that updates on viewport resize.
+export function useIsDesktop(): boolean {
+  const narrow = useContext(NarrowLayoutContext);
+  const isDesktop = useIsDesktopViewport();
+  return isDesktop && !narrow;
 }

@@ -80,6 +80,13 @@ export function useLongPress({
     // Secondary buttons and non-primary contacts of a multi-touch gesture are
     // not presses.
     if (!enabled || event.button !== 0 || event.isPrimary === false) return;
+    // A press on a control inside the element (a tile's favorite button) is
+    // that control's. Capturing the pointer here would retarget its click to
+    // the element, so the control would never see it.
+    const control = event.target instanceof Element
+      ? event.target.closest('button, a[href], input, select, textarea')
+      : null;
+    if (control && control !== event.currentTarget && event.currentTarget.contains(control)) return;
     cancel();
     triggeredRef.current = false;
     startRef.current = { x: event.clientX, y: event.clientY };

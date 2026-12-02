@@ -32,10 +32,17 @@ function makeTypeWorkflow(): Workflow {
   const def: WorkflowSubgraphDefinition = {
     id: SG,
     name: 'Layer {n}',
-    inputs: [{ id: 'i1', name: 'prompt', type: 'STRING', linkIds: [] }],
+    inputs: [{ id: 'i1', name: 'prompt', type: 'STRING', linkIds: [1] }],
     outputs: [],
-    nodes: [makeNode(100, { type: 'KSampler', widgets_values: [20] })],
-    links: [],
+    nodes: [
+      makeNode(100, { type: 'KSampler', widgets_values: [20] }),
+      makeNode(101, {
+        type: 'CLIPTextEncode',
+        inputs: [{ name: 'text', type: 'STRING', widget: { name: 'text' }, link: 1 }],
+        widgets_values: [''],
+      }),
+    ],
+    links: [{ id: 1, origin_id: -10, origin_slot: 0, target_id: 101, target_slot: 0, type: 'STRING' }],
     groups: [],
     extra: { 'comfyui-mobile': { nextInstanceNumber: 3 } },
   };

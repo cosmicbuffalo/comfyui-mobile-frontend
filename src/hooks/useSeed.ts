@@ -1,7 +1,9 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
+import { accountLocalStorage } from '@/utils/accountLocalStorage';
 import type { NodeTypes, Workflow } from '@/api/types';
 import type { SeedMode } from '@/hooks/useWorkflow';
+import type { SeedLastValues } from '@/hooks/useWorkflow/state';
 import { isSubgraphPlaceholder } from '@/utils/canonicalWorkflowOps';
 import { resolveSeedWidgetIndex } from '@/hooks/useWorkflow/seedExpansion';
 import {
@@ -11,8 +13,6 @@ import {
   generateSeedFromNode,
   nodeTypeStripsSeedControl,
 } from '@/utils/seedUtils';
-
-export type SeedLastValues = Record<number, number | null>;
 
 interface SeedModeContext {
   workflow: Workflow | null;
@@ -128,7 +128,7 @@ export const useSeedStore = create<SeedState>()(
     }),
     {
       name: 'seed-storage',
-      storage: createJSONStorage(() => localStorage),
+      storage: createJSONStorage(accountLocalStorage),
       partialize: (state) => ({
         seedModes: state.seedModes,
         seedLastValues: state.seedLastValues

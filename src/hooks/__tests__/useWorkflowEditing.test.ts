@@ -397,25 +397,6 @@ describe('useWorkflow editing actions', () => {
     });
   });
 
-  it('keeps only the most recently cycled connection highlight and removes it when off', () => {
-    useWorkflowStore.setState({
-      ...rootNodeStableRegistry([1, 2]),
-      connectionHighlightModes: {
-        [rootNodeHierarchicalKey(1)]: 'both',
-      },
-    });
-
-    useWorkflowStore.getState().cycleConnectionHighlight(rootNodeHierarchicalKey(2));
-    expect(useWorkflowStore.getState().connectionHighlightModes).toEqual({
-      [rootNodeHierarchicalKey(2)]: 'inputs',
-    });
-
-    useWorkflowStore.getState().cycleConnectionHighlight(rootNodeHierarchicalKey(2));
-    useWorkflowStore.getState().cycleConnectionHighlight(rootNodeHierarchicalKey(2));
-    useWorkflowStore.getState().cycleConnectionHighlight(rootNodeHierarchicalKey(2));
-    expect(useWorkflowStore.getState().connectionHighlightModes).toEqual({});
-  });
-
   it('clears stale executing node details when a new prompt starts without node identity', () => {
     useWorkflowStore.setState({
       workflow: makeWorkflow([makeNode(1), makeNode(2)], []),
@@ -833,6 +814,50 @@ describe('useWorkflow editing actions', () => {
     expect(next.workflow?.links).toContainEqual([1, 2, 0, 1, 0, 'MODEL']);
   });
 
+  it('adds and connects a node whose only fitting output is a MatchType slot', () => {
+    // The picker lists such a node for any input. Its declared output type is
+    // the COMFY_MATCHTYPE_V3 token, which names no real socket type.
+    const target = makeNode(1, {
+      pos: [140, 150],
+      type: 'TestNode',
+      inputs: [{ name: 'model', type: 'MODEL', link: null }],
+    });
+    const groupKey = makeLocationPointer({ type: 'group', groupId: 10, subgraphId: null });
+    useWorkflowStore.setState({
+      workflow: makeWorkflow([target], []),
+      nodeTypes: {
+        ...nodeTypes,
+        MatchNode: {
+          input: { required: {} },
+          output: ['COMFY_MATCHTYPE_V3'],
+          output_name: ['output'],
+          output_matchtypes: ['T'],
+          name: 'MatchNode',
+          display_name: 'Match Node',
+          description: '',
+          python_module: '',
+          category: 'test',
+        },
+      },
+      ...rootNodeStableRegistry([1]),
+      mobileLayout: {
+        root: [{ type: 'group', id: 10, subgraphId: null, itemKey: groupKey }],
+        groups: { [groupKey]: [{ type: 'node', id: 1 }] },
+        subgraphs: {},
+        hiddenBlocks: {},
+      },
+    });
+
+    const newId = useWorkflowStore.getState().addNodeAndConnect(
+      'MatchNode', rootNodeHierarchicalKey(1), 0, 0,
+    );
+    const next = useWorkflowStore.getState();
+
+    expect(newId).toBe(2);
+    expect(next.workflow?.nodes.find((n) => n.id === 1)?.inputs[0]?.link).not.toBeNull();
+    expect(next.workflow?.links.some((link) => Array.isArray(link) && link[1] === 2 && link[3] === 1)).toBe(true);
+  });
+
   it('adds a connection-picker node to the receiving node\'s group inside a subgraph', () => {
     // The scope view addNode builds for positioning swaps the root node list
     // for the subgraph's, so resolving the neighbour against it read an inner
@@ -995,6 +1020,49 @@ describe('useWorkflow editing actions', () => {
     // Stale width/crop are gone; scale_method keeps its value instead of being
     // read out of a leftover slot.
     expect(next?.widgets_values).toEqual(['by factor', 2.0, 'nearest']);
+  });
+
+  it('updateNodeWidget resizes a KJNodes inputcount node and drops the links of removed sockets', () => {
+    const kjTypes = {
+      JoinStringMulti: {
+        input: { required: {
+          inputcount: ['INT', { default: 2, min: 2, max: 1000 }],
+          string_1: ['STRING', { default: '', forceInput: true }],
+          string_2: ['STRING', { default: '', forceInput: true }],
+          delimiter: ['STRING', { default: ' ' }],
+        } },
+        input_order: { required: ['inputcount', 'string_1', 'string_2', 'delimiter'] },
+        output: ['STRING'], output_name: ['string'], name: 'JoinStringMulti', display_name: 'Join String Multi',
+        description: '', python_module: '', category: 'KJNodes/text',
+      },
+    } as unknown as NodeTypes;
+    const source = makeNode(1, { outputs: [{ name: 'STRING', type: 'STRING', links: [5, 6] }] });
+    const join = makeNode(2, {
+      type: 'JoinStringMulti',
+      inputs: [
+        { name: 'string_1', type: 'STRING', link: 5 },
+        { name: 'string_2', type: 'STRING', link: 6 },
+      ],
+      widgets_values: [2, ' '],
+    });
+    useWorkflowStore.setState({
+      workflow: makeWorkflow([source, join], [[5, 1, 0, 2, 0, 'STRING'], [6, 1, 0, 2, 1, 'STRING']]),
+      nodeTypes: kjTypes,
+      ...rootNodeStableRegistry([1, 2]),
+    });
+
+    useWorkflowStore.getState().updateNodeWidget(rootNodeHierarchicalKey(2), 0, 3, 'inputcount');
+    let next = useWorkflowStore.getState().workflow!;
+    expect(next.nodes.find((n) => n.id === 2)?.inputs.map((input) => [input.name, input.link])).toEqual([
+      ['string_1', 5], ['string_2', 6], ['string_3', null],
+    ]);
+    expect(next.nodes.find((n) => n.id === 2)?.widgets_values).toEqual([3, ' ']);
+
+    useWorkflowStore.getState().updateNodeWidget(rootNodeHierarchicalKey(2), 0, 1, 'inputcount');
+    next = useWorkflowStore.getState().workflow!;
+    expect(next.nodes.find((n) => n.id === 2)?.inputs.map((input) => input.name)).toEqual(['string_1']);
+    expect(next.links.map((link) => link[0])).toEqual([5]);
+    expect(next.nodes.find((n) => n.id === 1)?.outputs[0].links).toEqual([5]);
   });
 
   it('updateNodeWidget reconciles pins and stale index maps across a DynamicCombo branch change', () => {
@@ -1370,55 +1438,6 @@ describe('useWorkflow editing actions', () => {
     expect(subgraph?.links).toEqual([]);
     expect(subgraph?.nodes.find((node) => node.id === 2)?.outputs[0].links).toBeNull();
     expect(subgraph?.nodes.find((node) => node.id === 3)?.outputs).toEqual([]);
-  });
-
-  it('setMobileLayout updates layout', () => {
-    const layout: MobileLayout = {
-      root: [{ type: 'node', id: 3 }, { type: 'node', id: 1 }, { type: 'node', id: 2 }],
-      groups: {},
-      subgraphs: {},
-      hiddenBlocks: {}
-    };
-    useWorkflowStore.getState().setMobileLayout(layout);
-    expect(flattenLayoutToNodeOrder(useWorkflowStore.getState().mobileLayout!)).toEqual([3, 1, 2]);
-  });
-
-  it('rekeys node identity when node moves across subgraph scope', () => {
-    const nodeId = 1;
-    const itemKey = rootNodeHierarchicalKey(nodeId);
-    useWorkflowStore.setState({
-      ...rootNodeStableRegistry([nodeId]),
-      collapsedItems: {
-        [itemKey]: true
-      },
-      mobileLayout: {
-        root: [{ type: 'node', id: nodeId }],
-        groups: {},
-        subgraphs: {},
-        hiddenBlocks: {}
-      }
-    });
-
-    const movedLayout: MobileLayout = {
-      root: [{ type: 'subgraph', id: 'sg-a' }],
-      groups: {},
-      subgraphs: {
-        'sg-a': [{ type: 'node', id: nodeId }]
-      },
-      hiddenBlocks: {}
-    };
-
-    useWorkflowStore.getState().setMobileLayout(movedLayout);
-    const next = useWorkflowStore.getState();
-    const movedPointer = makeLocationPointer({
-      type: 'node',
-      nodeId,
-      subgraphId: 'sg-a'
-    });
-
-    expect(next.itemKeyByPointer[movedPointer]).toBe(movedPointer);
-    expect(next.pointerByHierarchicalKey[movedPointer]).toBe(movedPointer);
-    expect(next.collapsedItems[movedPointer]).toBeUndefined();
   });
 
   it('addNode uses subgraph-scope fallback placement when target subgraph is empty', () => {
@@ -2825,6 +2844,92 @@ describe('useWorkflow editing actions', () => {
     expect(embedded.nodes.find((n) => n.id === 2)?.mode).toBe(4);
   });
 
+  it('connectNodes grows an ImpactSwitch and an rgthree Any Switch by one socket', () => {
+    const source = makeNode(1, { outputs: [{ name: 'IMAGE', type: 'IMAGE', links: [] }] });
+    const impact = makeNode(2, {
+      type: 'ImpactSwitch',
+      inputs: [{ name: 'select', type: 'INT', link: null, widget: { name: 'select' } }, { name: 'input1', type: '*', link: null }],
+      outputs: [{ name: '*', type: '*', links: [] }],
+    });
+    const anySwitch = makeNode(3, {
+      type: 'Any Switch (rgthree)',
+      inputs: ['01', '02', '03', '04', '05'].map((n) => ({ name: `any_${n}`, type: '*', link: null })),
+      outputs: [{ name: '*', type: '*', links: [] }],
+    });
+    useWorkflowStore.setState({
+      workflow: makeWorkflow([source, impact, anySwitch], []),
+      nodeTypes: queueNodeTypes,
+      ...rootNodeStableRegistry([1, 2, 3]),
+    });
+
+    useWorkflowStore.getState().connectNodes(rootNodeHierarchicalKey(1), 0, rootNodeHierarchicalKey(2), 1, 'IMAGE');
+    useWorkflowStore.getState().connectNodes(rootNodeHierarchicalKey(1), 0, rootNodeHierarchicalKey(3), 0, 'IMAGE');
+
+    const nodes = useWorkflowStore.getState().workflow!.nodes;
+    expect(nodes.find((n) => n.id === 2)?.inputs.map((i) => [i.name, i.type, i.link != null])).toEqual([
+      ['select', 'INT', false], ['input1', 'IMAGE', true], ['input2', 'IMAGE', false],
+    ]);
+    expect(nodes.find((n) => n.id === 2)?.outputs[0].type).toBe('IMAGE');
+    expect(nodes.find((n) => n.id === 3)?.inputs.map((i) => [i.name, i.type])).toEqual([
+      ['any_01', 'IMAGE'], ['any_02', 'IMAGE'], ['any_03', 'IMAGE'], ['any_04', 'IMAGE'], ['any_05', 'IMAGE'],
+    ]);
+  });
+
+  it('connectNodes types the link like stock, from both slots, whatever type the caller passes', () => {
+    const source = makeNode(1, { outputs: [{ name: 'IMAGE', type: 'IMAGE', links: [] }, { name: 'FLOAT', type: 'FLOAT', links: [] }] });
+    const impact = makeNode(2, {
+      type: 'ImpactSwitch',
+      inputs: [{ name: 'select', type: 'INT', link: null, widget: { name: 'select' } }, { name: 'input1', type: '*', link: null }],
+      outputs: [{ name: '*', type: '*', links: [] }],
+    });
+    const consumer = makeNode(3, { inputs: [{ name: 'value', type: 'INT,FLOAT', link: null }] });
+    useWorkflowStore.setState({
+      workflow: makeWorkflow([source, impact, consumer], []),
+      nodeTypes: queueNodeTypes,
+      ...rootNodeStableRegistry([1, 2, 3]),
+    });
+
+    // The connection picker passes the input's own type.
+    useWorkflowStore.getState().connectNodes(rootNodeHierarchicalKey(1), 0, rootNodeHierarchicalKey(2), 1, '*');
+    useWorkflowStore.getState().connectNodes(rootNodeHierarchicalKey(1), 1, rootNodeHierarchicalKey(3), 0, 'INT,FLOAT');
+
+    const wf = useWorkflowStore.getState().workflow!;
+    expect((wf.links as WorkflowLink[]).map((l) => [l[3], l[5]])).toEqual([[2, 'IMAGE'], [3, 'FLOAT']]);
+    expect(wf.nodes.find((n) => n.id === 2)?.inputs.map((i) => [i.name, i.type])).toEqual([
+      ['select', 'INT'], ['input1', 'IMAGE'], ['input2', 'IMAGE'],
+    ]);
+    expect(wf.nodes.find((n) => n.id === 2)?.outputs[0].type).toBe('IMAGE');
+  });
+
+  it('setContainerModes mutes several groups in one undo step', () => {
+    const firstKey = makeLocationPointer({ type: 'group', groupId: 10, subgraphId: null });
+    const secondKey = makeLocationPointer({ type: 'group', groupId: 20, subgraphId: null });
+    const wf = makeWorkflow([
+      makeNode(1, { pos: [150, 150] }),
+      makeNode(2, { pos: [1150, 150] }),
+    ], []);
+    wf.groups = [
+      { id: 10, itemKey: firstKey, title: 'First', color: '#fff', bounding: [100, 100, 300, 300] },
+      { id: 20, itemKey: secondKey, title: 'Second', color: '#fff', bounding: [1100, 100, 300, 300] },
+    ];
+    const nodeRegistry = rootNodeStableRegistry([1, 2]);
+    useWorkflowStore.setState({
+      workflow: wf,
+      ...nodeRegistry,
+      itemKeyByPointer: { ...nodeRegistry.itemKeyByPointer, [firstKey]: firstKey, [secondKey]: secondKey },
+      pointerByHierarchicalKey: { ...nodeRegistry.pointerByHierarchicalKey, [firstKey]: firstKey, [secondKey]: secondKey },
+    });
+
+    useWorkflowStore.getState().setContainerModes([
+      { itemKey: firstKey, mode: 2 },
+      { itemKey: secondKey, mode: 2 },
+    ]);
+
+    const next = useWorkflowStore.getState().workflow;
+    expect(next?.nodes.find((n) => n.id === 1)?.mode).toBe(2);
+    expect(next?.nodes.find((n) => n.id === 2)?.mode).toBe(2);
+  });
+
   it('bypasses nodes in descendant groups in the same graph scope', () => {
     const outerKey = makeLocationPointer({ type: 'group', groupId: 10, subgraphId: null });
     const innerKey = makeLocationPointer({ type: 'group', groupId: 20, subgraphId: null });
@@ -3819,23 +3924,25 @@ describe('popWidgetToPrimitive', () => {
     });
   });
 
-  describe('primitive value write-back on delete/disconnect', () => {
-    // Two CLIPTextEncode targets fed by one PrimitiveString (fan-out).
-    const setupFanOut = (primitiveWidgets: unknown) => {
+  describe('a primitive leaves its targets their own values on delete/disconnect', () => {
+    // Two CLIPTextEncode targets fed by one primitive (fan-out). Stock's
+    // PrimitiveNode only resets itself on disconnect (onLastDisconnect); the
+    // target keeps whatever its widget holds.
+    const setupFanOut = (type: string, primitiveWidgets: unknown) => {
       const primitive = makeNode(9, {
-        type: 'PrimitiveString',
+        type,
         widgets_values: primitiveWidgets as string[],
         outputs: [{ name: 'STRING', type: 'STRING', links: [70, 71] }],
       });
       const targetA = makeNode(1, {
         type: 'CLIPTextEncode',
         inputs: [{ name: 'text', type: 'STRING', widget: { name: 'text' }, link: 70 }],
-        widgets_values: ['stale a'],
+        widgets_values: ['own a'],
       });
       const targetB = makeNode(2, {
         type: 'CLIPTextEncode',
         inputs: [{ name: 'text', type: 'STRING', widget: { name: 'text' }, link: 71 }],
-        widgets_values: ['stale b'],
+        widgets_values: ['own b'],
       });
       useWorkflowStore.setState({
         workflow: makeWorkflow(
@@ -3853,133 +3960,41 @@ describe('popWidgetToPrimitive', () => {
       useWorkflowStore.getState().workflow?.nodes.find((n) => n.id === id)
         ?.widgets_values as unknown[] | undefined;
 
-    it('deleting a primitive writes its current value into every widget it fed', () => {
-      setupFanOut(['edited prompt']);
+    it.each(['PrimitiveNode', 'PrimitiveString'])('deleting a %s leaves every target its own value', (type) => {
+      setupFanOut(type, ['primitive value']);
       useWorkflowStore.getState().deleteNode(rootNodeHierarchicalKey(9), false);
 
-      expect(widgetsOf(1)).toEqual(['edited prompt']);
-      expect(widgetsOf(2)).toEqual(['edited prompt']);
+      expect(widgetsOf(1)).toEqual(['own a']);
+      expect(widgetsOf(2)).toEqual(['own b']);
       const nodes = useWorkflowStore.getState().workflow?.nodes ?? [];
       expect(nodes.find((n) => n.id === 1)?.inputs[0]?.link).toBeNull();
     });
 
-    it('disconnecting one input writes back only that target', () => {
-      setupFanOut(['edited prompt']);
+    it('disconnecting one input leaves that target its own value', () => {
+      setupFanOut('PrimitiveNode', ['primitive value']);
       useWorkflowStore.getState().disconnectInput(rootNodeHierarchicalKey(1), 0);
 
-      expect(widgetsOf(1)).toEqual(['edited prompt']);
-      expect(widgetsOf(2)).toEqual(['stale b']); // still connected
+      expect(widgetsOf(1)).toEqual(['own a']);
+      expect(widgetsOf(2)).toEqual(['own b']);
       const nodes = useWorkflowStore.getState().workflow?.nodes ?? [];
       expect(nodes.find((n) => n.id === 2)?.inputs[0]?.link).toBe(71);
     });
 
-    it('handles the legacy record widgets_values form on the primitive', () => {
-      setupFanOut({ value: 'record form' });
-      useWorkflowStore.getState().deleteNode(rootNodeHierarchicalKey(9), false);
-      expect(widgetsOf(1)).toEqual(['record form']);
-    });
-
-    it('pads sparse widgets_values so the value lands at the right index', () => {
-      // Target whose widget sits at index 2 (two widget inputs before it) but
-      // whose widgets_values array is empty.
-      const nodeTypesWide: NodeTypes = {
-        ...primitiveNodeTypes,
-        Wide: {
-          input: {
-            required: {
-              a: ['STRING', {}],
-              b: ['STRING', {}],
-              text: ['STRING', {}],
-            },
-          },
-          output: [],
-          output_name: [],
-          name: 'Wide',
-          display_name: 'Wide',
-          description: '',
-          python_module: '',
-          category: '',
-        },
-      };
-      const primitive = makeNode(9, {
-        type: 'PrimitiveString',
-        widgets_values: ['deep value'],
-        outputs: [{ name: 'STRING', type: 'STRING', links: [70] }],
-      });
-      const target = makeNode(1, {
-        type: 'Wide',
-        inputs: [
-          { name: 'a', type: 'STRING', widget: { name: 'a' }, link: null },
-          { name: 'b', type: 'STRING', widget: { name: 'b' }, link: null },
-          { name: 'text', type: 'STRING', widget: { name: 'text' }, link: 70 },
-        ],
-        widgets_values: [],
-      });
-      useWorkflowStore.setState({
-        workflow: makeWorkflow([primitive, target], [[70, 9, 0, 1, 2, 'STRING']]),
-        nodeTypes: nodeTypesWide,
-        ...rootNodeStableRegistry([1, 9]),
-      });
-
-      useWorkflowStore.getState().deleteNode(rootNodeHierarchicalKey(9), false);
-      expect(widgetsOf(1)).toEqual([null, null, 'deep value']);
-    });
-
-    it('skips pure connection slots (no widget) and non-primitive sources', () => {
-      const source = makeNode(9, {
-        type: 'CLIPTextEncode', // not a primitive
-        widgets_values: ['not written'],
-        outputs: [{ name: 'CONDITIONING', type: 'CONDITIONING', links: [70] }],
-      });
-      const target = makeNode(1, {
-        type: 'CLIPTextEncode',
-        inputs: [{ name: 'cond', type: 'CONDITIONING', link: 70 }],
-        widgets_values: ['stale'],
-      });
-      useWorkflowStore.setState({
-        workflow: makeWorkflow([source, target], [[70, 9, 0, 1, 0, 'CONDITIONING']]),
-        nodeTypes: primitiveNodeTypes,
-        ...rootNodeStableRegistry([1, 9]),
-      });
-      useWorkflowStore.getState().deleteNode(rootNodeHierarchicalKey(9), false);
-      expect(widgetsOf(1)).toEqual(['stale']);
-    });
-
-    it('writes into a subgraph placeholder promoted widget (per-instance values)', () => {
-      const primitive = makeNode(9, {
-        type: 'PrimitiveString',
-        widgets_values: ['from primitive'],
-        outputs: [{ name: 'STRING', type: 'STRING', links: [70] }],
-      });
-      const placeholder = makeNode(1, {
-        type: 'SG-DEF',
-        inputs: [
-          { name: 'image', type: 'IMAGE', link: null },
-          { name: 'prompt', type: 'STRING', widget: { name: 'prompt' }, link: 70 },
-        ],
-        widgets_values: ['stale promoted'],
-      });
-      useWorkflowStore.setState({
-        workflow: {
-          ...makeWorkflow([primitive, placeholder], [[70, 9, 0, 1, 1, 'STRING']]),
-          definitions: {
-            subgraphs: [{ id: 'SG-DEF', nodes: [], links: [] }],
-          },
-        },
-        nodeTypes: primitiveNodeTypes,
-        ...rootNodeStableRegistry([1, 9]),
-      });
-
-      useWorkflowStore.getState().deleteNode(rootNodeHierarchicalKey(9), false);
-      // 'prompt' is the placeholder's first (and only) promoted input → index 0.
-      expect(widgetsOf(1)).toEqual(['from primitive']);
-    });
-
-    it('bulk delete via deleteSelectedItems inherits the write-back', () => {
-      setupFanOut(['bulk value']);
+    it('bulk delete via deleteSelectedItems leaves the targets alone too', () => {
+      setupFanOut('PrimitiveNode', ['bulk value']);
       useWorkflowStore.getState().deleteSelectedItems([rootNodeHierarchicalKey(9)]);
-      expect(widgetsOf(1)).toEqual(['bulk value']);
-      expect(widgetsOf(2)).toEqual(['bulk value']);
+      expect(widgetsOf(1)).toEqual(['own a']);
+      expect(widgetsOf(2)).toEqual(['own b']);
+    });
+
+    it('a target keeps the value an edit of the primitive wrote into it', () => {
+      setupFanOut('PrimitiveNode', ['primitive value']);
+      useWorkflowStore.getState().updateNodeWidget(rootNodeHierarchicalKey(9), 0, 'edited', 'value');
+      expect(widgetsOf(1)).toEqual(['edited']);
+
+      useWorkflowStore.getState().deleteNode(rootNodeHierarchicalKey(9), false);
+      expect(widgetsOf(1)).toEqual(['edited']);
+      expect(widgetsOf(2)).toEqual(['edited']);
     });
   });
 

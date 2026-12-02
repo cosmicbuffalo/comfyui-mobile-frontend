@@ -1,4 +1,6 @@
-import type { HistoryOutputImage, NodeTypes, Workflow } from "@/api/types";
+import type { NodeReplacement } from '@/utils/nodeReplacement';
+import type { HistoryOutputImage, NodeTypes, Workflow, WorkflowInput, WorkflowNode, WorkflowOutput } from "@/api/types";
+import type { SlotPlan } from "@/utils/nodeSlotEdit";
 import type { StoreApi } from "zustand/vanilla";
 import type { ScopeFrame } from "@/utils/canonicalWorkflowOps";
 import type { JumpAlignment } from "@/utils/workflowJumpDom";
@@ -19,16 +21,30 @@ import type { RepositionScrollTarget } from "./layoutOps";
  */
 
 // Internal type alias
+/** A scroll position kept against a card, which survives card heights changing. */
+export interface ScrollAnchor {
+  /** Item key of the first card at or below the top of the list. */
+  key: string;
+  /** How far that card's top sat below the list's top, in px (negative when it started above). */
+  offset: number;
+}
+
 export type SeedLastValues = Record<number, number | null>;
 
 // Node output images from execution
 export type NodeOutputImage = HistoryOutputImage;
 
+// In-memory previews streamed by KJ preview override nodes.
+export interface KjPreview {
+  sample: number;
+  total: number;
+  frames: { step: number; src: string; mime: string }[];
+}
+
 // Output of an Image Comparer node: the two sides to overlay (`a` vs `b`).
 export interface NodeComparerOutput {
   a: NodeOutputImage[];
   b: NodeOutputImage[];
-  video?: DenoVideoCompareMetadata;
 }
 
 // What CreateBoundingBoxes reported on its last run: the image it drew on and
@@ -36,38 +52,6 @@ export interface NodeComparerOutput {
 export interface NodeBoundingBoxOutput {
   background?: NodeOutputImage;
   dims?: [number, number];
-}
-
-export interface DenoVideoCompareAudio {
-  filename: string;
-  channels: number;
-  samples: number;
-  sample_rate: number;
-  dtype?: string;
-  layout?: string;
-}
-
-export interface DenoVideoCompareMetadata {
-  mode: 'Slider' | 'Side by Side' | 'Difference' | 'Toggle';
-  splitPosition: number;
-  toggleImage: 'A' | 'B';
-  swapped: boolean;
-  fps: number;
-  sourceFps: number;
-  duration: number;
-  frameCount: number;
-  subfolder: string;
-  haveA: boolean;
-  haveB: boolean;
-  aSourceWidth: number;
-  aSourceHeight: number;
-  bSourceWidth: number;
-  bSourceHeight: number;
-  aSourceCount: number;
-  bSourceCount: number;
-  audioA: DenoVideoCompareAudio | null;
-  audioB: DenoVideoCompareAudio | null;
-  error?: string;
 }
 
 // Track where the workflow was loaded from for reload functionality
@@ -78,6 +62,12 @@ export type WorkflowSource = (
   | { type: "file"; filePath: string; assetSource: "output" | "input" | "temp" }
   | { type: "other" }
 ) & { hidden?: boolean };
+
+/** A file in Outputs or Inputs a workflow was read out of. */
+export interface WorkflowOrigin {
+  source: "output" | "input";
+  filePath: string;
+}
 
 // A deferred loadWorkflow call, parked while the user picks which open tab to
 // close (when MAX_WORKFLOW_SESSIONS is already reached).
@@ -92,6 +82,14 @@ export interface LoadWorkflowOptions {
   source?: WorkflowSource;
   replaceActive?: boolean;
   navigate?: boolean;
+  /**
+   * Leave the image viewer open across the load. A load normally closes the
+   * viewer because it is about to be covered by the workflow panel; the
+   * "load this image into a workflow that isn't open yet" flow is the
+   * exception — it opens the workflow from inside the viewer and needs the
+   * viewer (and its node picker) to survive so the user can finish there.
+   */
+  keepViewerOpen?: boolean;
   pathAliasesResolved?: boolean;
   /**
    * The filename is app-generated (a pasted-workflow stamp, a history id, an
@@ -102,6 +100,11 @@ export interface LoadWorkflowOptions {
   filenameIsPlaceholder?: boolean;
   /** Executed API prompt embedded alongside an output workflow, when available. */
   executedPrompt?: unknown;
+  /**
+   * The content arrives having already taken in a hidden file: a copy of a
+   * tab that had. Any other load of new content starts unmarked.
+   */
+  consumedHiddenInput?: boolean;
 }
 
 // ─── Saved per-file state ─────────────────────────────────────────────────────────────
@@ -130,12 +133,14 @@ export interface SavedWorkflowState {
 // request state, and the session-registry fields themselves.
 export const SESSION_STATE_FIELDS = [
   "workflowSource",
+  "openedFrom",
   "workflow",
   "originalWorkflow",
   "diffBaseWorkflow",
   "lastEnqueuedWorkflow",
   "scopeStack",
   "workflowPanelScrollTops",
+  "workflowPanelScrollAnchors",
   "currentFilename",
   "filenameIsPlaceholder",
   "currentWorkflowKey",
@@ -149,15 +154,16 @@ export const SESSION_STATE_FIELDS = [
   "expandedNodeIdMap",
   "expandedNodePathMap",
   "executionStartTime",
-  "currentNodeStartTime",
   "nodeOutputs",
   "nodeComparerOutputs",
+  "nodeKjPreviews",
   "nodeTextOutputs",
   "nodeBoundingBoxOutputs",
   "latentPreviews",
   "latentPreviewTiles",
   "promptOutputs",
   "runCount",
+  "consumedHiddenInput",
   "isStopping",
   "workflowLoadedAt",
   "connectionHighlightModes",
@@ -185,6 +191,12 @@ export interface WorkflowSessionMeta {
 export interface WorkflowState {
   // Workflow source tracking for reload functionality
   workflowSource: WorkflowSource | null;
+  /**
+   * The output or input file the workflow was opened from, if it was. Kept
+   * apart from workflowSource, which a save rewrites to the saved file, so a
+   * tab's "Reveal in Outputs" still finds where it came from after saving.
+   */
+  openedFrom: WorkflowOrigin | null;
 
   // Workflow data
   workflow: Workflow | null;
@@ -199,6 +211,8 @@ export interface WorkflowState {
   // Per-session workflow panel scroll positions. Root and each subgraph
   // definition keep independent positions so instances of one type share it.
   workflowPanelScrollTops: Record<string, number>;
+  /** Where each view was scrolled to, as the top visible card and how far its top sat below the list's. */
+  workflowPanelScrollAnchors: Record<string, ScrollAnchor>;
   currentFilename: string | null;
   // True when currentFilename is an app-generated stand-in rather than a name
   // the user picked; Save then behaves as Save-As (see WorkflowTopBarControls).
@@ -226,14 +240,14 @@ export interface WorkflowState {
   // hierarchical prompt keys (e.g. "50:7") for scope-aware execution highlighting.
   expandedNodePathMap: Record<string, string>;
   executionStartTime: number | null;
-  currentNodeStartTime: number | null;
-  nodeDurationStats: Record<string, { avgMs: number; count: number }>;
   workflowDurationStats: Record<string, { avgMs: number; count: number }>;
 
   // Node output images (keyed by node ID)
   nodeOutputs: Record<string, NodeOutputImage[]>;
   // Image-comparer A/B outputs (keyed by node ID)
   nodeComparerOutputs: Record<string, NodeComparerOutput>;
+  // Transient KJ samples keyed by hierarchical key, never workflow JSON.
+  nodeKjPreviews: Record<string, KjPreview>;
   // Node text output previews (keyed by node ID)
   nodeTextOutputs: Record<string, string>;
   // What a bounding-box node reported on its last run (keyed by node ID).
@@ -242,6 +256,20 @@ export interface WorkflowState {
   // Prompt output images (keyed by prompt ID)
   promptOutputs: Record<string, HistoryOutputImage[]>;
   runCount: number;
+  /**
+   * This workflow has taken in a file that was hidden at the time it was picked.
+   *
+   * Set once, at the moment of the pick, where the file's own `hidden` flag is
+   * known exactly — source, folder inheritance and all — rather than re-derived
+   * later from a widget value that is only a bare relative path. Runs queued
+   * from this workflow are hidden, and saving it hides the saved file, so the
+   * mark survives into somewhere durable instead of living in this tab forever.
+   *
+   * Sticky on purpose: removing the input afterwards does not clear it. You
+   * still saw the thing, and what a run produced from it does not stop being
+   * related to it.
+   */
+  consumedHiddenInput: boolean;
   infiniteLoop: boolean;
   // True when the user just armed infinite mode but hasn't started a run yet.
   // Arming must NOT auto-start generation (that's the Run button's job); this
@@ -312,6 +340,8 @@ export interface WorkflowState {
   // belowNodeKey is given, the pasted nodes are placed directly below that node;
   // otherwise they go to the bottom of the scope. Returns the new node ids.
   pasteClipboard: (belowNodeKey?: HierarchicalKey | null) => number[] | null;
+  /** Add another instance of a subgraph type to the scope on screen; the new node's id. */
+  addSubgraphInstance: (subgraphId: string) => number | null;
   // Copy a whole container (group or subgraph placeholder) to the clipboard.
   copyContainer: (itemKey: HierarchicalKey) => void;
   // Duplicate a group and its direct contents without changing the clipboard.
@@ -487,6 +517,8 @@ export interface WorkflowState {
     nodeType: string,
     targetHierarchicalKey: HierarchicalKey,
     targetInputIndex: number,
+    // Which output of the new node to wire; defaults to the first that fits.
+    sourceOutputIndex?: number,
   ) => number | null;
   // "Pop out" a widget value into a new typed primitive node connected to the
   // widget's input slot. Creates PrimitiveString/Int/Float/Boolean below the
@@ -507,7 +539,6 @@ export interface WorkflowState {
     inputType: string,
   ) => number | null;
   mobileLayout: MobileLayout;
-  setMobileLayout: (layout: MobileLayout) => void;
   commitRepositionLayout: (layout: MobileLayout) => void;
   loadWorkflow: (
     workflow: Workflow,
@@ -519,9 +550,21 @@ export interface WorkflowState {
   // Tab management
   switchToSession: (id: string) => void;
   closeSession: (id: string) => void;
+  /** Opens a new tab with nothing loaded, which shows the start screen; the
+   *  next load fills it. False when every tab slot is taken. */
+  openEmptySession: () => boolean;
+  /** Points a tab at its file's new name after the file was renamed. */
+  /**
+   * A saved file or folder was renamed or moved (`toRel`), or deleted (null):
+   * point every tab, active or parked, that has a file at or under `fromRel`
+   * open at its new path, or detach it from the deleted file so Save asks
+   * for a name instead of quietly recreating it.
+   */
+  repointSavedWorkflow: (fromRel: string, toRel: string | null) => void;
   resolveCloseForNewWorkflow: (closeId: string) => void;
   cancelCloseForNewWorkflow: () => void;
-  setSavedWorkflow: (workflow: Workflow, filename: string) => void;
+  /** `savedFrom` is the working copy the save began with; edits made after it are kept. */
+  setSavedWorkflow: (workflow: Workflow, filename: string, sessionId?: string | null, savedFrom?: Workflow) => void;
   updateNodeWidget: (
     itemKey: HierarchicalKey,
     widgetIndex: number,
@@ -532,6 +575,29 @@ export interface WorkflowState {
     itemKey: HierarchicalKey,
     updates: Record<number, unknown>,
   ) => void;
+  // All widget writes of one edit plus the
+  // node.properties keys it deletes or sets, as one set(). No-op when all are empty.
+  applyNodeEdit: (
+    itemKey: HierarchicalKey,
+    widgetUpdates: Record<number, unknown>,
+    removeProperties?: string[],
+    setProperties?: Record<string, unknown>,
+    /** Replace positional values when pack UI adds or removes serialized controls. */
+    serializedWidgets?: unknown[] | Record<string, unknown>,
+  ) => void;
+  /** Slot edits from a desktop extension's panel; see applyNodeSlotEdit. */
+  editNodeSlots: (
+    itemKey: HierarchicalKey,
+    inputs?: SlotPlan<WorkflowInput>,
+    outputs?: SlotPlan<WorkflowOutput>,
+    /** Links to drop at both ends. */
+    disconnect?: number[],
+  ) => void;
+  /** Replace every node of a missing type with its registered replacement (stock's swap). */
+  replaceMissingNodeType: (
+    oldType: string,
+    replacement: NodeReplacement,
+  ) => { replaced: number; failed: number };
   // Power Puter (rgthree): its outputs widget doubles as the node's output slot
   // list, so setting it also rebuilds `node.outputs` and drops the links that
   // any removed slot was carrying. See `setPowerPuterOutputs` in nodeControl.ts.
@@ -608,6 +674,8 @@ export interface WorkflowState {
      * variation is never written back into the session's workflow.
      */
     variations?: WidgetVariationSpec,
+    /** The caller already shows this run's queue placeholder (the inner call of a wrapped Run). */
+    preparing?: boolean,
   ) => Promise<boolean>;
   saveCurrentWorkflowState: () => void;
   setNodeOutput: (
@@ -635,9 +703,9 @@ export interface WorkflowState {
   // a tile whose first frame has not arrived yet — the slot is held so tiles
   // don't reshuffle as the batch fills in.
   latentPreviewTiles: Record<string, (string | null)[]>;
-  setLatentPreview: (url: string, itemKey: string | null) => void;
-  setLatentPreviewTiles: (urls: (string | null)[], itemKey: string | null) => void;
-  clearAllLatentPreviews: (sessionId?: string | null) => void;
+  setLatentPreview: (url: string, itemKey: string | null, sessionId?: string | null) => void;
+  setLatentPreviewTiles: (urls: (string | null)[], itemKey: string | null, sessionId?: string | null) => void;
+  clearAllLatentPreviews: (sessionId?: string | null, keepBinaryOutputs?: boolean) => void;
   // Live latent preview keyed by prompt_id (global, not per-session) so the queue
   // card for an actively-generating prompt can show it — even for a run started
   // in a parked tab. `seq` is a monotonic recency stamp used by the card to
@@ -663,11 +731,12 @@ export interface WorkflowState {
   ) => void;
   clearPromptOutputs: (promptId?: string, sessionId?: string | null) => void;
   setRunCount: (count: number) => void;
+  /** Record that this workflow has taken in a file that was hidden when picked. */
+  markConsumedHiddenInput: () => void;
   setInfiniteLoop: (val: boolean) => void;
   setIsStopping: (val: boolean) => void;
   setSavingSessionId: (id: string | null) => void;
   setFollowQueue: (followQueue: boolean) => void;
-  cycleConnectionHighlight: (itemKey: HierarchicalKey) => void;
   setConnectionHighlightMode: (
     itemKey: HierarchicalKey,
     mode: "off" | "inputs" | "outputs" | "both",
@@ -679,6 +748,18 @@ export interface WorkflowState {
 
   setItemCollapsed: (itemKey: HierarchicalKey, collapsed: boolean) => void;
   bypassAllInContainer: (itemKey: HierarchicalKey, bypass: boolean) => void;
+  setContainerModes: (changes: Array<{ itemKey: HierarchicalKey; mode: number }>) => void;
+  /**
+   * A mode-controller node's edit in one undo step: node modes (in the
+   * controller's scope unless `subgraphId` says otherwise) and any of the
+   * controller's own widgets_values and properties, followed by the controllers' reactions.
+   */
+  setNodeModes: (
+    controllerKey: HierarchicalKey,
+    changes: Array<{ nodeId: number; mode: number; subgraphId?: string | null }>,
+    controllerWidgets?: Record<number, unknown>,
+    controllerProperties?: WorkflowNode['properties'],
+  ) => void;
 
   deleteContainer: (
     itemKey: HierarchicalKey,
@@ -752,7 +833,6 @@ export interface WorkflowState {
   updateWorkflowDuration: (signature: string, durationMs: number) => void;
   clearWorkflowCache: () => void;
   ensureHierarchicalKeysAndRepair: () => boolean;
-  applyControlAfterGenerate: (sessionId?: string | null) => void;
 
   // Scope navigation
   enterSubgraph: (placeholderNodeId: number) => void;

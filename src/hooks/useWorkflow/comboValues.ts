@@ -12,7 +12,7 @@ import {
   resolveComboOption,
   orderedInputNames,
 } from "@/utils/workflowInputs";
-import { isAnnotatedPath } from "@/utils/annotatedPath";
+import { isServerResolvedPath } from "@/utils/annotatedPath";
 
 /**
  * Widget-value normalization and load-error reporting for imported/restored
@@ -82,12 +82,12 @@ function collectWorkflowLoadErrors(
         : [rawValue];
       for (const rawEntry of rawValues) {
         const value = String(rawEntry);
-        // `sub/img.png [input]` names its own directory and is resolved by path
+        // `sub/img.png [input]` (or bare on a media combo) is resolved by path
         // on the server -- LoadImage validates it with exists_annotated_filepath,
         // not against its option list, which only ever holds top-level files.
         // The combo control accepts it on the same grounds; reporting it here
         // flagged every file picked out of a folder as missing on load.
-        const hasMatch = isAnnotatedPath(value) || resolveComboOption(rawEntry, comboOptions) !== undefined;
+        const hasMatch = isServerResolvedPath(value, inputOptions) || resolveComboOption(rawEntry, comboOptions) !== undefined;
 
         // Closed-enum combos are corrected at queue time. File-picker values
         // stay untouched, so report each missing multi-select member separately.

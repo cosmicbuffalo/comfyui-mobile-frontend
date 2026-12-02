@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { isEditingTarget } from '@/hooks/useHoverActionShortcuts';
 
 interface DeleteRejectedShortcutOptions {
   /**
@@ -7,28 +8,23 @@ interface DeleteRejectedShortcutOptions {
    * something the UI is not showing.
    */
   enabled: boolean;
-  /** Opens the same confirmation the menu entry does. Never deletes directly. */
+  /** Opens the same confirmation the menu entries do. Never deletes directly. */
   onTrigger: () => void;
 }
 
-/** True while the keystroke would be text editing rather than a command. */
-function isEditingTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable) return true;
-  const tag = target.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-}
-
 /**
- * Command/Ctrl + Delete for the "delete rejected" action of whichever panel
- * mounts this.
+ * Command/Ctrl + Delete for "Delete rejected". DeleteRejectedHost mounts it
+ * once at the app root, so it answers on every panel and drawer alike, and
+ * always reaches the same delete of every rejected file. Listens in the bubble
+ * phase so a surface with its own claim on the chord (the desktop Queue
+ * board's multi-picked jobs) can take it first and call preventDefault.
  *
  * Not the Finder chord it started as: Shift+Command+Delete never reaches the
  * page, because Chrome claims it for Clear Browsing Data before any listener
  * sees it. Shift is accepted but no longer required, so a browser that does
  * pass the full chord through still works.
  *
- * Always routed through the panel's existing confirmation dialog rather than
+ * Always routed through the shared confirmation dialog rather than
  * deleting outright — all the more so now that it is one modifier — and never
  * armed while a text field has focus, where Command+Delete means delete to the
  * start of the line.
@@ -36,7 +32,7 @@ function isEditingTarget(target: EventTarget | null): boolean {
  * Deliberately still armed under the full-screen viewer, which is where a user
  * culling rejects actually is. That puts a requirement on the caller: the
  * confirmation it opens MUST paint above the viewer (see `useAnyMediaViewerOpen`
- * and the `zIndex` both call sites pass). A dialog left at the default layer
+ * and the `zIndex` DeleteRejectedHost passes). A dialog left at the default layer
  * mounts below the viewer's overlay — invisible, unclickable, and with focus
  * already on its Delete button, which is one blind keypress from a destructive
  * action.
