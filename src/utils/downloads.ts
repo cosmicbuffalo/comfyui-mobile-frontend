@@ -93,10 +93,12 @@ interface ShareTarget {
  *
  * `photos` reports a real `ok`: the native app writes to PHPhotoLibrary itself
  * and calls back with the per-save result, so success there is observed rather
- * than assumed.
+ * than assumed. Slow saves return `completion` instead, letting callers release
+ * their spinner and still observe the eventual result.
  */
 export type DownloadOutcome =
   | { route: 'photos'; ok: boolean }
+  | { route: 'photos'; completion: Promise<boolean> }
   | { route: 'downloads'; started: boolean };
 
 export async function shareOrDownloadFile(
@@ -107,8 +109,17 @@ export async function shareOrDownloadFile(
   // Inside the native iOS app: route through the savePhoto JS channel — the
   // anchor click below is treated as a top-level navigation by WKWebView and
   // would trap the user on the bare image URL.
-  const native = saveToPhotosInNativeApp(src, filename);
-  if (native) return { route: 'photos', ok: await native };
+  let notifySlow!: () => void;
+  const slow = new Promise<void>((resolve) => { notifySlow = resolve; });
+  const native = saveToPhotosInNativeApp(src, filename, notifySlow);
+  if (native) {
+    // Release the caller's spinner on slow saves while preserving the real
+    // native result for feedback when the download eventually finishes.
+    return Promise.race([
+      native.then((ok): DownloadOutcome => ({ route: 'photos', ok })),
+      slow.then((): DownloadOutcome => ({ route: 'photos', completion: native })),
+    ]);
+  }
   try {
     const link = document.createElement('a');
     link.href = src;

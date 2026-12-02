@@ -43,6 +43,7 @@ describe('diffWorkflowChange', () => {
       structural: false,
       changedNodeIds: [],
       changedTargets: [],
+      seedChanges: [],
     });
   });
 
@@ -77,6 +78,7 @@ describe('diffWorkflowChange', () => {
     const d = diffWorkflowChange(before, after, nodeTypes);
     expect(d.meaningful).toBe(false);
     expect(d.changedNodeIds).toEqual([]);
+    expect(d.seedChanges).toEqual([{ subgraphId: null, nodeId: 1, widget: 'seed', widgetIndex: 0 }]);
   });
 
   it('flags a group change as structural', () => {

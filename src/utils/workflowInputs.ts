@@ -6,6 +6,8 @@ export {
   getWorkflowWidgetIndexMap,
   skipImplicitSeedControlSlot,
   hasSeedControlSlot,
+  valueControlSlotCount,
+  defaultValueControlValues,
   getNodePropertyWidgetIndexMap,
   getNodeWidgetIndexMap,
   isWidgetInputType,
@@ -18,6 +20,7 @@ export {
   orderedInputNames,
   getComboOptions,
   getDynamicComboSubInputs,
+  hasFormatWidgets,
   normalizeWidgetValue,
   normalizeComboValue,
   isFileLikeToken,
@@ -42,4 +45,4 @@ export {
   rebuildDynamicComboNode,
 } from './workflowInputs/dynamicComboRebuild';
 export type { ActiveNodeInputDefinition, DynamicComboNodeRebuild } from './workflowInputs/dynamicComboRebuild';
-export { resolveSource, buildWorkflowPromptInputs } from './workflowInputs/promptInputs';
+export { resolveSource, buildWorkflowPromptInputs, buildMissingNodePromptInputs } from './workflowInputs/promptInputs';

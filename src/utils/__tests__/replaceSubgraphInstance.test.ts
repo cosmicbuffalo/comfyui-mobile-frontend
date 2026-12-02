@@ -40,12 +40,17 @@ const oldDef: WorkflowSubgraphDefinition = {
   name: 'Old',
   inputs: [
     { id: 'a', name: 'image', type: 'IMAGE', linkIds: [] },
-    { id: 'b', name: 'strength', type: 'FLOAT', linkIds: [] },
+    { id: 'b', name: 'strength', type: 'FLOAT', linkIds: [100] },
     { id: 'c', name: 'mask', type: 'MASK', linkIds: [] },
   ],
   outputs: [{ id: 'o', name: 'image', type: 'IMAGE', linkIds: [] }],
-  nodes: [node({ id: 100, type: 'InnerOld' })],
-  links: [],
+  nodes: [node({
+    id: 100,
+    type: 'InnerOld',
+    inputs: [{ name: 'strength', type: 'FLOAT', widget: { name: 'strength' }, link: 100 }],
+    widgets_values: [1],
+  })],
+  links: [{ id: 100, origin_id: -10, origin_slot: 1, target_id: 100, target_slot: 0, type: 'FLOAT' }],
 };
 
 // New (promoted) def: image slot matches by name, strength widget matches,
@@ -55,11 +60,16 @@ const newDef: WorkflowSubgraphDefinition = {
   name: 'New Type',
   inputs: [
     { id: 'a', name: 'image', type: 'IMAGE', linkIds: [] },
-    { id: 'b', name: 'strength', type: 'FLOAT', linkIds: [] },
+    { id: 'b', name: 'strength', type: 'FLOAT', linkIds: [200] },
   ],
   outputs: [{ id: 'o', name: 'result', type: 'IMAGE', linkIds: [] }],
-  nodes: [node({ id: 200, type: 'InnerNew' })],
-  links: [],
+  nodes: [node({
+    id: 200,
+    type: 'InnerNew',
+    inputs: [{ name: 'strength', type: 'FLOAT', widget: { name: 'strength' }, link: 200 }],
+    widgets_values: [1],
+  })],
+  links: [{ id: 200, origin_id: -10, origin_slot: 1, target_id: 200, target_slot: 0, type: 'FLOAT' }],
   extra: promotedMeta,
 };
 

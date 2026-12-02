@@ -1,4 +1,5 @@
-import type { Workflow, WorkflowInput, WorkflowLink, WorkflowNode } from '@/api/types';
+import type { NodeTypes, Workflow, WorkflowInput, WorkflowLink, WorkflowNode } from '@/api/types';
+import { getScopedWorkflowView, findSubgraph } from '@/utils/canonicalWorkflowOps';
 import { computeNodeGroupsFor } from '@/utils/nodeGroups';
 
 /**
@@ -12,8 +13,8 @@ import { computeNodeGroupsFor } from '@/utils/nodeGroups';
  * The pack's Python nodes are pure no-ops with no outputs — all of this lives in
  * the desktop frontend's JavaScript, which materialises the virtual links only
  * for the duration of `graphToPrompt` and then removes them again. This module
- * is the mobile equivalent: a pure resolver whose result the prompt builder and
- * the connection UI consult, so nothing is ever written into the graph.
+ * is the mobile equivalent: a pure resolver the connection UI consults, and
+ * that the prompt builder turns into links on a throwaway copy of the graph.
  *
  * Port of `cg-use-everywhere/js/use_everywhere_graph_analysis.js → analyse_graph`
  * and `use_everywhere_classes.js → UseEverywhereList`.
@@ -60,6 +61,10 @@ interface UeResolution {
 
 export type UeLinkMap = Map<string, UeResolution>;
 
+const SUBGRAPH_OUTPUT_ID = -20;
+
+type SubgraphOutputSlot = NonNullable<NonNullable<NonNullable<Workflow['definitions']>['subgraphs']>[number]['outputs']>[number];
+
 /** Map key for a sink slot. */
 export function ueSlotKey(nodeId: number, slotIndex: number): string {
   return `${nodeId}:${slotIndex}`;
@@ -69,9 +74,11 @@ export function ueSlotKey(nodeId: number, slotIndex: number): string {
 // Node classification
 // ---------------------------------------------------------------------------
 
+// is_UEnode reads comfyClass, the type a node was loaded as. "Node name for
+// S&R" keeps the class a node was created as, which differs after UE rewrites
+// a Seed Everywhere into a real PrimitiveInt.
 function nodeClass(node: WorkflowNode): string {
-  const sr = node.properties?.['Node name for S&R'];
-  return typeof sr === 'string' && sr ? sr : node.type;
+  return node.type;
 }
 
 /**
@@ -98,16 +105,6 @@ export function canBroadcast(node: WorkflowNode): boolean {
   return Boolean(node.properties?.ue_convert) || isUseEverywhereNode(node);
 }
 
-/** Whether any scope of the workflow contains a broadcaster. */
-export function workflowHasUseEverywhereNodes(
-  workflow: Workflow | null | undefined,
-): boolean {
-  if (!workflow) return false;
-  const scopeHas = (nodes?: WorkflowNode[]) => (nodes ?? []).some(canBroadcast);
-  if (scopeHas(workflow.nodes)) return true;
-  return (workflow.definitions?.subgraphs ?? []).some((sg) => scopeHas(sg.nodes));
-}
-
 // ---------------------------------------------------------------------------
 // Property access
 // ---------------------------------------------------------------------------
@@ -128,11 +125,38 @@ function ueProp(node: WorkflowNode, key: string): unknown {
   return node.properties?.[key];
 }
 
+/**
+ * update_ue_properties_onload converts a UE node whose ue_properties carry no
+ * 7.0+ version, taking its regexes from the widgets of Anything Everywhere?.
+ * version_at_least as the pack writes it compares only the number of dotted
+ * parts, so any two-part version counts as 7.0 or later.
+ */
+function isLegacyUeNode(node: WorkflowNode): boolean {
+  if (!isUseEverywhereNode(node)) return false;
+  const nested = node.properties?.ue_properties;
+  const version = isRecord(nested) ? nested.version : undefined;
+  if (!version) return true;
+  return String(version) !== '7.0' && String(version).split('.').length < 2;
+}
+
+const LEGACY_REGEX_WIDGET: Record<string, number> = { title: 0, input: 1, group: 2 };
+
+/** regex_for reads ue_properties only, which the load conversion fills. */
+function regexSource(node: WorkflowNode, key: string): unknown {
+  if (isLegacyUeNode(node)) {
+    const index = LEGACY_REGEX_WIDGET[key];
+    return index === undefined || !Array.isArray(node.widgets_values) ? undefined : node.widgets_values[index];
+  }
+  const nested = node.properties?.ue_properties;
+  return isRecord(nested) ? nested[`${key}_regex`] : undefined;
+}
+
 function ueRegex(node: WorkflowNode, key: string): UeRegex | null {
-  const source = ueProp(node, `${key}_regex`);
+  const source = regexSource(node, key);
   if (typeof source !== 'string' || !source || source === '.*') return null;
   try {
-    return { regex: new RegExp(source), invert: Boolean(ueProp(node, `${key}_regex_invert`)) };
+    const invert = isLegacyUeNode(node) ? false : Boolean(ueProp(node, `${key}_regex_invert`));
+    return { regex: new RegExp(source), invert };
   } catch {
     // A malformed regex in a saved workflow must not take the whole panel down.
     return null;
@@ -141,8 +165,8 @@ function ueRegex(node: WorkflowNode, key: string): UeRegex | null {
 
 function hasRegexRestrictions(node: WorkflowNode): boolean {
   return ['title', 'input', 'prompt', 'negative', 'group'].some((key) => {
-    const value = ueProp(node, `${key}_regex`);
-    return typeof value === 'string' && value.length > 0;
+    const value = regexSource(node, key);
+    return typeof value === 'string' && value.length > 0 && value !== '.*';
   });
 }
 
@@ -202,7 +226,9 @@ function displayName(node: WorkflowNode): string {
   if (node.title) return node.title;
   if (node.type) return node.type;
   const sr = node.properties?.['Node name for S&R'];
-  return typeof sr === 'string' ? sr : '';
+  if (typeof sr === 'string' && sr) return sr;
+  if (node.id === SUBGRAPH_OUTPUT_ID) return 'subgraph output node';
+  return '';
 }
 
 /**
@@ -242,6 +268,19 @@ function resolveThroughBypass(
   }
 }
 
+// Nodes whose own JS sets reject_ue_connection: VideoHelperSuite keeps UE off
+// the optional vae input it toggles itself (VHS.core.js addVAE*Toggle), and so
+// does FeiHou's VideoCombineV2 port of it (video_combine_v2.js).
+const VHS_VAE_TOGGLE_NODES = new Set([
+  'VHS_LoadVideo',
+  'VHS_LoadVideoFFmpeg',
+  'VHS_LoadVideoPath',
+  'VHS_LoadVideoFFmpegPath',
+  'VHS_LoadImagePath',
+  'VHS_VideoCombine',
+  'VideoCombineV2',
+]);
+
 /**
  * Whether a UE broadcast is allowed to land on this input. Port of
  * `use_everywhere_settings.js → is_connectable`: widget-backed inputs are opt-in,
@@ -249,6 +288,7 @@ function resolveThroughBypass(
  */
 function isConnectable(node: WorkflowNode, input: WorkflowInput): boolean {
   if (node.properties?.rejects_ue_links) return false;
+  if (VHS_VAE_TOGGLE_NODES.has(node.type) && input.name === 'vae') return false;
   if (input.widget) {
     const allowed = ueProp(node, 'widget_ue_connectable');
     return isRecord(allowed) ? Boolean(allowed[input.name]) : false;
@@ -269,6 +309,11 @@ export interface ResolveUeOptions {
    * must always be strictly live; that is not configurable in UE either.
    */
   treatBypassedAsLive?: boolean;
+  /**
+   * The scope's subgraph output slots. analyse_graph also offers every output
+   * slot with no link to the broadcasts, keyed here as node -20.
+   */
+  subgraphOutputs?: SubgraphOutputSlot[];
 }
 
 /**
@@ -276,7 +321,7 @@ export interface ResolveUeOptions {
  */
 function collectBroadcasts(workflow: Workflow): UeBroadcast[] {
   const broadcasts: UeBroadcast[] = [];
-  const nodeToGroup = computeNodeGroupsFor(workflow.nodes, workflow.groups);
+  const groupMembers = computeGroupMembers(workflow);
 
   // Broadcasters must be strictly live regardless of the bypass setting.
   for (const node of workflow.nodes) {
@@ -284,7 +329,7 @@ function collectBroadcasts(workflow: Workflow): UeBroadcast[] {
     if (!nodeIsLive(node, false)) continue;
 
     const usesOutputs = Boolean(node.properties?.ue_convert);
-    const slots: Array<{ index: number; source: { originId: number; originSlot: number }; type: string }> = [];
+    const slots: Array<{ index: number; source: { originId: number; originSlot: number } | null; type: string }> = [];
 
     if (usesOutputs) {
       // A `ue_convert` node re-publishes its own outputs. It is a real node that
@@ -306,9 +351,10 @@ function collectBroadcasts(workflow: Workflow): UeBroadcast[] {
         // `||` not `??`: a malformed file can carry an empty type string, and
         // falling back to the slot's own type beats broadcasting "".
         const type = String(link[5] || input.type);
-        const source = resolveThroughBypass(workflow, input.link, type);
-        if (!source) return;
-        slots.push({ index, source, type });
+        // get_connection falls back to the bypassed node itself when no live
+        // source lies behind it; add_ue then rejects that broadcast, but the
+        // slot still counts towards the repeated types.
+        slots.push({ index, source: resolveThroughBypass(workflow, input.link, type), type });
       });
     }
 
@@ -328,12 +374,16 @@ function collectBroadcasts(workflow: Workflow): UeBroadcast[] {
         ? priorityOverride
         : defaultPriority(node, duplicateTypes.size);
 
-    const restrictTo = computeRestriction(node, workflow, nodeToGroup);
+    const restrictTo = computeRestriction(node, workflow, groupMembers);
+    const applyToUnrepeated = Boolean(ueProp(node, 'apply_to_unrepeated'));
 
     for (const slot of slots) {
-      const sourceName = usesOutputs
-        ? node.outputs?.[slot.index]?.label || node.outputs?.[slot.index]?.name || ''
-        : inputLabel(node.inputs[slot.index]);
+      // validity_errors: the upstream node must be strictly live too.
+      if (!slot.source) continue;
+      const origin = workflow.nodes.find((candidate) => candidate.id === slot.source!.originId);
+      if (origin && !nodeIsLive(origin, false)) continue;
+      const possible = usesOutputs ? node.outputs?.[slot.index] : node.inputs[slot.index];
+      const sourceName = possible?.label || possible?.name || '';
       broadcasts.push({
         controllerId: node.id,
         controllerSlot: slot.index,
@@ -346,7 +396,7 @@ function collectBroadcasts(workflow: Workflow): UeBroadcast[] {
         restrictTo,
         stringToCombo: asNumber(ueProp(node, 'string_to_combo')) > 0,
         sendToAny: asNumber(ueProp(node, 'send_to_any')) > 0,
-        additionalRequirement: duplicateTypes.has(String(slot.type).toUpperCase())
+        additionalRequirement: duplicateTypes.has(String(slot.type).toUpperCase()) || applyToUnrepeated
           ? makeRepeatedTypeRule(asNumber(ueProp(node, 'repeated_type_rule')), sourceName)
           : null,
       });
@@ -356,53 +406,67 @@ function collectBroadcasts(workflow: Workflow): UeBroadcast[] {
   return broadcasts;
 }
 
-/** Port of the `repeated_type_rule` branch in `add_ue_from_node`. */
+/** Port of the `repeated_type_rule` branch in `add_ue_from_node`, which names inputs by label or name. */
 function makeRepeatedTypeRule(
   rule: number,
   sourceName: string,
 ): (input: WorkflowInput, node: WorkflowNode) => boolean {
+  const targetName = (input: WorkflowInput) => input.label || input.name;
   switch (rule) {
     case 1: // match start of input name
       return (input) => {
-        const target = inputLabel(input);
+        const target = targetName(input);
         const chars = Math.min(sourceName.length, target.length);
         return target.slice(0, chars) === sourceName.slice(0, chars);
       };
     case 2: // match end of input name
       return (input) => {
-        const target = inputLabel(input);
+        const target = targetName(input);
         const chars = Math.min(sourceName.length, target.length);
         return target.slice(target.length - chars) === sourceName.slice(sourceName.length - chars);
       };
     case 3: // input name matches the target node's title
       return (_input, node) => node.title === sourceName;
-    default: // 0 — exact input-name match
-      return (input) => inputLabel(input) === sourceName;
+    case 4: { // the source input name is a regex the target name must match
+      let regex: RegExp | null = null;
+      try { regex = new RegExp(sourceName); } catch { /* matches nothing */ }
+      return (input) => Boolean(regex?.exec(targetName(input)));
+    }
+    case 0:
+      return (input) => targetName(input) === sourceName;
+    default: // no other rule sets a requirement
+      return () => true;
   }
 }
 
 /**
+ * Each group's nodes as LGraphGroup.recomputeInsideNodes finds them: every node
+ * whose centre lies inside, so a node in a nested group belongs to both groups.
+ */
+function computeGroupMembers(workflow: Workflow): Map<number, Set<number>> {
+  const members = new Map<number, Set<number>>();
+  for (const group of workflow.groups ?? []) {
+    members.set(group.id, new Set(computeNodeGroupsFor(workflow.nodes, [group]).keys()));
+  }
+  return members;
+}
+
+/**
  * The set of node ids a controller may broadcast to, or null for unrestricted.
- *
- * Group membership is approximated with `computeNodeGroupsFor`, which assigns
- * each node to its innermost containing group; UE recomputes true geometric
- * containment and allows overlapping membership. The two agree except for nodes
- * sitting inside nested groups.
+ * Port of `nodes_in_my_group`, `nodes_my_color` and `nodes_in_groups_matching`.
  */
 function computeRestriction(
   node: WorkflowNode,
   workflow: Workflow,
-  nodeToGroup: Map<number, number>,
+  groupMembers: Map<number, Set<number>>,
 ): Set<number> | null {
   let restrictTo: Set<number> | null = null;
 
   const groupRestricted = asNumber(ueProp(node, 'group_restricted'));
   if (groupRestricted === 1 || groupRestricted === 2) {
-    const myGroup = nodeToGroup.get(node.id);
     const inMyGroup = new Set<number>();
-    for (const candidate of workflow.nodes) {
-      const sameGroup = myGroup !== undefined && nodeToGroup.get(candidate.id) === myGroup;
-      if (sameGroup) inMyGroup.add(candidate.id);
+    for (const ids of groupMembers.values()) {
+      if (ids.has(node.id)) ids.forEach((id) => inMyGroup.add(id));
     }
     restrictTo =
       groupRestricted === 1
@@ -425,17 +489,12 @@ function computeRestriction(
 
   const groupRegex = ueRegex(node, 'group');
   if (groupRegex) {
-    const matchingGroupIds = new Set(
-      (workflow.groups ?? [])
-        .filter((group) => groupRegex.regex.test(group.title) !== groupRegex.invert)
-        .map((group) => group.id),
-    );
     const next = new Set<number>();
-    for (const candidate of workflow.nodes) {
-      const groupId = nodeToGroup.get(candidate.id);
-      if (groupId === undefined || !matchingGroupIds.has(groupId)) continue;
-      if (restrictTo && !restrictTo.has(candidate.id)) continue;
-      next.add(candidate.id);
+    for (const group of workflow.groups ?? []) {
+      if (groupRegex.regex.test(group.title) === groupRegex.invert) continue;
+      for (const id of groupMembers.get(group.id) ?? []) {
+        if (!restrictTo || restrictTo.has(id)) next.add(id);
+      }
     }
     restrictTo = next;
   }
@@ -513,29 +572,42 @@ export function resolveUseEverywhereLinks(
       if (input.link != null) return;
       if (!isConnectable(node, input)) return;
 
-      const matches = broadcasts.filter((broadcast) => broadcastMatches(broadcast, node, input));
-      if (matches.length === 0) return;
+      const winner = pickBroadcast(broadcasts.filter((broadcast) => broadcastMatches(broadcast, node, input)));
+      if (!winner) return;
 
-      let winner = matches[0];
-      if (matches.length > 1) {
-        const sorted = [...matches].sort((a, b) => b.priority - a.priority);
-        // An exact priority tie is ambiguous: UE deliberately leaves the input
-        // unconnected rather than guessing, and so do we.
-        if (sorted[0].priority === sorted[1].priority) return;
-        winner = sorted[0];
-      }
-
-      resolved.set(ueSlotKey(node.id, index), {
-        originId: winner.originId,
-        originSlot: winner.originSlot,
-        type: winner.type,
-        controllerId: winner.controllerId,
-        controllerSlot: winner.controllerSlot,
-      });
+      resolved.set(ueSlotKey(node.id, index), toResolution(winner));
     });
   }
 
+  const outputNode = { id: SUBGRAPH_OUTPUT_ID, type: '', inputs: [], outputs: [], properties: {} } as unknown as WorkflowNode;
+  const linkIds = new Set(workflow.links.map((link) => link[0]));
+  (options.subgraphOutputs ?? []).forEach((slot, index) => {
+    // clean_slots drops ids with no link before the slot counts as unconnected.
+    if ((slot.linkIds ?? []).some((id) => linkIds.has(id))) return;
+    const input: WorkflowInput = { name: slot.name ?? '', type: slot.type ?? '', link: null, label: slot.label, localized_name: slot.localized_name };
+    const winner = pickBroadcast(broadcasts.filter((broadcast) => broadcastMatches(broadcast, outputNode, input)));
+    if (winner) resolved.set(ueSlotKey(SUBGRAPH_OUTPUT_ID, index), toResolution(winner));
+  });
+
   return resolved;
+}
+
+function toResolution(winner: UeBroadcast): UeResolution {
+  return {
+    originId: winner.originId,
+    originSlot: winner.originSlot,
+    type: winner.type,
+    controllerId: winner.controllerId,
+    controllerSlot: winner.controllerSlot,
+  };
+}
+
+/** find_best_match: the highest priority wins; an exact tie connects nothing. */
+function pickBroadcast(matches: UeBroadcast[]): UeBroadcast | null {
+  if (matches.length === 0) return null;
+  if (matches.length === 1) return matches[0];
+  const sorted = [...matches].sort((a, b) => b.priority - a.priority);
+  return sorted[0].priority === sorted[1].priority ? null : sorted[0];
 }
 
 const EMPTY_UE_LINKS: UeLinkMap = new Map();
@@ -566,49 +638,120 @@ export function getScopedUeLinkMap(
   const key = subgraphId ?? '';
   const cached = byScope.get(key);
   if (cached) return cached;
+  const definition = subgraphId == null ? null : findSubgraph(workflow, subgraphId);
   const resolved = scopedView.nodes.some(canBroadcast)
-    ? resolveUseEverywhereLinks(scopedView)
+    ? resolveUseEverywhereLinks(definition ? { ...scopedView, groups: definition.groups ?? [] } : scopedView)
     : EMPTY_UE_LINKS;
   byScope.set(key, resolved);
   return resolved;
 }
 
 /**
- * Resolve broadcasts across an *expanded* workflow, one scope at a time.
- *
- * `expandWorkflowSubgraphs` flattens every subgraph instance into a single node
- * list, so resolving over it directly would let a root broadcast reach inside a
- * subgraph — something UE never does, since it analyses each graph separately.
- * A node's prompt key encodes its scope (`placeholderKey:innerId`, root nodes
- * having no prefix), so partition on that and resolve each scope in isolation.
- *
- * Links stay shared: the resolver only ever matches broadcasts to sinks drawn
- * from the node list it is given, and looking a link up by id is scope-safe.
+ * UE's queue-time `modify_all_graphs`: in the root and in each subgraph
+ * definition, every input a broadcast feeds gets a real link from its source,
+ * so the prompt is then built from ordinary links. Each graph is analysed on
+ * its own, and a subgraph placeholder is a receiver like any other node, so
+ * this has to run before expansion.
  */
-export function resolveUseEverywhereForPrompt(
-  expanded: Workflow,
-  promptKeyMap: Map<number, string>,
-  options: ResolveUeOptions = {},
-): UeLinkMap {
-  const ROOT = '';
-  const byScope = new Map<string, WorkflowNode[]>();
-  for (const node of expanded.nodes) {
-    const key = promptKeyMap.get(node.id);
-    const scope = key ? key.split(':').slice(0, -1).join(':') : ROOT;
-    const list = byScope.get(scope);
-    if (list) list.push(node);
-    else byScope.set(scope, [node]);
-  }
+export function addUseEverywhereLinks(workflow: Workflow, nodeTypes: NodeTypes | null): Workflow {
+  let lastLinkId = workflow.last_link_id;
+  // Stock gives every widget an input slot, so a widget a node opts into UE
+  // receives broadcasts even when the file never listed it among the inputs.
+  // Resolution sees those slots; only the ones a broadcast feeds are kept.
+  const withWidgetSlots = (node: WorkflowNode): WorkflowNode => {
+    const connectable = ueProp(node, 'widget_ue_connectable');
+    const definition = nodeTypes?.[node.type]?.input;
+    if (!isRecord(connectable) || !definition) return node;
+    const added = Object.keys(connectable).flatMap((name): WorkflowInput[] => {
+      const spec = definition.required?.[name] ?? definition.optional?.[name];
+      if (!connectable[name] || !spec || (node.inputs ?? []).some((input) => (input.widget?.name ?? input.name) === name)) return [];
+      return [{ name, type: Array.isArray(spec[0]) ? 'COMBO' : String(spec[0]), link: null, widget: { name } }];
+    });
+    return added.length ? { ...node, inputs: [...(node.inputs ?? []), ...added] } : node;
+  };
+  const wire = (nodes: WorkflowNode[], resolved: UeLinkMap, toOutputs: Array<UeResolution & { id: number; targetId: number; targetSlot: number }> = []) => {
+    const added: Array<UeResolution & { id: number; targetId: number; targetSlot: number }> = [...toOutputs];
+    const wired = nodes.map((node) => {
+      const saved = node.inputs ?? [];
+      let inputs = node.inputs;
+      withWidgetSlots(node).inputs.forEach((input, slot) => {
+        const resolution = resolved.get(ueSlotKey(node.id, slot));
+        if (!resolution) return;
+        const id = ++lastLinkId;
+        if (inputs === node.inputs) inputs = [...saved];
+        const targetSlot = slot < saved.length ? slot : inputs.length;
+        added.push({ ...resolution, id, targetId: node.id, targetSlot });
+        inputs[targetSlot] = { ...input, link: id };
+      });
+      return inputs === node.inputs ? node : { ...node, inputs };
+    });
+    const withOutputs = wired.map((node) => {
+      const outgoing = added.filter((link) => link.originId === node.id);
+      if (outgoing.length === 0) return node;
+      const outputs = (node.outputs ?? []).map((output, slot) => {
+        const ids = outgoing.filter((link) => link.originSlot === slot).map((link) => link.id);
+        return ids.length ? { ...output, links: [...(output.links ?? []), ...ids] } : output;
+      });
+      return { ...node, outputs };
+    });
+    return { nodes: withOutputs, added };
+  };
 
-  if (byScope.size <= 1) return resolveUseEverywhereLinks(expanded, options);
+  const root = workflow.nodes.some(canBroadcast) ? wire(workflow.nodes, resolveUseEverywhereLinks({ ...workflow, nodes: workflow.nodes.map(withWidgetSlots) })) : null;
+  let subgraphsChanged = false;
+  const subgraphs = (workflow.definitions?.subgraphs ?? []).map((sg) => {
+    if (!(sg.nodes ?? []).some(canBroadcast)) return sg;
+    const scope = getScopedWorkflowView(workflow, sg.id);
+    const resolved = resolveUseEverywhereLinks(
+      { ...scope, groups: sg.groups ?? [], nodes: scope.nodes.map(withWidgetSlots) },
+      { subgraphOutputs: sg.outputs ?? [] },
+    );
+    const toOutputs: Array<UeResolution & { id: number; targetId: number; targetSlot: number }> = [];
+    (sg.outputs ?? []).forEach((_slot, targetSlot) => {
+      const resolution = resolved.get(ueSlotKey(SUBGRAPH_OUTPUT_ID, targetSlot));
+      if (resolution) toOutputs.push({ ...resolution, id: ++lastLinkId, targetId: SUBGRAPH_OUTPUT_ID, targetSlot });
+    });
+    const { nodes, added } = wire(sg.nodes ?? [], resolved, toOutputs);
+    if (added.length === 0) return sg;
+    subgraphsChanged = true;
+    return {
+      ...sg,
+      nodes,
+      ...(toOutputs.length
+        ? { outputs: (sg.outputs ?? []).map((slot, index) => {
+          const ids = toOutputs.filter((link) => link.targetSlot === index).map((link) => link.id);
+          return ids.length ? { ...slot, linkIds: [...(slot.linkIds ?? []), ...ids] } : slot;
+        }) }
+        : {}),
+      links: [
+        ...(sg.links ?? []),
+        ...added.map((link) => ({
+          id: link.id,
+          origin_id: link.originId,
+          origin_slot: link.originSlot,
+          target_id: link.targetId,
+          target_slot: link.targetSlot,
+          type: link.type,
+        })),
+      ],
+    };
+  });
+  if (!root?.added.length && !subgraphsChanged) return workflow;
 
-  const merged: UeLinkMap = new Map();
-  for (const nodes of byScope.values()) {
-    if (!nodes.some(canBroadcast)) continue;
-    const scoped = resolveUseEverywhereLinks({ ...expanded, nodes }, options);
-    for (const [key, value] of scoped) merged.set(key, value);
-  }
-  return merged;
+  return {
+    ...workflow,
+    last_link_id: lastLinkId,
+    ...(root?.added.length
+      ? {
+        nodes: root.nodes,
+        links: [
+          ...workflow.links,
+          ...root.added.map((link): WorkflowLink => [link.id, link.originId, link.originSlot, link.targetId, link.targetSlot, link.type]),
+        ],
+      }
+      : {}),
+    ...(subgraphsChanged ? { definitions: { ...workflow.definitions, subgraphs } } : {}),
+  };
 }
 
 /**

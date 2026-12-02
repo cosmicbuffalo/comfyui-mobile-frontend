@@ -8,56 +8,28 @@
  *   (`node-card-<id>`), and is the only kind the alignment engine in
  *   `scrollToNode` can drive — it measures against that anchor;
  * - a group and a subgraph placeholder are containers, drawn with a reposition
- *   wrapper and no anchor, so they are scrolled into view directly;
+ *   wrapper and no anchor, so the wrapper is what gets aligned;
  * - a boundary slot is a connection button in the subgraph connections section.
  *
  * Keeping the three schemes in one place is what lets a jump take a target kind
  * as an argument rather than each caller knowing the markup.
  */
 
-import { useGenerationSettingsStore } from '@/hooks/useGenerationSettings';
+import { holdConnectionHighlight } from '@/utils/connectionFlash';
+import { scrollToJumpTarget, type JumpAlignment } from '@/utils/jumpScroll';
+
+export type { JumpAlignment } from '@/utils/jumpScroll';
 
 /** How long to keep the arrival pulse on. */
 const FLASH_MS = 1200;
 
-/** Long enough for a smooth scroll to settle before the pulse starts. */
-const FLASH_AFTER_SCROLL_MS = 300;
-
 /**
- * A row-level target's pulse (a widget row, a boundary slot's button) waits
- * longer the further away it starts: a long smooth scroll can spend most of a
- * second travelling, and a flash timed for the short hop is over before the
- * row is even on screen. Scaled by how far off-screen the target begins,
- * capped so a huge workflow still flashes promptly after arrival.
+ * A widget row that is going to be drawn appears within a frame or two of its
+ * card; one that is never drawn (a promoted widget, a specialised control row)
+ * should not keep the jump standing on its card for the full mount timeout
+ * before it lands there properly.
  */
-const SCALED_FLASH_DELAY_MAX_MS = 900;
-const SCALED_FLASH_DELAY_PER_PX = 0.25;
-
-/**
- * Where a jump puts its target in the visible list.
- *
- * `start` is the default: flush with the top, showing as much of the target as
- * will fit — what you want when you asked to go and look at something.
- *
- * `belowTopThird` leaves the first third of the panel showing whatever the
- * target sits under. That is the right landing for something just created out
- * of a selection: arriving with the new card hard against the top edge and
- * nothing recognisable above it reads as the list having jumped somewhere
- * arbitrary, rather than as "here is the thing you made, where it came from".
- */
-export type JumpAlignment = 'start' | 'belowTopThird';
-
-/** How far down the panel `belowTopThird` puts the target's top edge. */
-const TOP_THIRD = 1 / 3;
-
-/**
- * A late re-align, for the content that renders after the first one.
- *
- * The list fills in as cards mount, so a position computed the instant a jump
- * starts can be stale by the time the smooth scroll finishes. Long enough to
- * land after that scroll, short enough that the user has not taken over.
- */
-const REALIGN_MS = 400;
+const ROW_WITH_STAND_IN_TIMEOUT_MS = 1000;
 
 export type JumpElementTarget =
   | { kind: 'node'; nodeId: number }
@@ -73,6 +45,11 @@ interface JumpElements {
   flash: HTMLElement | null;
 }
 
+/** For a key inside a quoted attribute selector. */
+function escapeAttributeValue(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
 function resolveJumpElements(target: JumpElementTarget): JumpElements {
   if (target.kind === 'connection' || target.kind === 'widgetRow') {
     const element = document.getElementById(target.domId);
@@ -82,7 +59,9 @@ function resolveJumpElements(target: JumpElementTarget): JumpElements {
     // The wrapper is the only thing a group actually renders with a stable
     // hook; a `data-group-id` header selector was tried here once and never
     // matched anything.
-    const wrapper = document.querySelector(`[data-reposition-item="group-${target.groupKey}"]`);
+    const wrapper = document.querySelector(
+      `[data-reposition-item="group-${escapeAttributeValue(target.groupKey)}"]`,
+    );
     return { scroll: wrapper, flash: wrapper instanceof HTMLElement ? wrapper : null };
   }
   const wrapper = document.querySelector(`[data-reposition-item="node-${target.nodeId}"]`);
@@ -94,33 +73,6 @@ function resolveJumpElements(target: JumpElementTarget): JumpElements {
   // A placeholder may be drawn as a card or expanded into a container; the
   // wrapper is there either way, and the card is the nicer thing to light up.
   return { scroll: wrapper, flash: card ?? (wrapper instanceof HTMLElement ? wrapper : null) };
-}
-
-/**
- * Scroll the node list so `element` sits at the requested fraction down it.
- *
- * Returns false when there is no list to scroll — the caller falls back to
- * `scrollIntoView`, which is all that is available for anything drawn outside
- * the panel.
- */
-function alignWithinList(element: Element | null, alignment: JumpAlignment): boolean {
-  const container = element?.closest<HTMLElement>('[data-node-list="true"]');
-  if (!element || !container) return false;
-
-  const offsetWithinList =
-    element.getBoundingClientRect().top - container.getBoundingClientRect().top;
-  const inset = alignment === 'belowTopThird' ? container.clientHeight * TOP_THIRD : 0;
-  // Clamped: near either end of the list the target lands as close as the
-  // content allows, which is the best that can be offered.
-  const top = Math.max(
-    0,
-    Math.min(
-      container.scrollTop + offsetWithinList - inset,
-      container.scrollHeight - container.clientHeight,
-    ),
-  );
-  container.scrollTo({ top, behavior: useGenerationSettingsStore.getState().lowResourceMode ? 'auto' : 'smooth' });
-  return true;
 }
 
 /** Pulse an element, clearing any pulse already running elsewhere. */
@@ -163,9 +115,12 @@ export function flashJumpTarget(element: HTMLElement | null): void {
   // A connection button is a small circle whose own border carries the pulse;
   // everything else is a card or container that takes the outline version.
   const isConnectionButton = element.id.startsWith('connection-button-');
-  const className = isConnectionButton ? 'connection-highlight-pulse' : 'highlight-pulse';
-  element.classList.add(className);
-  setTimeout(() => element.classList.remove(className), FLASH_MS);
+  if (isConnectionButton) {
+    holdConnectionHighlight(element);
+  } else {
+    element.classList.add('highlight-pulse');
+    setTimeout(() => element.classList.remove('highlight-pulse'), FLASH_MS);
+  }
   // The slot's name joins the button's pulse, mirroring how a widget arrival
   // tints the label — the name is what the jump was aimed at.
   if (isConnectionButton) {
@@ -182,51 +137,43 @@ export function flashJumpTarget(element: HTMLElement | null): void {
 /**
  * Scroll a target into view and pulse it once it has arrived.
  *
- * Used for the kinds the alignment engine cannot drive. The pulse waits for the
- * smooth scroll rather than firing with it: starting the animation while the
- * element is still travelling — usually still off screen — reads as a jump with
- * no highlight at all. An element already in view is pulsed at once, since
- * there is no arrival to wait for.
+ * Used for the kinds `scrollToNode` does not drive: containers, widget rows and
+ * boundary slots. The scroll is the shared jump (see jumpScroll): it waits for
+ * the target to be drawn, re-measures as the list settles, and corrects. The
+ * pulse waits for the arrival rather than firing with the press: starting the
+ * animation while the element is still travelling — usually still off screen —
+ * reads as a jump with no highlight at all.
+ *
+ * `standIn` is where to land when the target itself never shows up — a widget
+ * row that its card does not draw. The jump heads for it while waiting, and
+ * lands on it properly if the target does not appear.
  */
 export function revealJumpTarget(
   target: JumpElementTarget,
   alignment: JumpAlignment = 'start',
-): boolean {
-  const { scroll, flash } = resolveJumpElements(target);
-  if (!scroll && !flash) return false;
-
-  const rect = scroll?.getBoundingClientRect();
-  const alreadyInView =
-    rect != null && rect.bottom > 0 && rect.top < window.innerHeight;
-  const aligned = alignment === 'start' ? false : alignWithinList(scroll, alignment);
-  if (!aligned) {
-    scroll?.scrollIntoView({ behavior: useGenerationSettingsStore.getState().lowResourceMode ? 'auto' : 'smooth', block: 'start' });
-  } else {
-    setTimeout(() => alignWithinList(scroll, alignment), REALIGN_MS);
-  }
-  const flashOnArrival = () => {
-    flashJumpTarget(flash);
-    // Bookmarks wait for their destination's arrival rather than flashing on
-    // the press. Containers (groups and subgraph placeholders) use this path
-    // instead of scrollToNode, so they must announce their arrival here too.
-    window.dispatchEvent(new CustomEvent('workflow-node-highlighted'));
-  };
-  if (alreadyInView) {
-    flashOnArrival();
-  } else {
-    // How far off-screen the target starts, for the distance-scaled delay.
-    const offscreenDistance = rect == null
-      ? 0
-      : rect.bottom < 0
-        ? -rect.bottom
-        : Math.max(0, rect.top - window.innerHeight);
-    const delay = target.kind === 'widgetRow' || target.kind === 'connection'
-      ? Math.min(
-          SCALED_FLASH_DELAY_MAX_MS,
-          FLASH_AFTER_SCROLL_MS + offscreenDistance * SCALED_FLASH_DELAY_PER_PX,
-        )
-      : FLASH_AFTER_SCROLL_MS;
-    setTimeout(flashOnArrival, delay);
-  }
-  return true;
+  options: { standIn?: JumpElementTarget; bodyKey?: string } = {},
+): void {
+  const { standIn } = options;
+  scrollToJumpTarget({
+    alignment,
+    bodyKey: options.bodyKey,
+    useScrollMargins: true,
+    mountTimeoutMs: standIn ? ROW_WITH_STAND_IN_TIMEOUT_MS : undefined,
+    resolve: () => {
+      const own = resolveJumpElements(target).scroll;
+      if (own) return { element: own, exact: true };
+      const fallback = standIn ? resolveJumpElements(standIn).scroll : null;
+      return fallback ? { element: fallback, exact: false } : null;
+    },
+    onArrive: () => {
+      flashJumpTarget(resolveJumpElements(target).flash);
+      // Bookmarks wait for their destination's arrival rather than flashing on
+      // the press. Containers (groups and subgraph placeholders) use this path
+      // instead of scrollToNode, so they must announce their arrival here too.
+      window.dispatchEvent(new CustomEvent('workflow-node-highlighted'));
+    },
+    onAbandon: (reason) => {
+      if (reason === 'timeout' && standIn) revealJumpTarget(standIn, alignment);
+    },
+  });
 }

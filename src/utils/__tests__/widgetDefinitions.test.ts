@@ -636,18 +636,42 @@ describe('resolveAllSubgraphBoundaryWidgetDefs (issue #69 fix 3)', () => {
               flags: {},
               order: 0,
               mode: 0,
-              inputs: [],
+              inputs: [
+                { name: 'noise_seed', type: 'INT', widget: { name: 'noise_seed' }, link: 3 },
+                { name: 'unet_name', type: 'COMBO', widget: { name: 'unet_name' }, link: 4 },
+              ],
               outputs: [],
               properties: {},
               widgets_values: [0, 'a.safetensors'],
             } as unknown as WorkflowNode,
+            {
+              id: 2,
+              type: 'InnerPrompt',
+              pos: [0, 0],
+              size: [100, 100],
+              flags: {},
+              order: 1,
+              mode: 0,
+              inputs: [
+                { name: 'prompt', type: 'STRING', widget: { name: 'prompt' }, link: 1 },
+                { name: 'width', type: 'INT', widget: { name: 'width' }, link: 2 },
+              ],
+              outputs: [],
+              properties: {},
+              widgets_values: ['', 512],
+            } as unknown as WorkflowNode,
           ],
-          links: [],
+          links: [
+            { id: 1, origin_id: -10, origin_slot: 0, target_id: 2, target_slot: 0, type: 'STRING' },
+            { id: 2, origin_id: -10, origin_slot: 1, target_id: 2, target_slot: 1, type: 'INT' },
+            { id: 3, origin_id: -10, origin_slot: 2, target_id: 1, target_slot: 0, type: 'INT' },
+            { id: 4, origin_id: -10, origin_slot: 3, target_id: 1, target_slot: 1, type: 'COMBO' },
+          ],
           inputs: [
-            { name: 'prompt', type: 'STRING' },
-            { name: 'width', type: 'INT' },
-            { name: 'noise_seed', type: 'INT' },
-            { name: 'unet_name', type: 'COMBO' },
+            { name: 'prompt', type: 'STRING', linkIds: [1] },
+            { name: 'width', type: 'INT', linkIds: [2] },
+            { name: 'noise_seed', type: 'INT', linkIds: [3] },
+            { name: 'unet_name', type: 'COMBO', linkIds: [4] },
           ],
         },
       ],
@@ -655,6 +679,11 @@ describe('resolveAllSubgraphBoundaryWidgetDefs (issue #69 fix 3)', () => {
   } as unknown as Workflow;
 
   const nodeTypes: NodeTypes = {
+    InnerPrompt: {
+      input: { required: { prompt: ['STRING'], width: ['INT'] } },
+      output: [], output_name: [], name: 'InnerPrompt', display_name: 'InnerPrompt',
+      description: '', python_module: '', category: '',
+    },
     InnerLoader: {
       input: {
         required: {
@@ -1121,10 +1150,10 @@ describe('promoted widgets fed from outside the subgraph they sit in', () => {
           {
             id: 'inner-sg',
             name: 'Inner',
-            inputs: [{ id: 'c0', name: 'steps', type: 'INT', linkIds: [] }],
+            inputs: [{ id: 'c0', name: 'steps', type: 'INT', linkIds: [6] }],
             outputs: [],
-            nodes: [makeNode(40, 'KSampler', [7])],
-            links: [],
+            nodes: [{ ...makeNode(40, 'KSampler', [7]), inputs: [{ name: 'steps', type: 'INT', link: 6, widget: { name: 'steps' } }] }],
+            links: [{ id: 6, origin_id: -10, origin_slot: 0, target_id: 40, target_slot: 0, type: 'INT' }],
             groups: [],
           },
         ],
@@ -1300,6 +1329,50 @@ describe('a boundary input that feeds a reroute', () => {
     const byKey = new Map(expanded.nodes.map((node) => [promptKeyMap.get(node.id), node]));
     expect(byKey.get('39:2')?.widgets_values).toEqual([true]);
     expect(byKey.get('39:3')?.widgets_values).toEqual([false]);
+  });
+});
+
+describe('a boundary input with no interior link', () => {
+  // seed  → (nothing; the inner KSampler's seed widget was unhooked)
+  // steps → KSampler.steps
+  // Stock promotes only through a link it can follow, so the placeholder saves
+  // steps first. Counting seed by its INT type read every value one slot late.
+  const sampler = (seedLink: number | null) => ({
+    id: 1, type: 'KSampler', outputs: [], widgets_values: [0, 'fixed', 20],
+    inputs: [
+      { name: 'seed', type: 'INT', link: seedLink, widget: { name: 'seed' } },
+      { name: 'steps', type: 'INT', link: 2, widget: { name: 'steps' } },
+    ],
+  });
+  const stepsLink = { id: 2, origin_id: -10, origin_slot: 1, target_id: 1, target_slot: 1, type: 'INT' };
+  const boundary = (seedLinkIds: number[]) => [
+    { name: 'seed', type: 'INT', linkIds: seedLinkIds },
+    { name: 'steps', type: 'INT', linkIds: [2] },
+  ];
+
+  it('holds no widget slot', () => {
+    const subgraph = { id: 'sg', nodes: [sampler(null)], inputs: boundary([]), outputs: [], links: [stepsLink] };
+    expect(getSubgraphBoundaryWidgetIndexForSlot(subgraph as never, 0)).toBeNull();
+    expect(getSubgraphBoundaryWidgetIndexForSlot(subgraph as never, 1)).toBe(0);
+  });
+
+  it('holds one once the link is there', () => {
+    const subgraph = {
+      id: 'sg', nodes: [sampler(1)], inputs: boundary([1]), outputs: [],
+      links: [{ id: 1, origin_id: -10, origin_slot: 0, target_id: 1, target_slot: 0, type: 'INT' }, stepsLink],
+    };
+    expect(getSubgraphBoundaryWidgetIndexForSlot(subgraph as never, 0)).toBe(0);
+    expect(getSubgraphBoundaryWidgetIndexForSlot(subgraph as never, 1)).toBe(1);
+  });
+
+  it('still counts a linked one whose inner node serialized too few inputs', () => {
+    const truncated = { ...sampler(1), inputs: [] };
+    const subgraph = {
+      id: 'sg', nodes: [truncated], inputs: boundary([1]), outputs: [],
+      links: [{ id: 1, origin_id: -10, origin_slot: 0, target_id: 1, target_slot: 0, type: 'INT' }, stepsLink],
+    };
+    expect(getSubgraphBoundaryWidgetIndexForSlot(subgraph as never, 0)).toBe(0);
+    expect(getSubgraphBoundaryWidgetIndexForSlot(subgraph as never, 1)).toBe(1);
   });
 });
 

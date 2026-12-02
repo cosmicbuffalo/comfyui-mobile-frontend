@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import {
   injectMarketingNote,
   isMarketingNote,
-  stripMarketingNotes,
   MARKETING_NOTE_MARKER,
 } from '@/utils/marketingNote';
 import { REPO_URL } from '@/constants';
@@ -59,14 +58,6 @@ describe('marketingNote', () => {
     const again = injectMarketingNote(workflow);
     expect(again.nodes.filter(isMarketingNote)).toHaveLength(1);
     expect(again).toBe(workflow); // unchanged reference
-  });
-
-  it('strips marketing notes from a workflow', () => {
-    const withNote = injectMarketingNote(wf([node(1, [0, 0]), node(2, [50, 0])]));
-    expect(withNote.nodes.some(isMarketingNote)).toBe(true);
-    const stripped = stripMarketingNotes(withNote);
-    expect(stripped.nodes.some(isMarketingNote)).toBe(false);
-    expect(stripped.nodes.map((n) => n.id)).toEqual([1, 2]);
   });
 
   it('isMarketingNote keys off the marker property', () => {

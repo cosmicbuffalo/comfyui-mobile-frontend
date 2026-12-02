@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { saveMaskEdit } from '../session';
+import { loadMaskEditorSource, saveMaskEdit } from '../session';
 import type { ComposedLayers } from '../compose';
 
 /**
@@ -141,5 +141,53 @@ describe('saveMaskEdit', () => {
       text: async () => 'disk full',
     })));
     await expect(saveMaskEdit(layers, sourceRef, 1)).rejects.toThrow(/507/);
+  });
+});
+
+describe('loadMaskEditorSource', () => {
+  const requested: URL[] = [];
+
+  beforeEach(() => {
+    requested.length = 0;
+    vi.stubGlobal('Image', class {
+      crossOrigin = '';
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      set src(value: string) {
+        requested.push(new URL(value, 'http://x'));
+        queueMicrotask(() => this.onload?.());
+      }
+    });
+  });
+
+  const fetched = () => requested.map((url) => ({
+    filename: url.searchParams.get('filename'),
+    subfolder: url.searchParams.get('subfolder'),
+    channel: url.searchParams.get('channel'),
+  }));
+
+  it('reads a previous edit\'s siblings from the folder the edit sits in', async () => {
+    const source = await loadMaskEditorSource({ filename: 'clipspace-painted-masked-5.png', subfolder: 'clipspace', type: 'input' });
+    expect(source.sourceRef).toEqual({ filename: 'clipspace-mask-5.png', subfolder: 'clipspace', type: 'input' });
+    expect(fetched()).toEqual([
+      { filename: 'clipspace-mask-5.png', subfolder: 'clipspace', channel: 'rgb' },
+      { filename: 'clipspace-mask-5.png', subfolder: 'clipspace', channel: 'a' },
+      { filename: 'clipspace-paint-5.png', subfolder: 'clipspace', channel: null },
+    ]);
+  });
+
+  it('follows an edit saved to the input root', async () => {
+    // Desktop saves made while it uploaded without a subfolder.
+    const source = await loadMaskEditorSource({ filename: 'clipspace-painted-masked-6.png', subfolder: '', type: 'input' });
+    expect(source.sourceRef).toEqual({ filename: 'clipspace-mask-6.png', subfolder: '', type: 'input' });
+    expect(fetched().map((entry) => entry.subfolder)).toEqual(['', '', '']);
+  });
+
+  it('opens an ordinary image as itself, with no paint layer', async () => {
+    const ref = { filename: 'photo.png', subfolder: 'pics', type: 'input' };
+    const source = await loadMaskEditorSource(ref);
+    expect(source.sourceRef).toBe(ref);
+    expect(source.paint).toBeNull();
+    expect(fetched().map((entry) => entry.channel)).toEqual(['rgb', 'a']);
   });
 });

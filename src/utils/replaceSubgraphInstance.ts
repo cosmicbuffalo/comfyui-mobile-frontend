@@ -1,4 +1,5 @@
 import type {
+  NodeTypes,
   Workflow,
   WorkflowInput,
   WorkflowLink,
@@ -23,6 +24,7 @@ import {
 import { areTypesCompatible } from '@/utils/connectionUtils';
 import { MOBILE_SLOT_LABELS_PROPERTY } from '@/utils/boundarySlotLabels';
 import {
+  getSubgraphDefinitionsMap,
   getPlaceholderValueIndexForBoundarySlot,
   getSubgraphBoundaryWidgetIndexForSlot,
   getSubgraphBoundaryWidgetSlots,
@@ -124,6 +126,7 @@ export function replaceSubgraphInstance(
   workflow: Workflow,
   itemKey: string,
   newDefId: string,
+  nodeTypes: NodeTypes | null = null,
 ): ReplaceSubgraphResult | null {
   const defs = workflow.definitions?.subgraphs ?? [];
   const newDef = defs.find((d) => d.id === newDefId);
@@ -154,7 +157,7 @@ export function replaceSubgraphInstance(
         // Widget-backedness is decided by the definition's own wiring (a
         // DYNAMICCOMBO boundary input is a widget, a STRING feeding a
         // forceInput socket is not) — never by the declared type name.
-        ...(getSubgraphBoundaryWidgetIndexForSlot(newDef, slotIndex) !== null
+        ...(getSubgraphBoundaryWidgetIndexForSlot(newDef, slotIndex, nodeTypes, getSubgraphDefinitionsMap(workflow)) !== null
           ? { widget: { name: slot.name ?? '' } }
           : {}),
       }));
@@ -175,10 +178,10 @@ export function replaceSubgraphInstance(
   const oldValues = Array.isArray(node.widgets_values)
     ? (node.widgets_values as unknown[])
     : [];
-  for (const { boundarySlot } of getSubgraphBoundaryWidgetSlots(oldDef)) {
+  for (const { boundarySlot } of getSubgraphBoundaryWidgetSlots(oldDef, nodeTypes, getSubgraphDefinitionsMap(workflow))) {
     const slot = (oldDef.inputs ?? [])[boundarySlot];
     if (!slot?.name) continue;
-    const valueIndex = getPlaceholderValueIndexForBoundarySlot(node, oldDef, boundarySlot);
+    const valueIndex = getPlaceholderValueIndexForBoundarySlot(node, oldDef, boundarySlot, nodeTypes, getSubgraphDefinitionsMap(workflow));
     if (valueIndex === null) continue;
     oldValuesByName.set(slot.name, {
       type: String(slot.type ?? '*'),
@@ -194,6 +197,7 @@ export function replaceSubgraphInstance(
       templateInstance,
       newDef,
       boundarySlot,
+      nodeTypes, getSubgraphDefinitionsMap(workflow),
     );
     return valueIndex === null ? undefined : templateValues[valueIndex];
   };
@@ -235,7 +239,7 @@ export function replaceSubgraphInstance(
         // from the template's own value at the same list position.
         return templateValues[index] ?? null;
       })
-    : getSubgraphBoundaryWidgetSlots(newDef).map(({ boundarySlot }) =>
+    : getSubgraphBoundaryWidgetSlots(newDef, nodeTypes, getSubgraphDefinitionsMap(workflow)).map(({ boundarySlot }) =>
         carriedValueForSlot(boundarySlot),
       );
 

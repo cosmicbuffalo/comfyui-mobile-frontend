@@ -1,5 +1,6 @@
-import type { Workflow, WorkflowNode } from '@/api/types';
+import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
 import { collectAllWorkflowNodes } from '@/utils/workflowNodes';
+import { isUninstalledNodeType } from '@/utils/missingNodes';
 import type {
   CustomNodeAlternativesResponse,
   CustomNodeMappingsResponse,
@@ -41,6 +42,8 @@ export interface CustomNodeRow extends CustomNodePackageMetadata {
   nodesList?: Array<{ name: string; conflicts?: Array<{ key: string; title: string; hash: string }> }>;
   conflicts?: number;
   alternatives?: string;
+  // Workflow node types this pack provides that aren't installed (Missing filter).
+  missingNodes?: string[];
 }
 
 interface CustomNodeActionOption {
@@ -48,15 +51,6 @@ interface CustomNodeActionOption {
   mode: 'install' | 'update' | 'switch' | 'disable' | 'uninstall';
   destructive?: boolean;
 }
-
-const BUILTIN_WORKFLOW_NODE_TYPES = new Set([
-  'Note',
-  'Reroute',
-  'PrimitiveNode',
-  'MarkdownNote',
-  'GraphInput',
-  'GraphOutput',
-]);
 
 function stableHash(value: string): string {
   let hash = 5381;
@@ -92,7 +86,7 @@ export function buildCustomNodeRows(
   options: {
     updateHashMap?: Record<string, true>;
     inWorkflowHashMap?: Record<string, true>;
-    missingHashMap?: Record<string, true>;
+    missingHashMap?: Record<string, string[]>;
     favoritesHashMap?: Record<string, true>;
     alternativesHashMap?: Record<string, { alternatives?: string }>;
     mappings?: CustomNodeMappingsResponse;
@@ -157,7 +151,11 @@ export function buildCustomNodeRows(
     if (row['import-fail']) filters.add('import-fail');
     if (row['invalid-installation']) filters.add('installed');
     if (options.inWorkflowHashMap?.[row.hash]) filters.add('In Workflow');
-    if (options.missingHashMap?.[row.hash]) filters.add('Missing');
+    const missingNodes = options.missingHashMap?.[row.hash];
+    if (missingNodes) {
+      filters.add('Missing');
+      row.missingNodes = missingNodes;
+    }
     if (row.is_favorite || options.favoritesHashMap?.[row.hash]) filters.add('Favorites');
     if (options.alternativesHashMap?.[row.hash]) filters.add('Alternatives');
 
@@ -241,6 +239,7 @@ export function getCustomNodeActionOptions(row: CustomNodeRow): CustomNodeAction
   }
 }
 
+
 export function buildFavoritesHashMap(rows: CustomNodeRow[]): Record<string, true> {
   const hashMap: Record<string, true> = {};
   for (const row of rows) {
@@ -272,13 +271,13 @@ export function buildWorkflowHashMaps(
   workflow: Workflow | null,
   rows: CustomNodeRow[],
   mappings?: CustomNodeMappingsResponse,
-  installedNodeTypes?: Record<string, unknown>
+  installedNodeTypes?: NodeTypes | null
 ): {
   inWorkflowHashMap: Record<string, true>;
-  missingHashMap: Record<string, true>;
+  missingHashMap: Record<string, string[]>;
 } {
   const inWorkflowHashMap: Record<string, true> = {};
-  const missingHashMap: Record<string, true> = {};
+  const missingHashMap: Record<string, string[]> = {};
   if (!workflow) return { inWorkflowHashMap, missingHashMap };
 
   const byId = new Map<string, CustomNodeRow>();
@@ -302,17 +301,22 @@ export function buildWorkflowHashMaps(
     }
   }
 
-  const knownNodeTypes = new Set(Object.keys(installedNodeTypes ?? {}));
   const subgraphIds = new Set(workflow.definitions?.subgraphs?.map((subgraph) => subgraph.id) ?? []);
+  const markMissing = (row: CustomNodeRow, nodeType: string) => {
+    const types = missingHashMap[row.hash] ?? [];
+    if (!types.includes(nodeType)) types.push(nodeType);
+    missingHashMap[row.hash] = types;
+  };
 
   for (const node of collectWorkflowNodes(workflow)) {
-    const nodeIsRegistered = knownNodeTypes.has(node.type)
-      || BUILTIN_WORKFLOW_NODE_TYPES.has(node.type)
-      || subgraphIds.has(node.type);
+    // Same detection as the missing-nodes dialog and the red NodeCards, so an
+    // installed pack whose client-side-only nodes (reroutes, Set/Get, rgthree
+    // virtual nodes) never reach object_info isn't listed as missing.
+    const isMissing = !subgraphIds.has(node.type) && isUninstalledNodeType(node, installedNodeTypes);
     const row = resolveWorkflowNodeRow(node, byId, byAuxId);
     if (row) {
       inWorkflowHashMap[row.hash] = true;
-      if (!nodeIsRegistered) missingHashMap[row.hash] = true;
+      if (isMissing) markMissing(row, node.type);
       continue;
     }
 
@@ -322,15 +326,12 @@ export function buildWorkflowHashMaps(
 
     for (const mappedRow of mappedRows) {
       inWorkflowHashMap[mappedRow.hash] = true;
-      if (!nodeIsRegistered) missingHashMap[mappedRow.hash] = true;
+      if (isMissing) markMissing(mappedRow, node.type);
     }
 
-    if (
-      !nodeIsRegistered
-      && !mappedRows.length
-    ) {
+    if (isMissing && !mappedRows.length) {
       for (const mappedRow of resolveMissingRowsByPattern(node.type, rows)) {
-        missingHashMap[mappedRow.hash] = true;
+        markMissing(mappedRow, node.type);
       }
     }
   }

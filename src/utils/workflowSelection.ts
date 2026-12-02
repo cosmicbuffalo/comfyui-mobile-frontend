@@ -5,6 +5,7 @@ import {
   type ItemRef,
   type MobileLayout,
 } from '@/utils/mobileLayout';
+import { scopeGroups, scopeNodes } from '@/utils/canonicalWorkflowOps';
 
 export type GroupSelectionScope = 'children' | 'descendants';
 
@@ -13,9 +14,7 @@ function nodeSelectionKey(
   nodeId: number,
   subgraphId: string | null,
 ): string {
-  const nodes = subgraphId == null
-    ? workflow.nodes
-    : workflow.definitions?.subgraphs?.find((entry) => entry.id === subgraphId)?.nodes ?? [];
+  const nodes = scopeNodes(workflow, subgraphId);
   const node = nodes.find((entry) => entry.id === nodeId);
   return node?.itemKey ?? makeLocationPointer({ type: 'node', nodeId, subgraphId });
 }
@@ -25,9 +24,7 @@ function groupSelectionKey(
   groupId: number,
   subgraphId: string | null,
 ): string {
-  const groups = subgraphId == null
-    ? workflow.groups ?? []
-    : workflow.definitions?.subgraphs?.find((entry) => entry.id === subgraphId)?.groups ?? [];
+  const groups = scopeGroups(workflow, subgraphId);
   const group = groups.find((entry) => entry.id === groupId);
   return group?.itemKey ?? makeLocationPointer({ type: 'group', groupId, subgraphId });
 }
@@ -37,9 +34,7 @@ function legacyPlaceholderNodeId(
   subgraphDefinitionId: string,
   ownerSubgraphId: string | null,
 ): number | null {
-  const nodes = ownerSubgraphId == null
-    ? workflow.nodes
-    : workflow.definitions?.subgraphs?.find((entry) => entry.id === ownerSubgraphId)?.nodes ?? [];
+  const nodes = scopeNodes(workflow, ownerSubgraphId);
   return nodes.find((node) => node.type === subgraphDefinitionId)?.id ?? null;
 }
 

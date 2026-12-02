@@ -4,9 +4,11 @@
  * gesture can interrupt a scroll/reveal that's in flight.
  *
  * Only real input counts: `wheel` and `touchmove` fire solely on user action,
- * and pointer drags are gated by an 8px move threshold so a tap/click doesn't
- * register. Programmatic scrolling fires `scroll` (never wheel/touch/
- * pointermove), so it can't mark itself and won't self-cancel.
+ * pointer drags are gated by an 8px move threshold so a tap/click doesn't
+ * register, and scroll-key keydowns (PageDown, space, arrows, Home/End) are a
+ * user's hands as surely as a wheel turn is. Programmatic scrolling fires
+ * `scroll` (never wheel/touch/pointermove/keydown), so it can't mark itself
+ * and won't self-cancel.
  *
  * Listeners are installed once, in capture phase on window, so they fire even
  * if a child stops propagation and never go stale against a remounting element.
@@ -47,6 +49,46 @@ if (typeof window !== "undefined") {
     },
     opts,
   );
+  // Keys the browser scrolls on. Marking on keydown (rather than trying to
+  // classify the `scroll` events that follow) keeps the design symmetric with
+  // wheel/touchmove: the gesture is recorded at its source, and the existing
+  // momentum/grace logic in `shouldDismissOnScroll` stays untouched — a
+  // programmatic window still wins, and an open menu's grace period still
+  // holds. A keydown that a handler consumes (e.g. the queue panel's
+  // ArrowDown card jump preventDefaults and scrolls programmatically) marks
+  // harmlessly: with no ensuing user-attributable scroll event, the mark is
+  // inert.
+  const SCROLL_KEYS = new Set([
+    " ",
+    "PageDown",
+    "PageUp",
+    "Home",
+    "End",
+    "ArrowDown",
+    "ArrowUp",
+  ]);
+  window.addEventListener(
+    "keydown",
+    (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (!SCROLL_KEYS.has(event.key)) return;
+      // Inside a text field these keys edit or move the caret, not the page.
+      const target = event.target;
+      if (target instanceof HTMLElement) {
+        const tag = target.tagName;
+        if (
+          target.isContentEditable ||
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT"
+        ) {
+          return;
+        }
+      }
+      mark();
+    },
+    opts,
+  );
   const clearPointer = (event: PointerEvent) => {
     if (activePointer && activePointer.id === event.pointerId) {
       activePointer = null;
@@ -82,6 +124,11 @@ export function markProgrammaticScroll(settleMs = 150): void {
   programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + settleMs);
 }
 
+/** True while a scroll declared with `markProgrammaticScroll` may still be reporting. */
+export function isProgrammaticScroll(): boolean {
+  return Date.now() < programmaticScrollUntil;
+}
+
 /**
  * Whether a `scroll` event arriving now should count as a deliberate
  * scroll-to-dismiss for something opened at `openedAt` (a `Date.now()` stamp).
@@ -95,7 +142,7 @@ export function markProgrammaticScroll(settleMs = 150): void {
  * user asked for anything.
  */
 export function shouldDismissOnScroll(openedAt: number, graceMs = 150): boolean {
-  if (Date.now() < programmaticScrollUntil) return false;
+  if (isProgrammaticScroll()) return false;
   if (Date.now() - openedAt < graceMs) return false;
   return userScrolledSince(openedAt);
 }

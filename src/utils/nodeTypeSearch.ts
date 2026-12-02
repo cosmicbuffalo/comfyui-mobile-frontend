@@ -34,6 +34,13 @@ export function resolveNodeTypeDisplayName(
   );
 }
 
+// Stock's default node-search filters: deprecated types (Comfy.Node.ShowDeprecated off) and
+// dev-only types (Comfy.DevMode off) are hidden; experimental types stay listed.
+export function isNodeTypeShownInSearch(def: { deprecated?: boolean; dev_only?: boolean; category?: string }): boolean {
+  const deprecated = def.deprecated ?? def.category === '';
+  return !deprecated && !(def.dev_only ?? false);
+}
+
 export function searchAndSortNodeTypes<T>(
   items: T[],
   query: string,

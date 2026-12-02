@@ -55,6 +55,52 @@ function makeWorkflow(
 }
 
 describe('expandWorkflowSubgraphs', () => {
+  it.each(['missing node', 'renamed widget', 'nested missing node'])(
+    'restores boundary values in live widget order after a %s',
+    (scenario) => {
+      const staleNode = makeNode(10, 'UnavailableNode', {
+        inputs: [{ name: 'old_name', type: 'STRING', link: 1, widget: { name: 'old_name' } }],
+        widgets_values: ['original'],
+      });
+      const valueNode = makeNode(20, 'PrimitiveInt', {
+        inputs: [{ name: 'value', type: 'INT', link: 2, widget: { name: 'value' } }],
+        widgets_values: [7],
+      });
+      const nested = {
+        ...makeSubgraphDef('nested', 'Nested', [staleNode]),
+        inputs: [{ name: 'old_name', type: 'STRING' }],
+        links: [{ id: 1, origin_id: -10, origin_slot: 0, target_id: 10, target_slot: 0, type: 'STRING' }],
+      } as WorkflowSubgraphDefinition;
+      const firstNode = scenario === 'nested missing node'
+        ? makeNode(10, nested.id, { inputs: staleNode.inputs, widgets_values: [] })
+        : staleNode;
+      const subgraph = {
+        ...makeSubgraphDef('outer', 'Outer', [firstNode, valueNode]),
+        inputs: [{ name: 'old_name', type: 'STRING' }, { name: 'value', type: 'INT' }],
+        links: [
+          { id: 1, origin_id: -10, origin_slot: 0, target_id: 10, target_slot: 0, type: 'STRING' },
+          { id: 2, origin_id: -10, origin_slot: 1, target_id: 20, target_slot: 0, type: 'INT' },
+        ],
+      } as WorkflowSubgraphDefinition;
+      const types = {
+        PrimitiveInt: { input: { required: { value: ['INT', {}] } } },
+        ...(scenario === 'renamed widget'
+          ? { UnavailableNode: { input: { required: { new_name: ['STRING', {}] } } } }
+          : {}),
+      } as unknown as NodeTypes;
+      const placeholder = makeNode(1, subgraph.id, {
+        inputs: (subgraph.inputs ?? []).map((input) => ({ name: input.name!, type: String(input.type), link: null, widget: { name: input.name! } })),
+        // Stock consumes no value for the unresolved widget, so value gets 1440.
+        widgets_values: [1440, 2],
+      });
+      const { workflow, promptKeyMap } = expandWorkflowSubgraphs(
+        makeWorkflow([placeholder], [subgraph, nested]), types,
+      );
+      const result = workflow.nodes.find((node) => promptKeyMap.get(node.id) === '1:20');
+      expect(result?.widgets_values).toEqual([1440]);
+    },
+  );
+
   it('returns the workflow unchanged when there are no subgraphs', () => {
     const wf = makeWorkflow([makeNode(1, 'KSampler'), makeNode(2, 'VAEDecode')]);
     const result = expandWorkflowSubgraphs(wf);
@@ -467,13 +513,13 @@ describe('buildSlotMap', () => {
     expect(new Set([...map.values()]).size).toBe(map.size);
   });
 
-  it('falls back to the positional slot only when it is still unclaimed', () => {
+  it('drops a slot that matches no boundary name, even when its index is unclaimed', () => {
     const map = buildSlotMap(
       [{ name: 'renamed', type: 'INT' }],
       [{ name: 'original', type: 'INT' }],
     );
 
-    expect(map.get(0)).toBe(0);
+    expect(map.has(0)).toBe(false);
   });
 });
 
@@ -570,5 +616,12 @@ describe('subgraph inline values feeding socket-only inputs', () => {
     expect(target.widgets_values).toEqual([false]);
     expect(workflow.nodes.find(n => promptKeyMap.get(n.id) === '50:11')?.widgets_values).toEqual([value]);
     expect(JSON.stringify(original)).toBe(before);
+  });
+});
+
+describe('buildSlotMap with an unnamed boundary input', () => {
+  it('matches the placeholder slot that is unnamed too, as stock matches by name', () => {
+    const slots = [{ name: 'replace', type: 'STRING' }, { name: '', type: '*' }, { name: '_1', type: '*' }];
+    expect([...buildSlotMap(slots, slots)]).toEqual([[0, 0], [1, 1], [2, 2]]);
   });
 });

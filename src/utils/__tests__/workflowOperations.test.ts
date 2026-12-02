@@ -59,7 +59,7 @@ describe('resolveViewerItemWorkflowLoad', () => {
     expect(resolved?.source).toEqual({ type: 'file', filePath: 'sub/dir/img.png', assetSource: 'output' });
   });
 
-  it('uses history filename format when promptId exists', () => {
+  it('names a history load after the output file it came from', () => {
     const item: ViewerImage = {
       src: 'x',
       mediaType: 'image',
@@ -68,8 +68,19 @@ describe('resolveViewerItemWorkflowLoad', () => {
       file: makeFile('output/sub/dir/img.png')
     };
     const resolved = resolveViewerItemWorkflowLoad(item);
-    expect(resolved?.filename).toBe('history-p-123.json');
+    expect(resolved?.filename).toBe('img.png');
     expect(resolved?.source).toEqual({ type: 'history', promptId: 'p-123' });
+  });
+
+  it('names a history load without a file after the viewer filename', () => {
+    const item: ViewerImage = {
+      src: 'x',
+      mediaType: 'image',
+      workflow: mockWorkflow,
+      promptId: 'p-123',
+      filename: 'ComfyUI_00001_.png',
+    };
+    expect(resolveViewerItemWorkflowLoad(item)?.filename).toBe('ComfyUI_00001_.png');
   });
 
   it('carries hidden file provenance into loaded workflows', () => {
@@ -106,7 +117,7 @@ describe('resolveViewerItemWorkflowLoad', () => {
     const resolved = resolveViewerItemWorkflowLoad(item, historyMap);
     expect(resolved?.workflow).toBe(historyWorkflow);
     expect(resolved?.executedPrompt).toBe(executedPrompt);
-    expect(resolved?.filename).toBe('history-p-from-history.json');
+    expect(resolved?.filename).toBe('img.png');
     expect(resolved?.source).toEqual({ type: 'history', promptId: 'p-from-history' });
   });
 

@@ -354,4 +354,182 @@ describe('dissolveSubgraph', () => {
     wf.nodes = wf.nodes.filter((n) => n.type !== SG_ID);
     expect(dissolveSubgraph(wf, SG_ID, null, null)).toBeNull();
   });
+  it('migrates native reroutes with fresh ids and keeps the chain on bridged links', () => {
+    const wf = makeRootFixture();
+    const def = wf.definitions!.subgraphs![0] as WorkflowSubgraphDefinition & {
+      reroutes?: unknown[];
+    };
+    // Inner wire 10 → 20 runs through reroute 7; the boundary input wire
+    // runs through reroute 8 inside the subgraph.
+    (def.links[1] as unknown as Record<string, unknown>).parentId = 7;
+    (def.links[0] as unknown as Record<string, unknown>).parentId = 8;
+    def.reroutes = [
+      { id: 7, pos: [10, 20], linkIds: [2] },
+      { id: 8, pos: [30, 40], linkIds: [1] },
+    ];
+    // The outer wire into the placeholder runs through root reroute 3.
+    wf.extra = {
+      reroutes: [{ id: 3, pos: [5, 6], linkIds: [100] }],
+      linkExtensions: [{ id: 100, parentId: 3 }],
+    };
+
+    const next = dissolveSubgraph(wf, SG_ID, null, null)!.workflow;
+    const extra = next.extra as {
+      reroutes: Array<{ id: number; pos: number[]; linkIds: number[]; parentId?: number }>;
+      linkExtensions: Array<{ id: number; parentId: number }>;
+    };
+    const innerA = next.nodes.find((n) => n.type === 'InnerA')!;
+    const innerB = next.nodes.find((n) => n.type === 'InnerB')!;
+    const linkId = (from: number, to: number) =>
+      getLinkId(next.links.find((l) => getLinkOriginId(l) === from && getLinkTargetId(l) === to)!);
+    const parentOf = (id: number) => extra.linkExtensions.find((e) => e.id === id)?.parentId;
+
+    // Root reroute 3 stays; the two inner reroutes arrive under fresh ids.
+    expect(extra.reroutes.map((r) => r.id)).toContain(3);
+    const migrated = extra.reroutes.filter((r) => r.id !== 3);
+    expect(migrated).toHaveLength(2);
+    expect(new Set(extra.reroutes.map((r) => r.id)).size).toBe(3);
+    expect(migrated.map((r) => r.id)).not.toContain(7);
+    expect(migrated.map((r) => r.id)).not.toContain(8);
+    expect(migrated.map((r) => r.pos).sort()).toEqual([[10, 20], [30, 40]]);
+
+    // Inner wire keeps its reroute.
+    const innerWire = linkId(innerA.id, innerB.id);
+    const innerReroute = extra.reroutes.find((r) => r.id === parentOf(innerWire))!;
+    expect(innerReroute.pos).toEqual([10, 20]);
+    expect(innerReroute.linkIds).toEqual([innerWire]);
+
+    // Bridged wire: inner segment (nearest the target) then the outer reroute.
+    const bridged = linkId(1, innerA.id);
+    const first = extra.reroutes.find((r) => r.id === parentOf(bridged))!;
+    expect(first.pos).toEqual([30, 40]);
+    expect(first.parentId).toBe(3);
+    expect(extra.reroutes.find((r) => r.id === 3)!.linkIds).toEqual([bridged]);
+    // No stale link extension for the dissolved placeholder's old wire.
+    expect(extra.linkExtensions.map((e) => e.id).sort()).toEqual([bridged, innerWire].sort());
+  });
+
+  it('reconnects the outer source to the outer consumer through a pass-through boundary wire', () => {
+    const wf = makeRootFixture();
+    const def = wf.definitions!.subgraphs![0] as WorkflowSubgraphDefinition & { reroutes?: unknown[] };
+    def.nodes = [];
+    def.links = [
+      { id: 1, origin_id: -10, origin_slot: 0, target_id: -20, target_slot: 0, type: 'MODEL', parentId: 7 },
+    ] as unknown as WorkflowSubgraphDefinition['links'];
+    def.reroutes = [{ id: 7, pos: [10, 20], linkIds: [1] }];
+
+    const next = dissolveSubgraph(wf, SG_ID, null, null)!.workflow;
+    expect(next.links).toHaveLength(1);
+    const link = next.links[0];
+    expect([getLinkOriginId(link), getLinkOriginSlot(link), getLinkTargetId(link), getLinkTargetSlot(link)]).toEqual([1, 0, 2, 0]);
+    const extra = next.extra as { reroutes: Array<{ id: number; linkIds: number[] }>; linkExtensions: Array<{ id: number; parentId: number }> };
+    expect(extra.linkExtensions).toHaveLength(1);
+    expect(extra.reroutes.find((r) => r.id === extra.linkExtensions[0].parentId)!.linkIds).toEqual([getLinkId(link)]);
+    expect(next.nodes.find((n) => n.id === 2)!.inputs[0].link).toBe(getLinkId(link));
+  });
+
+  it('translates promoted nodes, groups and reroutes to the placeholder location', () => {
+    const wf = makeRootFixture();
+    const def = wf.definitions!.subgraphs![0] as WorkflowSubgraphDefinition & { reroutes?: unknown[] };
+    def.nodes[0].pos = [0, 0];
+    def.nodes[1].pos = [400, 0];
+    def.groups = [{ id: 1, title: 'Inner group', color: '#fff', bounding: [0, 0, 600, 100] }];
+    def.reroutes = [{ id: 7, pos: [50, 30], linkIds: [2] }];
+    (def.links[1] as unknown as Record<string, unknown>).parentId = 7;
+    const placeholder = wf.nodes.find((n) => n.id === 5)!;
+    placeholder.pos = [1000, 2000];
+    placeholder.size = [200, 100];
+
+    const next = dissolveSubgraph(wf, SG_ID, null, null)!.workflow;
+    // Interior bounds are [0,0]-[600,100] (centre [300,50]); offset = [1000,2000] - [300,50] + [100,50].
+    expect(next.nodes.find((n) => n.type === 'InnerA')!.pos).toEqual([800, 2000]);
+    expect(next.nodes.find((n) => n.type === 'InnerB')!.pos).toEqual([1200, 2000]);
+    expect(next.groups[0].bounding).toEqual([800, 2000, 600, 100]);
+    const extra = next.extra as { reroutes: Array<{ pos: number[] }> };
+    expect(extra.reroutes[0].pos).toEqual([850, 2030]);
+  });
+});
+
+describe('dissolveSubgraph with boundary links that carry no slot index', () => {
+  const nodeType = (name: string, required: Record<string, unknown[]>, output: string[] = []) => ({
+    name, display_name: name, description: '', python_module: '', category: 'test',
+    input: { required, optional: {} }, input_order: { required: Object.keys(required), optional: [] },
+    output, output_name: output, output_node: true,
+  });
+  const types = {
+    Producer: nodeType('Producer', { text: ['STRING', {}] }, ['CONDITIONING']),
+    Consumer: nodeType('Consumer', { conditioning: ['CONDITIONING', {}] }),
+  } as unknown as NodeTypes;
+
+  function fixture(): Workflow {
+    const inner = makeNode(3, 'Producer', {
+      outputs: [{ name: 'CONDITIONING', type: 'CONDITIONING', links: [10] }],
+      widgets_values: ['prompt'],
+    });
+    const host = makeNode(4, SG_ID, { outputs: [{ name: 'conditioning', type: 'CONDITIONING', links: [1] }] });
+    const sink = makeNode(5, 'Consumer', { inputs: [{ name: 'conditioning', type: 'CONDITIONING', link: 1 }] });
+    const def = {
+      id: SG_ID, name: 'Group', nodes: [inner], groups: [],
+      inputs: [],
+      outputs: [{ name: 'conditioning', type: 'CONDITIONING', linkIds: [10] }],
+      links: [{ id: 10, origin_id: 3, origin_slot: 0, target_id: -20, target_slot: -1, type: 'CONDITIONING' }],
+    } as unknown as WorkflowSubgraphDefinition;
+    return makeWorkflow([host, sink], [[1, 4, 0, 5, 0, 'CONDITIONING']], [def]);
+  }
+
+  it('keeps the consumer wired to an output saved with target_slot -1', async () => {
+    const { buildPromptFromWorkflow } = await import('@/utils/buildPromptFromWorkflow');
+    const build = (workflow: Workflow) => buildPromptFromWorkflow(workflow, types) as Record<string, { inputs: Record<string, unknown> }>;
+    const wf = fixture();
+    expect(build(wf)['5'].inputs.conditioning).toEqual(['4:3', 0]);
+
+    const next = dissolveSubgraph(wf, SG_ID, null, types)!.workflow;
+    const producer = next.nodes.find((n) => n.type === 'Producer')!;
+    const sink = next.nodes.find((n) => n.type === 'Consumer')!;
+    expect(sink.inputs[0].link).not.toBeNull();
+    expect(build(next)[String(sink.id)].inputs.conditioning).toEqual([String(producer.id), 0]);
+  });
+
+  it('trusts a valid saved slot over a stale linkIds claim on another output', () => {
+    const wf = fixture();
+    const def = wf.definitions!.subgraphs![0] as unknown as { outputs: Array<{ name: string; type: string; linkIds: number[] }>; links: Array<Record<string, unknown>> };
+    def.outputs = [{ name: 'spare', type: 'CONDITIONING', linkIds: [10] }, { name: 'conditioning', type: 'CONDITIONING', linkIds: [] }];
+    def.links[0].target_slot = 1;
+    wf.nodes[0].outputs = [{ name: 'spare', type: 'CONDITIONING', links: [] }, { name: 'conditioning', type: 'CONDITIONING', links: [1] }];
+    wf.links = [[1, 4, 1, 5, 0, 'CONDITIONING']];
+    const next = dissolveSubgraph(wf, SG_ID, null, types)!.workflow;
+    const producer = next.nodes.find((n) => n.type === 'Producer')!;
+    const sink = next.nodes.find((n) => n.type === 'Consumer')!;
+    expect(next.links.map((l) => [getLinkOriginId(l), getLinkTargetId(l)])).toContainEqual([producer.id, sink.id]);
+  });
+
+  it('routes an output on a later slot by its linkIds, not by the saved slot index', () => {
+    const wf = fixture();
+    const def = wf.definitions!.subgraphs![0] as unknown as { outputs: unknown[]; links: Array<Record<string, unknown>> };
+    def.outputs = [{ name: 'spare', type: 'CONDITIONING', linkIds: [] }, ...def.outputs];
+    wf.nodes[0].outputs = [{ name: 'spare', type: 'CONDITIONING', links: [] }, ...wf.nodes[0].outputs];
+    wf.links = [[1, 4, 1, 5, 0, 'CONDITIONING']];
+    const next = dissolveSubgraph(wf, SG_ID, null, types)!.workflow;
+    const producer = next.nodes.find((n) => n.type === 'Producer')!;
+    const sink = next.nodes.find((n) => n.type === 'Consumer')!;
+    expect(next.links.map((l) => [getLinkOriginId(l), getLinkTargetId(l)])).toContainEqual([producer.id, sink.id]);
+  });
+
+  it('follows a boundary input wired straight to an output saved with -1 slots', () => {
+    const upstream = makeNode(1, 'Producer', { outputs: [{ name: 'c', type: 'CONDITIONING', links: [100] }] });
+    const host = makeNode(4, SG_ID, {
+      inputs: [{ name: 'c_in', type: 'CONDITIONING', link: 100 }],
+      outputs: [{ name: 'c_out', type: 'CONDITIONING', links: [1] }],
+    });
+    const sink = makeNode(5, 'Consumer', { inputs: [{ name: 'conditioning', type: 'CONDITIONING', link: 1 }] });
+    const def = {
+      id: SG_ID, name: 'Pass', nodes: [], groups: [],
+      inputs: [{ name: 'c_in', type: 'CONDITIONING', linkIds: [10] }],
+      outputs: [{ name: 'c_out', type: 'CONDITIONING', linkIds: [10] }],
+      links: [{ id: 10, origin_id: -10, origin_slot: -1, target_id: -20, target_slot: -1, type: 'CONDITIONING' }],
+    } as unknown as WorkflowSubgraphDefinition;
+    const wf = makeWorkflow([upstream, host, sink], [[100, 1, 0, 4, 0, 'CONDITIONING'], [1, 4, 0, 5, 0, 'CONDITIONING']], [def]);
+    const next = dissolveSubgraph(wf, SG_ID, null, types)!.workflow;
+    expect(next.links.map((l) => [getLinkOriginId(l), getLinkTargetId(l)])).toContainEqual([1, 5]);
+  });
 });

@@ -1,4 +1,5 @@
 import type { Workflow, WorkflowGroup } from '@/api/types';
+import { findSubgraph, scopeNodes } from '@/utils/canonicalWorkflowOps';
 
 export function getPositionNearNode(
   workflow: Workflow,
@@ -20,9 +21,7 @@ export function getBottomPlacementForScope(
   scope: { subgraphId: string | null }
 ): [number, number] {
   const scopedNodes =
-    scope.subgraphId == null
-      ? workflow.nodes
-      : (workflow.definitions?.subgraphs?.find((entry) => entry.id === scope.subgraphId)?.nodes ?? []);
+    scopeNodes(workflow, scope.subgraphId);
 
   if (scopedNodes.length > 0) {
     const maxBottom = Math.max(
@@ -35,9 +34,7 @@ export function getBottomPlacementForScope(
   }
 
   if (scope.subgraphId != null) {
-    const scopedGroups = workflow.definitions?.subgraphs?.find(
-      (entry) => entry.id === scope.subgraphId
-    )?.groups ?? [];
+    const scopedGroups = findSubgraph(workflow, scope.subgraphId)?.groups ?? [];
     if (scopedGroups.length > 0) {
       const maxBottom = Math.max(
         ...scopedGroups.map((group) => group.bounding[1] + group.bounding[3])
@@ -79,63 +76,6 @@ export interface GroupPlacementNode {
   id: number;
   size: [number, number];
   pos?: [number, number];
-}
-
-function nodeIsInsideGroup(node: GroupPlacementNode, group: WorkflowGroup, padding = 24): boolean {
-  const [x, y] = node.pos ?? [0, 0];
-  const [w, h] = node.size;
-  const [gx, gy, gw, gh] = group.bounding;
-  const minX = gx + padding;
-  const minY = gy + 48;
-  const maxX = gx + gw - padding - w;
-  const maxY = gy + gh - padding - h;
-  return x >= minX && y >= minY && x <= maxX && y <= maxY;
-}
-
-export function assignPositionsInGroup(
-  group: WorkflowGroup,
-  nodes: GroupPlacementNode[],
-  options?: { padding?: number; rowGap?: number; columnGap?: number }
-): Map<number, [number, number]> {
-  const padding = options?.padding ?? 24;
-  const rowGap = options?.rowGap ?? 16;
-  const columnGap = options?.columnGap ?? 16;
-  const [groupX, groupY, groupWidth] = group.bounding;
-  const left = groupX + padding;
-  const right = groupX + groupWidth - padding;
-  const top = groupY + 48;
-
-  const result = new Map<number, [number, number]>();
-  const fixed = nodes
-    .filter((node) => node.pos && nodeIsInsideGroup(node, group, padding))
-    .sort((a, b) => a.id - b.id);
-
-  for (const node of fixed) {
-    result.set(node.id, clampPositionToGroup(node.pos as [number, number], group, node.size, padding));
-  }
-
-  let cursorX = left;
-  let cursorY = top;
-  let rowHeight = 0;
-  const movable = nodes.filter((node) => !result.has(node.id)).sort((a, b) => a.id - b.id);
-
-  for (const node of movable) {
-    const width = Math.max(32, node.size[0]);
-    const height = Math.max(32, node.size[1]);
-    const availableWidth = Math.max(1, right - left);
-    const effectiveWidth = Math.min(width, availableWidth);
-    if (cursorX > left && cursorX + effectiveWidth > right) {
-      cursorX = left;
-      cursorY += rowHeight + rowGap;
-      rowHeight = 0;
-    }
-    const clamped = clampPositionToGroup([cursorX, cursorY], group, [width, height], padding);
-    result.set(node.id, clamped);
-    cursorX += effectiveWidth + columnGap;
-    rowHeight = Math.max(rowHeight, height);
-  }
-
-  return result;
 }
 
 export function expandGroupToFitNodes(
@@ -185,36 +125,4 @@ export function expandGroupToFitNodes(
     ...group,
     bounding: nextBounding
   };
-}
-
-export function positionBelowAll(
-  workflow: Workflow,
-  scope: { subgraphId: string | null },
-  indexOffset = 0,
-  overrides?: {
-    scopeNodes?: Array<{ pos: [number, number]; size?: [number, number] }>;
-    scopeGroups?: Array<{ bounding: [number, number, number, number] }>;
-  }
-): [number, number] {
-  const scopedNodes = overrides?.scopeNodes ??
-    (scope.subgraphId == null
-      ? workflow.nodes
-      : workflow.definitions?.subgraphs?.find(
-          (subgraph) => subgraph.id === scope.subgraphId
-        )?.nodes ?? []);
-  const scopeGroups = overrides?.scopeGroups ??
-    (scope.subgraphId == null
-      ? workflow.groups ?? []
-      : workflow.definitions?.subgraphs?.find((subgraph) => subgraph.id === scope.subgraphId)?.groups ?? []);
-  const maxGroupRight =
-    scopeGroups.length > 0
-      ? Math.max(...scopeGroups.map((group) => group.bounding[0] + group.bounding[2]))
-      : 0;
-  const xBase = scopeGroups.length > 0 ? maxGroupRight + 80 : 0;
-  const x = xBase + indexOffset * 24;
-  if (scopedNodes.length === 0) return [x, indexOffset * 24];
-  const maxBottom = Math.max(
-    ...scopedNodes.map((node) => node.pos[1] + (node.size?.[1] ?? 100))
-  );
-  return [x, maxBottom + 80 + indexOffset * 24];
 }

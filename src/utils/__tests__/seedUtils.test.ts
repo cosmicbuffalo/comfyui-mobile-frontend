@@ -62,13 +62,13 @@ describe('seed bounds respect the node input max', () => {
     expect(clampSeedToNodeBounds(123, cappedSeedNodeTypes, node)).toBe(123);
   });
 
-  it('applies the universal 2^32-1 ceiling even when the node declares no bounds', () => {
+  it('applies the universal 2^32-1 ceiling under a huge declared max', () => {
     // A seed PROVIDER with a huge (or absent) declared max still feeds
     // consumers that may cap at 2^32-1; a legacy over-max seed on increment
     // must converge into the safe range instead of staying over-max forever.
     const noBoundsTypes = {
       FreeSeedNode: {
-        input: { required: { seed: ['INT', {}] } },
+        input: { required: { seed: ['INT', { min: 0, max: 2 ** 64 }] } },
         output: [], output_name: [], name: 'FreeSeedNode', display_name: 'FreeSeedNode',
         description: '', python_module: '', category: 'test',
       },
@@ -78,14 +78,14 @@ describe('seed bounds respect the node input max', () => {
     expect(clampSeedToNodeBounds(123, noBoundsTypes, node)).toBe(123);
   });
 
-  it('caps a generated seed at the universal 2^32-1 ceiling even with no declared bounds', () => {
+  it('caps a generated seed at the universal 2^32-1 ceiling under a huge declared max', () => {
     // A seed provider (Seed (rgthree) / primitive) feeds its value to consumers
     // by connection, where the consumer's max isn't known. Generating must stay
     // within the safe universal ceiling so a 2^32-capped consumer (e.g. Qwen-VL)
     // doesn't get rejected at validation.
     const noBoundsTypes = {
       FreeSeedNode: {
-        input: { required: { seed: ['INT', {}] } },
+        input: { required: { seed: ['INT', { min: 0, max: 2 ** 64 }] } },
         output: [], output_name: [], name: 'FreeSeedNode', display_name: 'FreeSeedNode',
         description: '', python_module: '', category: 'test',
       },
@@ -96,6 +96,16 @@ describe('seed bounds respect the node input max', () => {
       expect(seed).toBeGreaterThanOrEqual(0);
       expect(seed).toBeLessThanOrEqual(4294967295);
     }
+  });
+
+  it('keeps a seed with no declared bounds inside the widget default 0..2048, as stock does', () => {
+    const types = {
+      Source: { input: { required: { seed: ['INT', {}] } }, output: [], output_name: [], name: 'Source', display_name: 'Source', description: '', python_module: '', category: 'test' },
+    } as unknown as NodeTypes;
+    const node = makeSeedNode('Source', [0, 'randomize']);
+    for (let i = 0; i < 200; i += 1) expect(generateSeedFromNode(types, node)).toBeLessThanOrEqual(2048);
+    expect(clampSeedToNodeBounds(5000, types, node)).toBe(2048);
+    expect(clampSeedToNodeBounds(-5, types, node)).toBe(0);
   });
 
   it('generates whole-number seeds', () => {
@@ -225,7 +235,14 @@ describe('hasSeedControlWidget', () => {
     const node = makeSeedNode('KSampler', [123, 'fixed']);
     expect(hasSeedControlWidget(node, 'fixed')).toBe(true);
     expect(hasSeedControlWidget(node, 'randomize')).toBe(true);
-    expect(hasSeedControlWidget(node, 'anything-non-empty')).toBe(true);
+  });
+
+  it("returns false when the next slot is another widget's string", () => {
+    // A node's own JSON state can follow its seed, and is not a control.
+    const state = '{"mode":"random","last_seed":"1","recent":["1"]}';
+    const node = makeSeedNode('KSampler', [1, state, '']);
+    expect(hasSeedControlWidget(node, state)).toBe(false);
+    expect(hasSeedControlWidget(node, 'bilinear')).toBe(false);
   });
 
   it('returns false for non-string control values', () => {

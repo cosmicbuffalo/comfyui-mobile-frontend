@@ -1,5 +1,5 @@
 import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
-import { getInstanceNumber } from '@/utils/canonicalWorkflowOps';
+import { findSubgraph, getInstanceNumber, scopeNodes } from '@/utils/canonicalWorkflowOps';
 import { getInstanceSlotLabel } from '@/utils/boundarySlotLabels';
 import { interpolateInstanceLabel } from '@/utils/subgraphInstanceLabels';
 import { generatedTitleOf } from '@/utils/materializeSubgraphTitles';
@@ -18,13 +18,7 @@ export function findWorkflowNodeInScope(
   subgraphId: string | null,
 ): WorkflowNode | null {
   if (!canonicalWorkflow) return null;
-  if (subgraphId == null) {
-    return findRootWorkflowNodeById(canonicalWorkflow, nodeId);
-  }
-  const subgraph = canonicalWorkflow.definitions?.subgraphs?.find(
-    (entry) => entry.id === subgraphId,
-  );
-  return (subgraph?.nodes ?? []).find((entry) => entry.id === nodeId) ?? null;
+  return scopeNodes(canonicalWorkflow, subgraphId).find((entry) => entry.id === nodeId) ?? null;
 }
 
 export function resolveWorkflowNodeDisplayName(
@@ -41,9 +35,7 @@ export function resolveWorkflowNodeDisplayName(
   // instead of waiting for the next save.
   if (nodeTitle && nodeTitle !== generatedTitleOf(node)) return nodeTitle;
 
-  const subgraphName = canonicalWorkflow?.definitions?.subgraphs?.find(
-    (subgraph) => subgraph.id === node.type
-  )?.name?.trim();
+  const subgraphName = findSubgraph(canonicalWorkflow, node.type)?.name?.trim();
   if (subgraphName) {
     // Shared-definition names may carry the {n} instance token ("Layer {n}").
     const rendered = interpolateInstanceLabel(subgraphName, getInstanceNumber(node));
@@ -73,9 +65,7 @@ export function resolveSubgraphPlaceholderConnectionLabel(
   const node = findWorkflowNodeInScope(canonicalWorkflow, nodeId, subgraphId);
   if (!node) return fallback;
 
-  const subgraph = canonicalWorkflow.definitions?.subgraphs?.find(
-    (entry) => entry.id === node.type
-  );
+  const subgraph = findSubgraph(canonicalWorkflow, node.type);
   if (!subgraph) return fallback;
 
   const instanceNumber = getInstanceNumber(node);

@@ -65,6 +65,7 @@ describe('saveToPhotosInNativeApp', () => {
     expect(posted).toHaveLength(1);
     expect(posted[0].url).toBe(`${window.location.origin}/api/view?filename=a.png`);
     expect(posted[0].filename).toBe('a.png');
+    completeRequest(posted[0].requestId, true);
   });
 
   it('resolves with the result the native side reports', async () => {
@@ -100,12 +101,36 @@ describe('saveToPhotosInNativeApp', () => {
     await expect(saved).resolves.toBe(false);
   });
 
-  it('resolves false rather than hanging when native never reports back', async () => {
+  it('signals a slow save without settling and accepts a late native success', async () => {
     vi.useFakeTimers();
-    installChannel();
-    const saved = saveToPhotosInNativeApp('/api/view?filename=a.png', 'a.png');
-    vi.advanceTimersByTime(30_000);
-    await expect(saved).resolves.toBe(false);
+    const posted = installChannel();
+    const onSlow = vi.fn();
+    const settled = vi.fn();
+    const saved = saveToPhotosInNativeApp('/api/view?filename=slow.png', 'slow.png', onSlow);
+    saved?.then(settled);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(onSlow).toHaveBeenCalledOnce();
+    expect(settled).not.toHaveBeenCalled();
+    completeRequest(posted[0].requestId, true);
+    await expect(saved).resolves.toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('joins the same absolute URL, including after the slow mark', async () => {
+    vi.useFakeTimers();
+    const posted = installChannel();
+    const src = '/api/view?filename=joined.png';
+    const first = saveToPhotosInNativeApp(src, 'joined.png');
+    await vi.advanceTimersByTimeAsync(30_000);
+    const onSlow = vi.fn();
+    const second = saveToPhotosInNativeApp(`${window.location.origin}${src}`, 'other.png', onSlow);
+    expect(posted).toHaveLength(1);
+    expect(second).toBe(first);
+    await Promise.resolve();
+    expect(onSlow).toHaveBeenCalledOnce();
+    completeRequest(posted[0].requestId, true);
+    await expect(first).resolves.toBe(true);
+    await expect(second).resolves.toBe(true);
   });
 
   it('clears the ceiling timer once native reports back', async () => {
@@ -117,13 +142,23 @@ describe('saveToPhotosInNativeApp', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('does not resolve twice when a late completion follows the timeout', async () => {
+  it('keeps the request until the final ceiling, then cleans up for a retry', async () => {
     vi.useFakeTimers();
     const posted = installChannel();
-    const saved = saveToPhotosInNativeApp('/api/view?filename=a.png', 'a.png');
-    vi.advanceTimersByTime(30_000);
-    completeRequest(posted[0].requestId, true);
+    const src = '/api/view?filename=ceiling.png';
+    const saved = saveToPhotosInNativeApp(src, 'ceiling.png');
+    const settled = vi.fn();
+    saved?.then(settled);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(270_000);
     await expect(saved).resolves.toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+    const retry = saveToPhotosInNativeApp(src, 'ceiling.png');
+    expect(posted).toHaveLength(2);
+    completeRequest(posted[0].requestId, true);
+    completeRequest(posted[1].requestId, false);
+    await expect(retry).resolves.toBe(false);
   });
 
   it('returns null when the channel throws instead of propagating', () => {

@@ -50,6 +50,7 @@ describe('downloads native-app routing', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.useRealTimers();
     delete (window as unknown as Record<string, unknown>).savePhoto;
     setUserAgent(WEB_UA);
   });
@@ -98,6 +99,48 @@ describe('downloads native-app routing', () => {
         route: 'photos',
         ok: false,
       });
+      expect(clicks).toEqual([]);
+    });
+
+    it.each([true, false])('returns a still-saving outcome before the late result %s', async (ok) => {
+      vi.useFakeTimers();
+      let requestId = 0;
+      (window as unknown as Record<string, unknown>).savePhoto = {
+        postMessage: (message: string) => { requestId = JSON.parse(message).requestId; },
+      };
+      const saving = shareOrDownloadFile('/api/view?filename=slow.png', 'slow.png');
+      const settled = vi.fn();
+      saving.then(settled);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(settled).toHaveBeenCalledOnce();
+      const outcome = await saving;
+      expect(outcome.route).toBe('photos');
+      expect(outcome).toHaveProperty('completion');
+      const complete = (window as unknown as { __comfyuiMobileSavePhotoComplete: Complete })
+        .__comfyuiMobileSavePhotoComplete;
+      complete(requestId, ok);
+      if ('completion' in outcome) await expect(outcome.completion).resolves.toBe(ok);
+      expect(clicks).toEqual([]);
+    });
+
+    it('deduplicates file and batch callers while a native save is in flight', async () => {
+      const posted: Array<{ requestId: number }> = [];
+      (window as unknown as Record<string, unknown>).savePhoto = {
+        postMessage: (message: string) => { posted.push(JSON.parse(message)); },
+      };
+      const src = '/api/view?filename=joined.png';
+      const file = shareOrDownloadFile(src, 'joined.png');
+      const onCompleted = vi.fn();
+      const batch = shareOrDownloadBatch([
+        { src: `${window.location.origin}${src}`, filename: 'joined.png' },
+      ], onCompleted);
+      expect(posted).toHaveLength(1);
+      const complete = (window as unknown as { __comfyuiMobileSavePhotoComplete: Complete })
+        .__comfyuiMobileSavePhotoComplete;
+      complete(posted[0].requestId, true);
+      await expect(file).resolves.toEqual({ route: 'photos', ok: true });
+      await batch;
+      expect(onCompleted).toHaveBeenCalledWith(`${window.location.origin}${src}`);
       expect(clicks).toEqual([]);
     });
 

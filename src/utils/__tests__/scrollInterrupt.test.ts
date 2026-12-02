@@ -32,4 +32,39 @@ describe('scrollInterrupt', () => {
     window.dispatchEvent(new PointerEvent('pointermove', { pointerId: 2, clientX: 0, clientY: 20 }));
     expect(userScrolledSince(before)).toBe(true);
   });
+
+  it.each(['PageDown', 'PageUp', ' ', 'ArrowDown', 'ArrowUp', 'Home', 'End'])(
+    'marks a %s keydown as a user gesture',
+    (key) => {
+      // Keyboard scrolling is the user's hands as surely as a wheel turn —
+      // without this, PageDown floated an open menu over moving content.
+      const before = Date.now() - 1;
+      window.dispatchEvent(new KeyboardEvent('keydown', { key }));
+      expect(userScrolledSince(before)).toBe(true);
+    },
+  );
+
+  it('ignores a scroll key pressed inside a text field', () => {
+    const before = Date.now() + 1; // strictly after any prior mark
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    const event = new KeyboardEvent('keydown', { key: ' ', bubbles: true });
+    input.dispatchEvent(event);
+    input.remove();
+    expect(userScrolledSince(before)).toBe(false);
+  });
+
+  it('ignores scroll keys carried by a modifier chord', () => {
+    const before = Date.now() + 1;
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', metaKey: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageDown', ctrlKey: true }));
+    expect(userScrolledSince(before)).toBe(false);
+  });
+
+  it('ignores keys that never scroll', () => {
+    const before = Date.now() + 1;
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f' }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    expect(userScrolledSince(before)).toBe(false);
+  });
 });

@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type {
   Workflow,
+  NodeTypes,
   WorkflowLink,
   WorkflowNode,
   WorkflowSubgraphDefinition,
 } from '@/api/types';
 import { normalizeSubgraphPlaceholders } from '@/utils/normalizeSubgraphPlaceholders';
+import { resolveSubgraphPlaceholderWidgetDefs } from '@/utils/widgetDefinitions';
 
 const SG = 'aaaaaaaa-1111-2222-3333-444444444444';
 const NESTED = 'bbbbbbbb-1111-2222-3333-444444444444';
@@ -84,6 +86,61 @@ function kreaLikeDefinition(): WorkflowSubgraphDefinition {
 }
 
 describe('normalizeSubgraphPlaceholders', () => {
+  it('leaves an existing boundary input its own label, as stock does on load', () => {
+    const definition = kreaLikeDefinition();
+    definition.nodes![1].inputs[0].label = 'Canvas width';
+    const original = makeWorkflow([makeNode(30, SG)], [], [definition]);
+    const next = normalizeSubgraphPlaceholders(original);
+    expect(next.definitions!.subgraphs![0].inputs![1]).toMatchObject({ name: 'width_1', label: 'width' });
+    expect(next.nodes[0].inputs[1].label).not.toBe('Canvas width');
+  });
+
+  it('reads inner values on first load', () => {
+    const definition = kreaLikeDefinition();
+    definition.nodes![1].widgets_values = [768, 512];
+    const next = normalizeSubgraphPlaceholders(makeWorkflow([makeNode(30, SG)], [], [definition]));
+    expect(normalizeSubgraphPlaceholders(next)).toBe(next);
+    const types = {
+      PromptNode: { input: { required: { text: ['STRING'] } } },
+      SizeNode: { input: { required: { width: ['INT'], height: ['INT'] } } },
+      LoaderNode: { input: { required: { unet_name: [['model.safetensors']] } } },
+    } as unknown as NodeTypes;
+    const width = () => resolveSubgraphPlaceholderWidgetDefs(next.nodes[0], next, types)[1];
+    expect(width()?.value).toBe(768);
+    next.nodes[0].widgets_values = [null, 0];
+    expect(width()?.value).toBe(0);
+    next.nodes[0].widgets_values = [null, null];
+    expect(width()?.value).toBe(768);
+  });
+
+  it('preserves deliberate boundary labels and names', () => {
+    const definition = kreaLikeDefinition();
+    definition.nodes![1].inputs[0].label = 'Canvas width';
+    definition.inputs![1].label = 'Output width';
+    definition.nodes![1].inputs[1].label = 'Canvas height';
+    definition.inputs![2].name = 'output_height';
+    delete definition.inputs![2].label;
+    const next = normalizeSubgraphPlaceholders(makeWorkflow([makeNode(30, SG)], [], [definition]));
+    expect(next.definitions!.subgraphs![0].inputs![1].label).toBe('Output width');
+    expect(next.definitions!.subgraphs![0].inputs![2].label).toBeUndefined();
+  });
+
+  it('carries a legacy proxy widget label onto its newly created boundary', () => {
+    const definition = kreaLikeDefinition();
+    definition.inputs = [];
+    definition.links = [];
+    definition.nodes![1].inputs[0].label = 'Canvas width';
+    definition.nodes![1].inputs[0].link = null;
+    const placeholder = makeNode(30, SG, {
+      properties: { proxyWidgets: [['11', 'width']] },
+      widgets_values: [640],
+    });
+    const next = normalizeSubgraphPlaceholders(makeWorkflow([placeholder], [], [definition]));
+    expect(next.nodes[0].inputs[0]).toMatchObject({ name: 'width', label: 'Canvas width' });
+    expect(next.nodes[0].widgets_values).toEqual([640]);
+    expect(next.nodes[0].properties?.proxyWidgets).toBeUndefined();
+  });
+
   it('rebuilds a truncated placeholder to the full boundary list', () => {
     const placeholder = makeNode(30, SG, {
       inputs: [
@@ -555,10 +612,10 @@ describe('normalizeSubgraphPlaceholders — deleted boundary slots', () => {
     ]);
   });
 
-  it('still follows a renamed slot rather than dropping it', () => {
-    // Rename is the case the positional fallback exists for: the placeholder
-    // names something the definition no longer has, but the definition's slot
-    // at that index is going spare, so the link belongs to it.
+  it('drops a slot whose name the definition no longer has, as stock does', () => {
+    // SubgraphNode._rebindInputSubgraphSlots matches by name:type, then name;
+    // an input matching neither is removed with its link, even when the
+    // definition's slot at that index is unclaimed.
     const workflow = deletedSlotsWorkflow();
     workflow.definitions!.subgraphs![0].inputs = [
       { id: 'i0', name: 'model', type: 'MODEL', linkIds: [] },
@@ -582,7 +639,7 @@ describe('normalizeSubgraphPlaceholders — deleted boundary slots', () => {
 
     const normalized = normalizeSubgraphPlaceholders(workflow);
 
-    const link = normalized.links.find((candidate) => candidate[0] === 11);
-    expect(link).toEqual([11, 2, 0, 50, 1, 'CONDITIONING']);
+    expect(normalized.links.find((candidate) => candidate[0] === 11)).toBeUndefined();
+    expect(normalized.links.find((candidate) => candidate[0] === 10)).toEqual([10, 1, 0, 50, 0, 'MODEL']);
   });
 });

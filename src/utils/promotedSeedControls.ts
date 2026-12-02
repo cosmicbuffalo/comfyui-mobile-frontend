@@ -1,7 +1,9 @@
 import type { NodeInputEntry, NodeTypes, Workflow, WorkflowNode, WorkflowSubgraphDefinition } from '@/api/types';
+import { mapScopeNodes } from '@/utils/workflowNodes';
 import type { SeedMode } from '@/utils/seedUtils';
 import { getWidgetIndexForInput, isSeedInputName, nodeTypeStripsSeedControl } from '@/utils/seedUtils';
-import { getPlaceholderValueIndexForBoundarySlot } from '@/utils/widgetDefinitions';
+import { getSubgraphDefinitionsMap, getPlaceholderValueIndexForBoundarySlot } from '@/utils/widgetDefinitions';
+import { findSubgraph } from '@/utils/canonicalWorkflowOps';
 
 /**
  * A seed a subgraph placeholder promotes, traced to the widget that owns it.
@@ -42,7 +44,7 @@ export interface PromotedSeedControl {
 const SEED_MODES: ReadonlySet<string> = new Set(['fixed', 'increment', 'decrement', 'randomize']);
 
 function findDefinition(workflow: Workflow, id: string): WorkflowSubgraphDefinition | undefined {
-  return workflow.definitions?.subgraphs?.find((subgraph) => subgraph.id === id);
+  return findSubgraph(workflow, id);
 }
 
 /** The interior link a boundary slot feeds, first one when it fans out. */
@@ -84,7 +86,7 @@ function finiteOption(
  * either representation.
  */
 export function nextPromotedNumericValue(
-  control: PromotedSeedControl,
+  control: Pick<PromotedSeedControl, 'mode' | 'numericOptions'>,
   current: number,
   random: () => number = Math.random,
 ): number | undefined {
@@ -168,7 +170,7 @@ function traceBoundarySlot(
   const nested = findDefinition(workflow, target.type);
   if (nested) {
     const nestedSlot = boundarySlotFor(target, nested, link.target_slot);
-    const valueIndex = getPlaceholderValueIndexForBoundarySlot(target, nested, nestedSlot);
+    const valueIndex = getPlaceholderValueIndexForBoundarySlot(target, nested, nestedSlot, nodeTypes, getSubgraphDefinitionsMap(workflow));
     const below = traceBoundarySlot(
       workflow, nodeTypes, nested, nestedSlot, new Set([...visited, definition.id]),
     );
@@ -246,7 +248,7 @@ export function resolvePromotedSeedControls(
   (placeholder.inputs ?? []).forEach((input, inputSlot) => {
     if (!input.widget || input.link != null) return;
     const boundarySlot = boundarySlotFor(placeholder, definition, inputSlot);
-    const valueIndex = getPlaceholderValueIndexForBoundarySlot(placeholder, definition, boundarySlot);
+    const valueIndex = getPlaceholderValueIndexForBoundarySlot(placeholder, definition, boundarySlot, nodeTypes, getSubgraphDefinitionsMap(workflow));
     if (valueIndex === null) return;
     const trace = traceBoundarySlot(workflow, nodeTypes, definition, boundarySlot);
     if (!trace) return;
@@ -308,7 +310,7 @@ export function materializePromotedValues(
 
   const traceByValueIndex = new Map<number, PromotedSlotTrace>();
   (definition.inputs ?? []).forEach((_boundary, boundarySlot) => {
-    const valueIndex = getPlaceholderValueIndexForBoundarySlot(placeholder, definition, boundarySlot);
+    const valueIndex = getPlaceholderValueIndexForBoundarySlot(placeholder, definition, boundarySlot, nodeTypes, getSubgraphDefinitionsMap(workflow));
     if (valueIndex === null || !missing.includes(valueIndex)) return;
     const trace = traceBoundarySlot(workflow, nodeTypes, definition, boundarySlot);
     if (trace) traceByValueIndex.set(valueIndex, trace);
@@ -343,19 +345,5 @@ export function materializeControlledPromotedValues(
     const values = materializePromotedValues(workflow, nodeTypes, node, length);
     return values ? { ...node, widgets_values: values } : node;
   };
-  let changed = false;
-  const nodes = workflow.nodes.map((node) => {
-    const next = materialize(node);
-    changed ||= next !== node;
-    return next;
-  });
-  const subgraphs = workflow.definitions.subgraphs.map((definition) => {
-    const inner = (definition.nodes ?? []).map(materialize);
-    if (inner.every((node, index) => node === definition.nodes?.[index])) return definition;
-    changed = true;
-    return { ...definition, nodes: inner };
-  });
-  return changed
-    ? { ...workflow, nodes, definitions: { ...workflow.definitions, subgraphs } }
-    : workflow;
+  return mapScopeNodes(workflow, (nodes) => nodes.map(materialize));
 }

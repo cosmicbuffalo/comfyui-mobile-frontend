@@ -91,7 +91,15 @@ function workflow(): Workflow {
             inputs: [{ name: 'steps', type: 'INT', widget: { name: 'steps' }, link: 7 }],
             outputs: [], properties: {}, widgets_values: [0, 'randomize', 20, 1, 'euler', 'simple', 1] },
         ],
-        links: [],
+        links: [
+          { id: 1, origin_id: -10, origin_slot: 0, target_id: 27, target_slot: 0, type: 'STRING' },
+          { id: 2, origin_id: -10, origin_slot: 1, target_id: 13, target_slot: 0, type: 'INT' },
+          { id: 3, origin_id: -10, origin_slot: 2, target_id: 13, target_slot: 1, type: 'INT' },
+          { id: 4, origin_id: -10, origin_slot: 3, target_id: 28, target_slot: 0, type: 'COMBO' },
+          { id: 5, origin_id: -10, origin_slot: 4, target_id: 30, target_slot: 0, type: 'COMBO' },
+          { id: 6, origin_id: -10, origin_slot: 5, target_id: 29, target_slot: 0, type: 'COMBO' },
+          { id: 7, origin_id: -10, origin_slot: 6, target_id: 3, target_slot: 0, type: 'INT' },
+        ],
         groups: [],
         widgets: [],
       }],
@@ -122,10 +130,27 @@ describe('a placeholder whose widgets_values follow proxyWidgets', () => {
         .map((entry, index) => [entry[1], (beforePlaceholder.widgets_values as unknown[])[index]]),
     );
 
-    const wf = normalizeSubgraphPlaceholders(before);
+    const wf = normalizeSubgraphPlaceholders(before, NODE_TYPES);
     const sg = wf.definitions!.subgraphs![0];
     const placeholder = wf.nodes.find((n) => n.type === SUBGRAPH_ID)!;
     expect(placeholder.properties.proxyWidgets, 'the legacy list is gone').toBeUndefined();
+    // Stock's flush: a `-1` entry never resolves to an interior node, so it is
+    // quarantined with the value it held (and that value still reaches the
+    // input of its name); the sampler's seed becomes an input, and its value
+    // control, which has no input slot, is quarantined.
+    expect(placeholder.properties.proxyWidgetErrorQuarantine).toEqual([
+      ...['text', 'width', 'height', 'steps'].map((name, index) => ({
+        originalEntry: ['-1', name], reason: 'missingSourceNode',
+        hostValue: ['a prompt', 1024, 1024, 8][index], attemptedAtVersion: 1,
+      })),
+      { originalEntry: ['3', 'control_after_generate'], reason: 'missingSubgraphInput', hostValue: null, attemptedAtVersion: 1 },
+      ...['unet_name', 'clip_name', 'vae_name'].map((name, index) => ({
+        originalEntry: ['-1', name], reason: 'missingSourceNode',
+        hostValue: ['z_image_turbo_bf16.safetensors', 'qwen_3_4b.safetensors', 'ae.safetensors'][index],
+        attemptedAtVersion: 1,
+      })),
+    ]);
+    expect((sg.inputs ?? []).map((slot) => slot.name)).toContain('seed');
 
     const values = placeholder.widgets_values as unknown[];
     const afterByName: Record<string, unknown> = {};

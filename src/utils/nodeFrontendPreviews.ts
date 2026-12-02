@@ -12,7 +12,7 @@ import {
 import { getWidgetIndexForInput } from '@/utils/seedUtils';
 import { getMediaType } from '@/utils/media';
 import { splitPathAnnotation } from '@/utils/annotatedPath';
-import { collectScopedWorkflowNodes } from '@/utils/workflowNodes';
+import { collectScopedWorkflowNodes, mapScopeNodes } from '@/utils/workflowNodes';
 
 const VHS_VIDEO_UPLOAD_NODES = new Set([
   'VHS_LoadVideo',
@@ -397,7 +397,7 @@ export function resolveNodeFrontendMediaPreview(
   // Comfy core LoadVideo is an input-side frontend preview rather than an
   // executed UI output. Its upload combo lives under `file`.
   if (node.type === 'LoadVideo') {
-    const file = getNodeWidgetValue(workflow, nodeTypes, node, 'file');
+    const file = getNodeWidgetValue(workflow, nodeTypes, node, node.type === 'LoadVideo' ? 'file' : 'video');
     if (typeof file !== 'string' || !file.trim()) return null;
     // Mobile's pickers write `sub/clip.mp4 [input]`. The annotation names the
     // directory and is not part of the filename -- left on, the preview asked
@@ -489,9 +489,8 @@ export function ensureOasisPreviewIoIds(
     }
     return candidate;
   };
-  const patchNodes = (nodes: WorkflowNode[]): [WorkflowNode[], boolean] => {
-    let changed = false;
-    const next = nodes.map((node) => {
+  const patchNodes = (nodes: WorkflowNode[]): WorkflowNode[] => {
+    return nodes.map((node) => {
       const parsed = getOasisWidgetState(workflow, nodeTypes, node);
       if (!parsed) return node;
       const currentId = typeof parsed.state.io_id === 'string'
@@ -505,7 +504,6 @@ export function ensureOasisPreviewIoIds(
       claimed.add(ioId);
       const value = JSON.stringify({ ...parsed.state, io_id: ioId });
       const values = node.widgets_values;
-      changed = true;
       if (asRecord(values)) {
         return { ...node, widgets_values: { ...values, [parsed.widgetName]: value } };
       }
@@ -517,25 +515,9 @@ export function ensureOasisPreviewIoIds(
       array[target] = value;
       return { ...node, widgets_values: array };
     });
-    return [changed ? next : nodes, changed];
   };
 
-  const [rootNodes, rootChanged] = patchNodes(workflow.nodes);
-  let subgraphsChanged = false;
-  const subgraphs = (workflow.definitions?.subgraphs ?? []).map((subgraph) => {
-    const [nodes, changed] = patchNodes(subgraph.nodes ?? []);
-    if (!changed) return subgraph;
-    subgraphsChanged = true;
-    return { ...subgraph, nodes };
-  });
-  if (!rootChanged && !subgraphsChanged) return workflow;
-  return {
-    ...workflow,
-    nodes: rootNodes,
-    ...(workflow.definitions
-      ? { definitions: { ...workflow.definitions, subgraphs } }
-      : {}),
-  };
+  return mapScopeNodes(workflow, patchNodes);
 }
 
 export function collectOasisPreviewIoIds(

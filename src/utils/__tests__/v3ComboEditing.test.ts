@@ -335,6 +335,54 @@ describe('rebuildDynamicComboWidgetValues', () => {
     expect(prompt['resize_type.width']).toBeUndefined();
   });
 
+  it('puts back the values an option held when it is chosen again', () => {
+    const typeDef = fullNodes.ResizeImageMaskNode;
+    const switchTo = (node: WorkflowNode, option: string) =>
+      rebuildDynamicComboNode(node, typeDef, 'resize_type', resizeDef, 0, option)!.node;
+    const start = makeResize(['scale dimensions', 640, 360, 'center', 'lanczos']) as WorkflowNode;
+
+    const away = switchTo(start, 'scale by multiplier');
+    expect(away.widgets_values).toEqual(['scale by multiplier', 1.0, 'lanczos']);
+    // An ordinary edit in between copies the node; the memory goes with it.
+    const edited = { ...away, widgets_values: ['scale by multiplier', 3.0, 'lanczos'] };
+    const back = switchTo(edited, 'scale dimensions');
+    expect(back.widgets_values).toEqual(['scale dimensions', 640, 360, 'center', 'lanczos']);
+    expect(switchTo(back, 'scale by multiplier').widgets_values).toEqual(['scale by multiplier', 3.0, 'lanczos']);
+
+    // Like stock, the memory is the node's own and is never saved with it.
+    expect(JSON.stringify(away)).toBe(JSON.stringify({ ...away }));
+    const reloaded = JSON.parse(JSON.stringify(edited)) as WorkflowNode;
+    expect(switchTo(reloaded, 'scale dimensions').widgets_values).toEqual(['scale dimensions', 512, 512, 'center', 'lanczos']);
+  });
+
+  it('gives a child named seed no control slot, since stock knows it as parent.seed', () => {
+    const samplingDef = ['COMFY_DYNAMICCOMBO_V3', { options: [
+      { key: 'on', inputs: { required: { seed: ['INT', { default: 0 }], top_k: ['INT', { default: 64 }] } } },
+      { key: 'off', inputs: { required: {} } },
+    ] }] as [string, Record<string, unknown>];
+    const typeDef = {
+      input: { required: { sampling_mode: samplingDef, thinking: ['BOOLEAN', { default: false }] } },
+      input_order: { required: ['sampling_mode', 'thinking'] },
+      output: [], output_name: [], name: 'TextGenerate', display_name: 'Text Generate',
+      description: '', python_module: '', category: 'test',
+    } as unknown as NodeTypes[string];
+    expect(buildDefaultWidgetValues(typeDef)).toEqual(['on', 0, 64, false]);
+
+    const node = {
+      id: 1, type: 'TextGenerate', pos: [0, 0] as [number, number],
+      size: [200, 100] as [number, number], flags: {}, order: 0, mode: 0,
+      inputs: [], outputs: [], properties: {},
+      widgets_values: ['on', 42, 40, true],
+    } as WorkflowNode;
+    const off = rebuildDynamicComboNode(node, typeDef, 'sampling_mode', samplingDef, 0, 'off')!.node;
+    expect(off.widgets_values).toEqual(['off', true]);
+    expect(rebuildDynamicComboNode(off, typeDef, 'sampling_mode', samplingDef, 0, 'on')!.node.widgets_values)
+      .toEqual(['on', 42, 40, true]);
+    const fresh = JSON.parse(JSON.stringify(off)) as WorkflowNode;
+    expect(rebuildDynamicComboNode(fresh, typeDef, 'sampling_mode', samplingDef, 0, 'on')!.node.widgets_values)
+      .toEqual(['on', 0, 64, true]);
+  });
+
   it('submits a nested seed override only under its qualified input name', () => {
     const nodeTypes = {
       TextGenerate: {

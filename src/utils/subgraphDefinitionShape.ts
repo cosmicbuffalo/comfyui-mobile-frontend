@@ -119,7 +119,7 @@ export function ensureSubgraphDefinitionEnvelopes(workflow: Workflow): Workflow 
 }
 
 /**
- * Raise the root link-id allocator past every link id actually in use,
+ * Raise the root link- and node-id allocators past every id actually in use,
  * subgraph interiors included.
  *
  * Stock hands out the next link id as `graph.state.lastLinkId + 1`, and a
@@ -135,20 +135,23 @@ export function ensureSubgraphDefinitionEnvelopes(workflow: Workflow): Workflow 
  * the user's ComfyUI pins, and older ones still take `lastLinkId + 1` blind.
  * On 1.57.0+ a correct counter just means that skip never has to fire.
  *
- * Only links. Node ids look like the same problem and are not: every node
- * arrives through `LGraph.add`, which calls `syncLastNodeId`, so stock repairs
- * `lastNodeId` from the nodes themselves as it loads. Links are inserted
- * straight into the map with no such step. (`ensureGlobalIdUniqueness` would
- * have covered both, but it appears exactly once in the shipped bundle — its
- * own definition. It is never called.)
+ * The node counter is raised the same way. Stock repairs `lastNodeId` from the
+ * nodes as it loads (`LGraph.add` calls `syncLastNodeId`), so there it is only
+ * about the saved file agreeing with itself — which other tools read. Mobile
+ * allocates node ids from a scan, so Create / Move into subgraph can leave the
+ * new placeholder above the counter.
  *
  * Returns the workflow unchanged when the counter is already clear, so a file
  * that needs no repair keeps its identity through the validator.
  */
 export function reconcileIdAllocators(workflow: Workflow): Workflow {
   let maxLinkId = 0;
+  let maxNodeId = 0;
   for (const link of workflow.links ?? []) {
     if (typeof link?.[0] === 'number') maxLinkId = Math.max(maxLinkId, link[0]);
+  }
+  for (const node of workflow.nodes ?? []) {
+    if (typeof node?.id === 'number') maxNodeId = Math.max(maxNodeId, node.id);
   }
 
   const walk = (defs: WorkflowSubgraphDefinition[] | undefined): void => {
@@ -156,24 +159,42 @@ export function reconcileIdAllocators(workflow: Workflow): Workflow {
       for (const link of def.links ?? []) {
         if (typeof link.id === 'number') maxLinkId = Math.max(maxLinkId, link.id);
       }
+      for (const node of def.nodes ?? []) {
+        if (typeof node?.id === 'number') maxNodeId = Math.max(maxNodeId, node.id);
+      }
       walk(def.definitions?.subgraphs);
     }
   };
   walk(workflow.definitions?.subgraphs);
 
   const state = workflow.state;
-  const declared = Math.max(
+  const declaredLink = Math.max(
     workflow.last_link_id ?? 0,
     typeof state?.lastLinkId === 'number' ? state.lastLinkId : 0,
   );
-  if (maxLinkId <= declared) return workflow;
+  const declaredNode = Math.max(
+    workflow.last_node_id ?? 0,
+    typeof state?.lastNodeId === 'number' ? state.lastNodeId : 0,
+  );
+  const raiseLinks = maxLinkId > declaredLink;
+  const raiseNodes = maxNodeId > declaredNode;
+  if (!raiseLinks && !raiseNodes) return workflow;
 
   return {
     ...workflow,
-    last_link_id: maxLinkId,
+    ...(raiseLinks ? { last_link_id: maxLinkId } : {}),
+    ...(raiseNodes ? { last_node_id: maxNodeId } : {}),
     // Only touch `state` when the file already carries one: writing a partial
     // one where stock expects all four counters would trade this problem for a
     // validation alert.
-    ...(state ? { state: { ...state, lastLinkId: maxLinkId } } : {}),
+    ...(state
+      ? {
+          state: {
+            ...state,
+            ...(raiseLinks ? { lastLinkId: maxLinkId } : {}),
+            ...(raiseNodes ? { lastNodeId: maxNodeId } : {}),
+          },
+        }
+      : {}),
   };
 }

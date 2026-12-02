@@ -4,8 +4,9 @@ import type {
   WorkflowNode,
   WorkflowSubgraphDefinition,
 } from '@/api/types';
-import { SUBGRAPH_INPUT_NODE_ID } from '@/utils/canonicalWorkflowOps';
+import { SUBGRAPH_INPUT_NODE_ID, findSubgraph } from '@/utils/canonicalWorkflowOps';
 import {
+  getSubgraphDefinitionsMap,
   getInputWidgetDefinitions,
   getSubgraphBoundaryWidgetSlots,
   getWidgetDefinitions,
@@ -48,10 +49,10 @@ export function reconcileInstanceWidgetValues(
    */
   previousBoundaryNames?: string[],
 ): Workflow {
-  const definition = (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === subgraphId);
+  const definition = findSubgraph(workflow, subgraphId);
   if (!definition) return workflow;
 
-  const boundaryNames = getSubgraphBoundaryWidgetSlots(definition).flatMap(({ boundarySlot }) => {
+  const boundaryNames = getSubgraphBoundaryWidgetSlots(definition, nodeTypes, getSubgraphDefinitionsMap(workflow)).flatMap(({ boundarySlot }) => {
     const name = (definition.inputs ?? [])[boundarySlot]?.name;
     return name ? [{ name, boundarySlot }] : [];
   });
@@ -230,9 +231,11 @@ function readInnerSeedValue(
 /** The widget-backed boundary input names of a definition, in boundary order. */
 export function boundaryWidgetNames(
   definition: WorkflowSubgraphDefinition | undefined,
+  nodeTypes: NodeTypes | null = null,
+  workflow?: Workflow,
 ): string[] {
   if (!definition) return [];
-  return getSubgraphBoundaryWidgetSlots(definition).flatMap(({ boundarySlot }) => {
+  return getSubgraphBoundaryWidgetSlots(definition, nodeTypes, getSubgraphDefinitionsMap(workflow)).flatMap(({ boundarySlot }) => {
     const name = (definition.inputs ?? [])[boundarySlot]?.name;
     return name ? [name] : [];
   });

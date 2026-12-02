@@ -1,0 +1,1869 @@
+[
+  {
+    "types": {
+      "Stop [Test Pack]": {
+        "input": {
+          "required": {
+            "input": [
+              "COMFY_MATCHTYPE_V3",
+              {
+                "template": {
+                  "template_id": "any_type",
+                  "allowed_types": "*"
+                }
+              }
+            ]
+          }
+        },
+        "input_order": {
+          "required": [
+            "input"
+          ]
+        },
+        "output": [
+          "COMFY_MATCHTYPE_V3"
+        ],
+        "output_name": [
+          "output"
+        ],
+        "output_matchtypes": [
+          "any_type"
+        ],
+        "name": "Stop [Test Pack]",
+        "display_name": "Stop"
+      },
+      "Source3": {
+        "input": {},
+        "output": [
+          "IMAGE"
+        ],
+        "name": "Source3",
+        "display_name": "Source3"
+      },
+      "Source4": {
+        "input": {},
+        "output": [
+          "IMAGE"
+        ],
+        "name": "Source4",
+        "display_name": "Source4"
+      },
+      "To List [Test Pack]": {
+        "input": {
+          "required": {
+            "input": [
+              "COMFY_MATCHTYPE_V3",
+              {
+                "tooltip": "Any value or batch to convert to list format",
+                "template": {
+                  "template_id": "dynamic_type",
+                  "allowed_types": "*"
+                }
+              }
+            ]
+          }
+        },
+        "input_order": {
+          "required": [
+            "input"
+          ]
+        },
+        "output": [
+          "COMFY_MATCHTYPE_V3"
+        ],
+        "output_name": [
+          "MATCHTYPE"
+        ],
+        "output_matchtypes": [
+          "dynamic_type"
+        ],
+        "name": "To List [Test Pack]",
+        "display_name": "Convert to List"
+      }
+    },
+    "workflow": {
+      "nodes": [
+        {
+          "id": 1,
+          "type": "Stop [Test Pack]",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [
+            {
+              "name": "input",
+              "type": "IMAGE",
+              "link": 1
+            }
+          ],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "IMAGE",
+              "links": []
+            }
+          ],
+          "widgets_values": []
+        },
+        {
+          "id": 3,
+          "type": "Source3",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "IMAGE",
+              "links": [
+                1
+              ]
+            }
+          ],
+          "widgets_values": []
+        },
+        {
+          "id": 4,
+          "type": "Source4",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "IMAGE",
+              "links": [
+                2
+              ]
+            }
+          ],
+          "widgets_values": []
+        },
+        {
+          "id": 2,
+          "type": "To List [Test Pack]",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [
+            {
+              "name": "input",
+              "type": "*",
+              "link": 2
+            }
+          ],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "*",
+              "links": []
+            }
+          ],
+          "widgets_values": []
+        }
+      ],
+      "links": [
+        [
+          1,
+          3,
+          0,
+          1,
+          0,
+          "IMAGE"
+        ],
+        [
+          2,
+          4,
+          0,
+          2,
+          0,
+          "IMAGE"
+        ]
+      ],
+      "groups": [],
+      "config": {},
+      "version": 0.4,
+      "last_node_id": 4,
+      "last_link_id": 2
+    }
+  },
+  {
+    "types": {
+      "Source2": {
+        "input": {},
+        "output": [
+          "*",
+          "*"
+        ],
+        "name": "Source2",
+        "display_name": "Source2"
+      },
+      "Source4": {
+        "input": {},
+        "output": [
+          "FRAME_TIMELINE"
+        ],
+        "name": "Source4",
+        "display_name": "Source4"
+      },
+      "Source3": {
+        "input": {},
+        "output": [
+          "FRAME_TIMELINE",
+          "BOOLEAN"
+        ],
+        "name": "Source3",
+        "display_name": "Source3"
+      },
+      "IF A Else B [Test Pack]": {
+        "input": {
+          "required": {
+            "on_true": [
+              "COMFY_MATCHTYPE_V3",
+              {
+                "tooltip": "Value to return if boolean is True.",
+                "lazy": true,
+                "template": {
+                  "template_id": "any_type",
+                  "allowed_types": "*"
+                }
+              }
+            ],
+            "boolean": [
+              "BOOLEAN",
+              {
+                "tooltip": "Condition to select on_true or on_false.",
+                "default": false
+              }
+            ],
+            "Purge_VRAM": [
+              "BOOLEAN",
+              {
+                "tooltip": "If True, purges VRAM before switching.",
+                "default": false
+              }
+            ]
+          },
+          "optional": {
+            "on_false": [
+              "COMFY_MATCHTYPE_V3",
+              {
+                "tooltip": "Value to return if boolean is False. Unconnected returns None.",
+                "lazy": true,
+                "template": {
+                  "template_id": "any_type",
+                  "allowed_types": "*"
+                }
+              }
+            ]
+          },
+          "hidden": {
+            "unique_id": [
+              "UNIQUE_ID"
+            ],
+            "prompt": [
+              "PROMPT"
+            ],
+            "dynprompt": [
+              "DYNPROMPT"
+            ]
+          }
+        },
+        "input_order": {
+          "required": [
+            "on_true",
+            "boolean",
+            "Purge_VRAM"
+          ],
+          "optional": [
+            "on_false"
+          ],
+          "hidden": [
+            "unique_id",
+            "prompt",
+            "dynprompt"
+          ]
+        },
+        "output": [
+          "COMFY_MATCHTYPE_V3"
+        ],
+        "output_name": [
+          "output"
+        ],
+        "output_matchtypes": [
+          "any_type"
+        ],
+        "name": "IF A Else B [Test Pack]",
+        "display_name": "IF A Else B"
+      }
+    },
+    "workflow": {
+      "nodes": [
+        {
+          "id": 2,
+          "type": "Source2",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "*",
+              "links": [
+                1
+              ]
+            },
+            {
+              "name": "output1",
+              "type": "*",
+              "links": []
+            }
+          ],
+          "widgets_values": []
+        },
+        {
+          "id": 4,
+          "type": "Source4",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "FRAME_TIMELINE",
+              "links": [
+                3
+              ]
+            }
+          ],
+          "widgets_values": []
+        },
+        {
+          "id": 3,
+          "type": "Source3",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "FRAME_TIMELINE",
+              "links": []
+            },
+            {
+              "name": "output1",
+              "type": "BOOLEAN",
+              "links": [
+                2
+              ]
+            }
+          ],
+          "widgets_values": []
+        },
+        {
+          "id": 1,
+          "type": "IF A Else B [Test Pack]",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [
+            {
+              "name": "on_true",
+              "type": "FRAME_TIMELINE",
+              "link": 1
+            },
+            {
+              "name": "on_false",
+              "type": "FRAME_TIMELINE",
+              "link": 3
+            },
+            {
+              "name": "boolean",
+              "type": "BOOLEAN",
+              "link": 2,
+              "widget": {
+                "name": "boolean"
+              }
+            }
+          ],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "FRAME_TIMELINE",
+              "links": []
+            }
+          ],
+          "widgets_values": [
+            false,
+            false
+          ]
+        }
+      ],
+      "links": [
+        [
+          1,
+          2,
+          0,
+          1,
+          0,
+          "*"
+        ],
+        [
+          2,
+          3,
+          1,
+          1,
+          2,
+          "BOOLEAN"
+        ],
+        [
+          3,
+          4,
+          0,
+          1,
+          1,
+          "FRAME_TIMELINE"
+        ]
+      ],
+      "groups": [],
+      "config": {},
+      "version": 0.4,
+      "last_node_id": 4,
+      "last_link_id": 3
+    }
+  },
+  {
+    "types": {
+      "Source9": {
+        "input": {},
+        "output": [
+          "LATENT"
+        ],
+        "name": "Source9",
+        "display_name": "Source9"
+      },
+      "ImageConcatMulti": {
+        "input": {
+          "required": {
+            "inputcount": [
+              "INT",
+              {
+                "default": 2,
+                "min": 2,
+                "max": 1000,
+                "step": 1
+              }
+            ],
+            "image_1": [
+              "COMFY_MATCHTYPE_V3",
+              {
+                "template": {
+                  "template_id": "multi_image_or_mask",
+                  "allowed_types": "IMAGE,MASK"
+                }
+              }
+            ],
+            "direction": [
+              "COMBO",
+              {
+                "default": "right",
+                "multiselect": false,
+                "options": [
+                  "right",
+                  "down",
+                  "left",
+                  "up"
+                ]
+              }
+            ],
+            "match_image_size": [
+              "BOOLEAN",
+              {
+                "default": false
+              }
+            ]
+          },
+          "optional": {
+            "image_2": [
+              "IMAGE,MASK",
+              {}
+            ]
+          }
+        },
+        "input_order": {
+          "required": [
+            "inputcount",
+            "image_1",
+            "direction",
+            "match_image_size"
+          ],
+          "optional": [
+            "image_2"
+          ]
+        },
+        "output": [
+          "COMFY_MATCHTYPE_V3"
+        ],
+        "output_name": [
+          "output"
+        ],
+        "output_matchtypes": [
+          "multi_image_or_mask"
+        ],
+        "name": "ImageConcatMulti",
+        "display_name": "Image Concatenate Multi"
+      },
+      "Source19": {
+        "input": {},
+        "output": [
+          "IMAGE,MASK"
+        ],
+        "name": "Source19",
+        "display_name": "Source19"
+      },
+      "Source20": {
+        "input": {},
+        "output": [
+          "IMAGE,MASK"
+        ],
+        "name": "Source20",
+        "display_name": "Source20"
+      },
+      "ImageConcanate": {
+        "input": {
+          "required": {
+            "image1": [
+              "COMFY_MATCHTYPE_V3",
+              {
+                "template": {
+                  "template_id": "image_or_mask",
+                  "allowed_types": "IMAGE,MASK"
+                }
+              }
+            ],
+            "image2": [
+              "IMAGE,MASK",
+              {}
+            ],
+            "direction": [
+              "COMBO",
+              {
+                "default": "right",
+                "multiselect": false,
+                "options": [
+                  "right",
+                  "down",
+                  "left",
+                  "up"
+                ]
+              }
+            ],
+            "match_image_size": [
+              "BOOLEAN",
+              {
+                "default": true
+              }
+            ]
+          }
+        },
+        "input_order": {
+          "required": [
+            "image1",
+            "image2",
+            "direction",
+            "match_image_size"
+          ]
+        },
+        "output": [
+          "COMFY_MATCHTYPE_V3"
+        ],
+        "output_name": [
+          "output"
+        ],
+        "output_matchtypes": [
+          "image_or_mask"
+        ],
+        "name": "ImageConcanate",
+        "display_name": null
+      },
+      "ComfySwitchNode": {
+        "input": {
+          "required": {
+            "switch": [
+              "BOOLEAN",
+              {}
+            ]
+          },
+          "optional": {
+            "on_false": [
+              "COMFY_MATCHTYPE_V3",
+              {
+                "lazy": true,
+                "template": {
+                  "template_id": "switch",
+                  "allowed_types": "*"
+                }
+              }
+            ],
+            "on_true": [
+              "COMFY_MATCHTYPE_V3",
+              {
+                "lazy": true,
+                "template": {
+                  "template_id": "switch",
+                  "allowed_types": "*"
+                }
+              }
+            ]
+          }
+        },
+        "input_order": {
+          "required": [
+            "switch"
+          ],
+          "optional": [
+            "on_false",
+            "on_true"
+          ]
+        },
+        "output": [
+          "COMFY_MATCHTYPE_V3"
+        ],
+        "output_name": [
+          "output"
+        ],
+        "output_matchtypes": [
+          "switch"
+        ],
+        "name": "ComfySwitchNode",
+        "display_name": "If/Else Switch"
+      },
+      "Source10": {
+        "input": {},
+        "output": [
+          "CONDITIONING",
+          "CONDITIONING",
+          "LATENT"
+        ],
+        "name": "Source10",
+        "display_name": "Source10"
+      },
+      "Source12": {
+        "input": {},
+        "output": [
+          "IMAGE"
+        ],
+        "name": "Source12",
+        "display_name": "Source12"
+      },
+      "Source11": {
+        "input": {},
+        "output": [
+          "IMAGE"
+        ],
+        "name": "Source11",
+        "display_name": "Source11"
+      },
+      "Source13": {
+        "input": {},
+        "output": [
+          "IMAGE"
+        ],
+        "name": "Source13",
+        "display_name": "Source13"
+      },
+      "Source14": {
+        "input": {},
+        "output": [
+          "IMAGE"
+        ],
+        "name": "Source14",
+        "display_name": "Source14"
+      },
+      "Source15": {
+        "input": {},
+        "output": [
+          "IMAGE"
+        ],
+        "name": "Source15",
+        "display_name": "Source15"
+      },
+      "Source16": {
+        "input": {},
+        "output": [
+          "IMAGE"
+        ],
+        "name": "Source16",
+        "display_name": "Source16"
+      },
+      "Source18": {
+        "input": {},
+        "output": [
+          "IMAGE"
+        ],
+        "name": "Source18",
+        "display_name": "Source18"
+      },
+      "Source17": {
+        "input": {},
+        "output": [
+          "IMAGE"
+        ],
+        "name": "Source17",
+        "display_name": "Source17"
+      }
+    },
+    "workflow": {
+      "nodes": [
+        {
+          "id": 9,
+          "type": "Source9",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "LATENT",
+              "links": [
+                1
+              ]
+            }
+          ],
+          "widgets_values": []
+        },
+        {
+          "id": 1,
+          "type": "ImageConcatMulti",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [
+            {
+              "name": "image_1",
+              "type": "IMAGE,MASK",
+              "link": 12
+            },
+            {
+              "name": "image_2",
+              "type": "IMAGE,MASK",
+              "link": 7
+            },
+            {
+              "name": "inputcount",
+              "type": "INT",
+              "link": null,
+              "widget": {
+                "name": "inputcount"
+              }
+            },
+            {
+              "name": "direction",
+              "type": "COMBO",
+              "link": null,
+              "widget": {
+                "name": "direction"
+              }
+            },
+            {
+              "name": "match_image_size",
+              "type": "BOOLEAN",
+              "link": null,
+              "widget": {
+                "name": "match_image_size"
+              }
+            },
+            {
+              "name": "image_3",
+              "type": "IMAGE,MASK",
+              "link": 16
+            },
+            {
+              "name": "image_4",
+              "type": "IMAGE,MASK",
+              "link": 19
+            },
+            {
+              "name": "image_5",
+              "type": "IMAGE,MASK",
+              "link": 21
+            },
+            {
+              "name": "image_6",
+              "type": "IMAGE,MASK",
+              "link": 22
+            }
+          ],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "*",
+              "links": []
+            }
+          ],
+          "widgets_values": [
+            2,
+            "right",
+            false
+          ]
+        },
+        {
+          "id": 2,
+          "type": "ImageConcatMulti",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [
+            {
+              "name": "image_1",
+              "type": "IMAGE,MASK",
+              "link": 11
+            },
+            {
+              "name": "image_2",
+              "type": "IMAGE,MASK",
+              "link": 6
+            },
+            {
+              "name": "inputcount",
+              "type": "INT",
+              "link": null,
+              "widget": {
+                "name": "inputcount"
+              }
+            },
+            {
+              "name": "direction",
+              "type": "COMBO",
+              "link": null,
+              "widget": {
+                "name": "direction"
+              }
+            },
+            {
+              "name": "match_image_size",
+              "type": "BOOLEAN",
+              "link": null,
+              "widget": {
+                "name": "match_image_size"
+              }
+            },
+            {
+              "name": "image_3",
+              "type": "IMAGE,MASK",
+              "link": 15
+            },
+            {
+              "name": "image_4",
+              "type": "IMAGE,MASK",
+              "link": 18
+            },
+            {
+              "name": "image_5",
+              "type": "IMAGE,MASK",
+              "link": 20
+            }
+          ],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "*",
+              "links": []
+            }
+          ],
+          "widgets_values": [
+            2,
+            "right",
+            false
+          ]
+        },
+        {
+          "id": 3,
+          "type": "ImageConcatMulti",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [
+            {
+              "name": "image_1",
+              "type": "IMAGE,MASK",
+              "link": 10
+            },
+            {
+              "name": "image_2",
+              "type": "IMAGE,MASK",
+              "link": 5
+            },
+            {
+              "name": "inputcount",
+              "type": "INT",
+              "link": null,
+              "widget": {
+                "name": "inputcount"
+              }
+            },
+            {
+              "name": "direction",
+              "type": "COMBO",
+              "link": null,
+              "widget": {
+                "name": "direction"
+              }
+            },
+            {
+              "name": "match_image_size",
+              "type": "BOOLEAN",
+              "link": null,
+              "widget": {
+                "name": "match_image_size"
+              }
+            },
+            {
+              "name": "image_3",
+              "type": "IMAGE,MASK",
+              "link": 14
+            },
+            {
+              "name": "image_4",
+              "type": "IMAGE,MASK",
+              "link": 17
+            }
+          ],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "*",
+              "links": []
+            }
+          ],
+          "widgets_values": [
+            2,
+            "right",
+            false
+          ]
+        },
+        {
+          "id": 19,
+          "type": "Source19",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "IMAGE,MASK",
+              "links": [
+                25
+              ]
+            }
+          ],
+          "widgets_values": []
+        },
+        {
+          "id": 20,
+          "type": "Source20",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "IMAGE,MASK",
+              "links": [
+                26
+              ]
+            }
+          ],
+          "widgets_values": []
+        },
+        {
+          "id": 4,
+          "type": "ImageConcanate",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [
+            {
+              "name": "image1",
+              "type": "IMAGE,MASK",
+              "link": 8
+            },
+            {
+              "name": "image2",
+              "type": "IMAGE,MASK",
+              "link": 3
+            },
+            {
+              "name": "direction",
+              "type": "COMBO",
+              "link": null,
+              "widget": {
+                "name": "direction"
+              }
+            },
+            {
+              "name": "match_image_size",
+              "type": "BOOLEAN",
+              "link": null,
+              "widget": {
+                "name": "match_image_size"
+              }
+            }
+          ],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "*",
+              "links": []
+            }
+          ],
+          "widgets_values": [
+            "right",
+            true
+          ]
+        },
+        {
+          "id": 5,
+          "type": "ComfySwitchNode",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [
+            {
+              "name": "on_false",
+              "type": "IMAGE,MASK",
+              "link": 26
+            },
+            {
+              "name": "on_true",
+              "type": "IMAGE,MASK",
+              "link": 25
+            },
+            {
+              "name": "switch",
+              "type": "BOOLEAN",
+              "link": null,
+              "widget": {
+                "name": "switch"
+              }
+            }
+          ],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "*",
+              "links": []
+            }
+          ],
+          "widgets_values": [
+            false
+          ]
+        },
+        {
+          "id": 10,
+          "type": "Source10",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "CONDITIONING",
+              "links": []
+            },
+            {
+              "name": "output1",
+              "type": "CONDITIONING",
+              "links": []
+            },
+            {
+              "name": "output2",
+              "type": "LATENT",
+              "links": [
+                2
+              ]
+            }
+          ],
+          "widgets_values": []
+        },
+        {
+          "id": 12,
+          "type": "Source12",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "IMAGE",
+              "links": [
+                8,
+                9,
+                10,
+                11,
+                12
+              ]
+            }
+          ],
+          "widgets_values": []
+        },
+        {
+          "id": 11,
+          "type": "Source11",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "IMAGE",
+              "links": [
+                3,
+                4,
+                5,
+                6,
+                7
+              ]
+            }
+          ],
+          "widgets_values": []
+        },
+        {
+          "id": 6,
+          "type": "ImageConcatMulti",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [
+            {
+              "name": "image_1",
+              "type": "IMAGE,MASK",
+              "link": 9
+            },
+            {
+              "name": "image_2",
+              "type": "IMAGE,MASK",
+              "link": 4
+            },
+            {
+              "name": "inputcount",
+              "type": "INT",
+              "link": null,
+              "widget": {
+                "name": "inputcount"
+              }
+            },
+            {
+              "name": "direction",
+              "type": "COMBO",
+              "link": null,
+              "widget": {
+                "name": "direction"
+              }
+            },
+            {
+              "name": "match_image_size",
+              "type": "BOOLEAN",
+              "link": null,
+              "widget": {
+                "name": "match_image_size"
+              }
+            },
+            {
+              "name": "image_3",
+              "type": "IMAGE,MASK",
+              "link": 13
+            }
+          ],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "*",
+              "links": []
+            }
+          ],
+          "widgets_values": [
+            2,
+            "right",
+            false
+          ]
+        },
+        {
+          "id": 13,
+          "type": "Source13",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "IMAGE",
+              "links": [
+                13,
+                14,
+                15,
+                16
+              ]
+            }
+          ],
+          "widgets_values": []
+        },
+        {
+          "id": 14,
+          "type": "Source14",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "IMAGE",
+              "links": [
+                17,
+                18,
+                19
+              ]
+            }
+          ],
+          "widgets_values": []
+        },
+        {
+          "id": 15,
+          "type": "Source15",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "IMAGE",
+              "links": [
+                20,
+                21
+              ]
+            }
+          ],
+          "widgets_values": []
+        },
+        {
+          "id": 16,
+          "type": "Source16",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "IMAGE",
+              "links": [
+                22
+              ]
+            }
+          ],
+          "widgets_values": []
+        },
+        {
+          "id": 7,
+          "type": "ComfySwitchNode",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [
+            {
+              "name": "on_false",
+              "type": "LATENT",
+              "link": 2
+            },
+            {
+              "name": "on_true",
+              "type": "LATENT",
+              "link": 1
+            },
+            {
+              "name": "switch",
+              "type": "BOOLEAN",
+              "link": null,
+              "widget": {
+                "name": "switch"
+              }
+            }
+          ],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "*",
+              "links": []
+            }
+          ],
+          "widgets_values": [
+            false
+          ]
+        },
+        {
+          "id": 18,
+          "type": "Source18",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "IMAGE",
+              "links": [
+                24
+              ]
+            }
+          ],
+          "widgets_values": []
+        },
+        {
+          "id": 17,
+          "type": "Source17",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "IMAGE",
+              "links": [
+                23
+              ]
+            }
+          ],
+          "widgets_values": []
+        },
+        {
+          "id": 8,
+          "type": "ImageConcanate",
+          "pos": [
+            0,
+            0
+          ],
+          "size": [
+            200,
+            100
+          ],
+          "flags": {},
+          "order": 0,
+          "mode": 0,
+          "properties": {},
+          "inputs": [
+            {
+              "name": "image1",
+              "type": "IMAGE,MASK",
+              "link": 23
+            },
+            {
+              "name": "image2",
+              "type": "IMAGE,MASK",
+              "link": 24
+            },
+            {
+              "name": "direction",
+              "type": "COMBO",
+              "link": null,
+              "widget": {
+                "name": "direction"
+              }
+            },
+            {
+              "name": "match_image_size",
+              "type": "BOOLEAN",
+              "link": null,
+              "widget": {
+                "name": "match_image_size"
+              }
+            }
+          ],
+          "outputs": [
+            {
+              "name": "output0",
+              "type": "*",
+              "links": []
+            }
+          ],
+          "widgets_values": [
+            "right",
+            true
+          ]
+        }
+      ],
+      "links": [
+        [
+          1,
+          9,
+          0,
+          7,
+          1,
+          "LATENT"
+        ],
+        [
+          2,
+          10,
+          2,
+          7,
+          0,
+          "LATENT"
+        ],
+        [
+          3,
+          11,
+          0,
+          4,
+          1,
+          "IMAGE,MASK"
+        ],
+        [
+          4,
+          11,
+          0,
+          6,
+          1,
+          "IMAGE,MASK"
+        ],
+        [
+          5,
+          11,
+          0,
+          3,
+          1,
+          "IMAGE,MASK"
+        ],
+        [
+          6,
+          11,
+          0,
+          2,
+          1,
+          "IMAGE,MASK"
+        ],
+        [
+          7,
+          11,
+          0,
+          1,
+          1,
+          "IMAGE,MASK"
+        ],
+        [
+          8,
+          12,
+          0,
+          4,
+          0,
+          "IMAGE"
+        ],
+        [
+          9,
+          12,
+          0,
+          6,
+          0,
+          "IMAGE"
+        ],
+        [
+          10,
+          12,
+          0,
+          3,
+          0,
+          "IMAGE"
+        ],
+        [
+          11,
+          12,
+          0,
+          2,
+          0,
+          "IMAGE"
+        ],
+        [
+          12,
+          12,
+          0,
+          1,
+          0,
+          "IMAGE"
+        ],
+        [
+          13,
+          13,
+          0,
+          6,
+          5,
+          "IMAGE,MASK"
+        ],
+        [
+          14,
+          13,
+          0,
+          3,
+          5,
+          "IMAGE,MASK"
+        ],
+        [
+          15,
+          13,
+          0,
+          2,
+          5,
+          "IMAGE,MASK"
+        ],
+        [
+          16,
+          13,
+          0,
+          1,
+          5,
+          "IMAGE,MASK"
+        ],
+        [
+          17,
+          14,
+          0,
+          3,
+          6,
+          "IMAGE,MASK"
+        ],
+        [
+          18,
+          14,
+          0,
+          2,
+          6,
+          "IMAGE,MASK"
+        ],
+        [
+          19,
+          14,
+          0,
+          1,
+          6,
+          "IMAGE,MASK"
+        ],
+        [
+          20,
+          15,
+          0,
+          2,
+          7,
+          "IMAGE,MASK"
+        ],
+        [
+          21,
+          15,
+          0,
+          1,
+          7,
+          "IMAGE,MASK"
+        ],
+        [
+          22,
+          16,
+          0,
+          1,
+          8,
+          "IMAGE,MASK"
+        ],
+        [
+          23,
+          17,
+          0,
+          8,
+          0,
+          "IMAGE"
+        ],
+        [
+          24,
+          18,
+          0,
+          8,
+          1,
+          "IMAGE,MASK"
+        ],
+        [
+          25,
+          19,
+          0,
+          5,
+          1,
+          "IMAGE,MASK"
+        ],
+        [
+          26,
+          20,
+          0,
+          5,
+          0,
+          "IMAGE,MASK"
+        ]
+      ],
+      "groups": [],
+      "config": {},
+      "version": 0.4,
+      "last_node_id": 20,
+      "last_link_id": 26
+    }
+  }
+]

@@ -1,5 +1,6 @@
 import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
-import { getSubgraphBoundaryWidgetSlots, getWidgetDefinitions } from '@/utils/widgetDefinitions';
+import { getSubgraphDefinitionsMap, getSubgraphBoundaryWidgetSlots, getWidgetDefinitions } from '@/utils/widgetDefinitions';
+import { findSubgraph } from '@/utils/canonicalWorkflowOps';
 
 /**
  * Carry sibling instances' values inside when a move takes their boundary slot.
@@ -57,10 +58,10 @@ export interface HarvestResult {
   removable: number[];
 }
 
-function boundaryWidgetNames(workflow: Workflow, subgraphId: string): string[] {
-  const definition = (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === subgraphId);
+function boundaryWidgetNames(workflow: Workflow, subgraphId: string, nodeTypes: NodeTypes | null): string[] {
+  const definition = findSubgraph(workflow, subgraphId);
   if (!definition) return [];
-  return getSubgraphBoundaryWidgetSlots(definition)
+  return getSubgraphBoundaryWidgetSlots(definition, nodeTypes, getSubgraphDefinitionsMap(workflow))
     .map(({ boundarySlot }) => (definition.inputs ?? [])[boundarySlot]?.name ?? '');
 }
 
@@ -96,19 +97,19 @@ export function harvestSiblingInstanceValues(
   const empty: HarvestResult = { workflow: after, harvested: [], connected: [], skipped: [], removable: [] };
   if (!nodeTypes) return empty;
 
-  const namesBefore = boundaryWidgetNames(before, subgraphId);
-  const namesAfter = boundaryWidgetNames(after, subgraphId);
+  const namesBefore = boundaryWidgetNames(before, subgraphId, nodeTypes);
+  const namesAfter = boundaryWidgetNames(after, subgraphId, nodeTypes);
   const gainedWidgets = namesAfter.filter((name) => !namesBefore.includes(name));
   if (gainedWidgets.length === 0) return empty;
 
   // Which named inputs the move took off the boundary. Only those strand a
   // sibling: a slot that survived is still feeding every instance as before.
   const slotsBefore = new Set(
-    ((before.definitions?.subgraphs ?? []).find((sg) => sg.id === subgraphId)?.inputs ?? [])
+    (findSubgraph(before, subgraphId)?.inputs ?? [])
       .map((slot) => slot.name ?? ''),
   );
   const slotsAfter = new Set(
-    ((after.definitions?.subgraphs ?? []).find((sg) => sg.id === subgraphId)?.inputs ?? [])
+    (findSubgraph(after, subgraphId)?.inputs ?? [])
       .map((slot) => slot.name ?? ''),
   );
   const removedSlots = [...slotsBefore].filter((name) => !slotsAfter.has(name));
@@ -117,7 +118,7 @@ export function harvestSiblingInstanceValues(
   const beforeById = new Map((before.nodes ?? []).map((node) => [node.id, node]));
   const feeders = feedersByInstance(before, subgraphId);
   const editedFeeds = feeders.get(editedInstanceId);
-  const afterDefinition = (after.definitions?.subgraphs ?? []).find((sg) => sg.id === subgraphId);
+  const afterDefinition = findSubgraph(after, subgraphId);
   // Boundary names may have suffixes (value, value_1). Resolve them through
   // their actual target instead of assuming they equal a widget's name.
   const promotedTargets = new Map<string, string>();

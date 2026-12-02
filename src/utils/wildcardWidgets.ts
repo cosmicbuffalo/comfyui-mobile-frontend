@@ -66,6 +66,45 @@ export function appendWildcard(current: unknown, wildcard: string): string {
   return `${text}, ${wildcard}`;
 }
 
+const joinWith = (separator: string) => (current: unknown, value: string) => {
+  const text = typeof current === 'string' ? current : '';
+  return text ? `${text}${separator}${value}` : value;
+};
+
+// Easy-Use's other "Select … add to the text" menus (its extension's value
+// setters on easy prompt and easy wildcards), keyed by the placeholder each
+// lists first: picking an option appends it to the prompt box.
+const INSERT_PICKER_TABLE: Record<string, (current: unknown, value: string) => string> = {
+  [WILDCARD_SELECT_SENTINEL]: appendWildcard,
+  'Select the LoRA to add to the text': (current, value) =>
+    `${typeof current === 'string' ? current : ''}<lora:${value.endsWith('.safetensors') ? value.slice(0, -12) : value}>`,
+  'Select the prefix add to the text': joinWith(' '),
+  '👤Select the subject add to the text': joinWith(' '),
+  '🎬Select the action add to the text': joinWith(','),
+  '👚Select the clothes add to the text': joinWith(','),
+  '☀️Select the illumination environment add to the text': joinWith(','),
+  '🎞️Select the background add to the text': joinWith(' '),
+  '🔞Select the nsfw add to the text': joinWith(','),
+};
+
+// Easy-Use builds differ in these placeholders: "prefix to add" beside
+// "prefix add", and an emoji with or without its variation selector. Both
+// sides of the lookup are compared without those differences.
+const pickerKey = (placeholder: string) => placeholder.replace(/\uFE0F/g, '').replace(/ to add to the text$/, ' add to the text');
+const INSERT_PICKERS = new Map(Object.entries(INSERT_PICKER_TABLE).map(([placeholder, insert]) => [pickerKey(placeholder), insert]));
+
+/**
+ * How a picked option goes into the prompt box when this combo is one of
+ * those menus (its placeholder is its first option), or null. Picking the
+ * placeholder itself changes nothing.
+ */
+export function insertPickerFor(options: WidgetOptions): { placeholder: string; insert: (current: unknown, value: string) => string } | null {
+  const first = comboOptionList(options)[0];
+  if (typeof first !== 'string') return null;
+  const insert = INSERT_PICKERS.get(pickerKey(first));
+  return insert ? { placeholder: first, insert } : null;
+}
+
 // Impact Pack's JS gives the wildcard nodes' two prompt boxes placeholders and
 // disables the populated one. We reproduce both, verbatim, so the node reads
 // the same on either frontend.

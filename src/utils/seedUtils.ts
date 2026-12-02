@@ -3,6 +3,8 @@ import {
   getNodeWidgetIndexMap,
   getActiveNodeInputDefinitions,
 } from '@/utils/workflowInputs';
+import { RGTHREE_SEED_NODE_TYPE, nodeTypeStripsSeedControl } from '@/utils/workflowInputs/widgetSlots';
+import { snapStockInt, stockNumberWidgetOptions } from '@/utils/workflowInputs/numberWidgetOptions';
 
 // Seed mode type
 export type SeedMode = 'fixed' | 'randomize' | 'increment' | 'decrement';
@@ -28,15 +30,9 @@ export const SPECIAL_SEED_DECREMENT = -3;
 // the safe universal ceiling.
 export const DEFAULT_SPECIAL_SEED_RANGE = 4294967295;
 
-export const RGTHREE_SEED_NODE_TYPE = 'Seed (rgthree)';
+export { RGTHREE_SEED_NODE_TYPE, nodeTypeStripsSeedControl };
 
-// Node types that explicitly strip the auto-added control_after_generate widget
-// from their seed input. For these, the seed widget itself encodes the mode via
-// special values (-1/-2/-3), and any value at widgets_values[seedIndex + 1] is
-// unrelated stale data — typically an empty string left over from older saves.
-const NODE_TYPES_WITHOUT_SEED_CONTROL: ReadonlySet<string> = new Set([
-  RGTHREE_SEED_NODE_TYPE,
-]);
+const SEED_CONTROL_MODES: ReadonlySet<string> = new Set<SeedMode>(['fixed', 'randomize', 'increment', 'decrement']);
 
 // An API-prompt input name holds a seed when it is exactly "seed" or ends in
 // "_seed" ("noise_seed", "rand_seed"). Deliberately narrow: "seed_mode" and
@@ -72,25 +68,19 @@ export function mentionsSeed(name: string): boolean {
 }
 
 /**
- * True when this node type strips ComfyUI's auto-added control_after_generate
- * widget, so a freshly built node must not reserve a slot for it.
- */
-export function nodeTypeStripsSeedControl(nodeType: string): boolean {
-  return NODE_TYPES_WITHOUT_SEED_CONTROL.has(nodeType);
-}
-
-/**
  * True when the value at widgets_values[seedIndex + 1] represents a real
  * control_after_generate widget driving the seed mode. False for nodes that
- * explicitly remove that widget (e.g. rgthree's Seed) and for blank/missing
- * values that would otherwise be misread as a control mode.
+ * explicitly remove that widget (e.g. rgthree's Seed) and for any value that
+ * isn't a control mode (blank, missing, or another widget's string).
  */
 export function hasSeedControlWidget(
   node: WorkflowNode,
   controlWidgetValue: unknown,
 ): boolean {
-  if (NODE_TYPES_WITHOUT_SEED_CONTROL.has(node.type)) return false;
-  return typeof controlWidgetValue === 'string' && controlWidgetValue.length > 0;
+  if (nodeTypeStripsSeedControl(node.type)) return false;
+  // Only stock's modes: the slot after a seed-named widget can be the node's own
+  // string input.
+  return typeof controlWidgetValue === 'string' && SEED_CONTROL_MODES.has(controlWidgetValue);
 }
 
 const SPECIAL_SEED_VALUES = new Set([
@@ -281,6 +271,30 @@ export function getSeedStep(nodeTypes: NodeTypes, node: WorkflowNode): number {
   return step > 0 ? step : 1;
 }
 
+/**
+ * Stock's increment/decrement of a number widget (computeNextNumberValue, then
+ * useIntWidget's snap to the step): one declared step, not one. `options` are
+ * the seed input's schema options. Ceiling and bounds are the caller's.
+ */
+export function stepSeedValue(
+  options: Record<string, unknown> | undefined,
+  current: number,
+  direction: 1 | -1,
+): number {
+  const stock = stockNumberWidgetOptions('INT', options) as Record<string, unknown>;
+  const step = typeof stock.step === 'number' && stock.step > 0 ? stock.step : 1;
+  const min = typeof stock.min === 'number' ? stock.min : 0;
+  const max = typeof stock.max === 'number' ? stock.max : Infinity;
+  // Stock clamps the candidate first, then the int widget snaps it to the grid.
+  return snapStockInt(Math.min(Math.max(current + direction * step, min), max), step, min);
+}
+
+/** The schema options of a node's seed input, for stepSeedValue. */
+export function getSeedInputOptions(nodeTypes: NodeTypes, node: WorkflowNode): Record<string, unknown> | undefined {
+  const input = nodeTypes[node.type]?.input;
+  return (input?.required?.seed || input?.optional?.seed || input?.required?.noise_seed || input?.optional?.noise_seed)?.[1];
+}
+
 export function getSeedRandomBounds(node: WorkflowNode): { min: number; max: number } {
   const rawMin = Number(node.properties?.randomMin ?? 0);
   const rawMax = Number(node.properties?.randomMax ?? DEFAULT_SPECIAL_SEED_RANGE);
@@ -294,7 +308,7 @@ export function getSeedRandomBounds(node: WorkflowNode): { min: number; max: num
  * Many samplers allow a huge range (2^64), but some custom nodes cap the seed at
  * 2^32-1 (e.g. SeedVR2). Generating outside this range makes ComfyUI silently
  * reject that node's whole branch at validation, so the random seed must respect
- * it. Returns null when the node declares no numeric bounds.
+ * it. Returns null when the node has no seed input to read bounds from.
  */
 function getSeedInputTypeBounds(
   nodeTypes: NodeTypes,
@@ -308,17 +322,21 @@ function getSeedInputTypeBounds(
     typeDef.input.required?.noise_seed ||
     typeDef.input.optional?.noise_seed;
   const options = inputDef?.[1];
-  const min = typeof options?.min === 'number' ? options.min : undefined;
-  const max = typeof options?.max === 'number' ? options.max : undefined;
+  // A schema INT seed without bounds gets the widget's 0..2048 (useIntWidget),
+  // which stock's randomize/increment then stay inside.
+  const stock = stockNumberWidgetOptions(inputDef?.[0], options);
+  const min = typeof stock?.min === 'number' ? stock.min : undefined;
+  const max = typeof stock?.max === 'number' ? stock.max : undefined;
   if (min === undefined && max === undefined) return null;
   return { min, max };
 }
 
 /**
  * Clamp a machine-produced seed (randomize/increment/decrement result) into
- * the node's declared seed-input range, and always under the universal
- * 2^32-1 ceiling. The ceiling matters for seed PROVIDERS whose own declared
- * max is huge (rgthree Seed: 2^64) but whose CONSUMERS may cap at 2^32-1 —
+ * the node's declared seed-input range, and under the universal 2^32-1
+ * ceiling (except FeiHou's pack-owned RandomSeedNoise range). The ceiling
+ * matters for seed PROVIDERS whose own declared max is huge (rgthree Seed:
+ * 2^64) but whose CONSUMERS may cap at 2^32-1 —
  * without it, a legacy over-max seed set to increment stayed over-max forever
  * and kept silently killing the consumer's branch at validation. Callers only
  * pass generated/stepped seeds, never a user's explicit fixed value, so the
@@ -329,7 +347,9 @@ export function clampSeedToNodeBounds(
   nodeTypes: NodeTypes,
   node: WorkflowNode,
 ): number {
-  let clamped = Math.min(seed, DEFAULT_SPECIAL_SEED_RANGE);
+  // FeiHou outputs NOISE directly; its pack owns a signed 2^50 range.
+  const ceiling = node.type === 'RandomSeedNoise' ? 2 ** 50 : DEFAULT_SPECIAL_SEED_RANGE;
+  let clamped = Math.min(seed, ceiling);
   const bounds = getSeedInputTypeBounds(nodeTypes, node);
   if (!bounds) return clamped;
   if (bounds.max !== undefined && clamped > bounds.max) clamped = bounds.max;
@@ -338,6 +358,8 @@ export function clampSeedToNodeBounds(
 }
 
 export function generateSeedFromNode(nodeTypes: NodeTypes, node: WorkflowNode): number {
+  // feihou-toolbox/js/random_seed_noise.js randomSeed(), not a seed provider.
+  if (node.type === 'RandomSeedNoise') return Math.floor(Math.random() * 2 ** 50) + 1;
   const step = getSeedStep(nodeTypes, node);
   const bounds = getSeedRandomBounds(node);
   // Intersect the (properties-based) random range with what the seed input
@@ -371,10 +393,10 @@ export function resolveSpecialSeedToUse(
   if (SPECIAL_SEED_VALUES.has(inputSeed)) {
     if (typeof lastSeed === 'number' && !SPECIAL_SEED_VALUES.has(lastSeed)) {
       if (inputSeed === SPECIAL_SEED_INCREMENT) {
-        return lastSeed + 1;
+        if (node.type !== 'RandomSeedNoise' || lastSeed + 1 <= 2 ** 50) return lastSeed + 1;
       }
       if (inputSeed === SPECIAL_SEED_DECREMENT) {
-        return lastSeed - 1;
+        if (node.type !== 'RandomSeedNoise' || lastSeed - 1 >= -(2 ** 50)) return lastSeed - 1;
       }
     }
     return generateSeedFromNode(nodeTypes, node);

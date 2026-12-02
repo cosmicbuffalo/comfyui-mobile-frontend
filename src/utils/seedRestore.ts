@@ -9,10 +9,13 @@ import {
   getNodeWidgetIndexMap,
 } from '@/utils/workflowInputs';
 import {
+  getSubgraphDefinitionsMap,
   getPlaceholderValueIndexForBoundarySlot,
   getSubgraphBoundaryWidgetSlots,
 } from '@/utils/widgetDefinitions';
+import { mapScopeNodes } from '@/utils/workflowNodes';
 import { isSpecialSeedValue, mentionsSeed, SPECIAL_SEED_RANDOM } from '@/utils/seedUtils';
+import { findSubgraph } from '@/utils/canonicalWorkflowOps';
 
 type PromptNode = {
   class_type?: unknown;
@@ -174,7 +177,7 @@ function restorePlaceholderNode(
   node: WorkflowNode,
   lookup: PromptNodeLookup,
 ): WorkflowNode {
-  const subgraph = workflow.definitions?.subgraphs?.find((entry) => entry.id === node.type);
+  const subgraph = findSubgraph(workflow, node.type);
   if (!subgraph || !Array.isArray(node.widgets_values)) return node;
   const definitions = new Map(workflow.definitions?.subgraphs?.map((sg) => [sg.id, sg]));
   // Match canonical node objects so a root id cannot alias an inner id. Shared
@@ -220,12 +223,12 @@ function restorePlaceholderNode(
   };
 
   const updates = new Map<number, number>();
-  for (const { boundarySlot } of getSubgraphBoundaryWidgetSlots(subgraph)) {
+  for (const { boundarySlot } of getSubgraphBoundaryWidgetSlots(subgraph, nodeTypes, getSubgraphDefinitionsMap(workflow))) {
     const boundaryInput = subgraph.inputs?.[boundarySlot];
     const name = boundaryInput?.name;
     if (!name || !mentionsSeed(name)) continue;
     if (String(boundaryInput?.type ?? 'INT').toUpperCase() !== 'INT') continue;
-    const valueIndex = getPlaceholderValueIndexForBoundarySlot(node, subgraph, boundarySlot);
+    const valueIndex = getPlaceholderValueIndexForBoundarySlot(node, subgraph, boundarySlot, nodeTypes, getSubgraphDefinitionsMap(workflow));
     if (valueIndex === null) continue;
     if (node.widgets_values[valueIndex] !== SPECIAL_SEED_RANDOM) continue;
 
@@ -282,22 +285,6 @@ function restoreNode(
   return updates.size > 0 ? writeWidgetValues(node, updates) : node;
 }
 
-function restoreNodes(
-  workflow: Workflow,
-  nodeTypes: NodeTypes | null,
-  nodes: WorkflowNode[],
-  lookup: PromptNodeLookup,
-  rootScope: boolean,
-): { nodes: WorkflowNode[]; changed: boolean } {
-  let changed = false;
-  const restored = nodes.map((node) => {
-    const next = restoreNode(workflow, nodeTypes, node, lookup, rootScope);
-    if (next !== node) changed = true;
-    return next;
-  });
-  return { nodes: changed ? restored : nodes, changed };
-}
-
 /**
  * Replace saved -1 seed sentinels with the values from the prompt graph that
  * actually executed. Other widget values remain authored as-is. The workflow
@@ -312,32 +299,5 @@ export function restoreExecutedSeedWidgets(
   const lookup = buildPromptNodeLookup(prompt);
   if (!lookup) return workflow;
 
-  const root = restoreNodes(workflow, nodeTypes, workflow.nodes ?? [], lookup, true);
-  let subgraphsChanged = false;
-  const subgraphs = workflow.definitions?.subgraphs?.map((subgraph) => {
-    const restored = restoreNodes(
-      workflow,
-      nodeTypes,
-      subgraph.nodes ?? [],
-      lookup,
-      false,
-    );
-    if (!restored.changed) return subgraph;
-    subgraphsChanged = true;
-    return { ...subgraph, nodes: restored.nodes };
-  });
-
-  if (!root.changed && !subgraphsChanged) return workflow;
-  return {
-    ...workflow,
-    nodes: root.nodes,
-    ...(subgraphsChanged
-      ? {
-          definitions: {
-            ...workflow.definitions,
-            subgraphs,
-          },
-        }
-      : {}),
-  };
+  return mapScopeNodes(workflow, (nodes, subgraphId) => nodes.map((node) => restoreNode(workflow, nodeTypes, node, lookup, subgraphId === null)));
 }

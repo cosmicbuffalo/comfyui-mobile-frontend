@@ -75,10 +75,17 @@ describe.each(VERSIONS)('ComfyUI core %s', version => {
       return;
     }
     const original = readGzipJson(path.join(FIXTURES, `legacyCore-${version}.baseline.json.gz`));
-    // 3.4 repairs authoring of existing Autogrow and Webcam nodes too, and
-    // 3.4.2 gives an INT that declares control_after_generate under another
-    // name (PrimitiveInt's value) its control slot, as stock does. Keep the
-    // released baseline intact and snapshot only those intentional fixes.
+    // 3.4 repairs authoring of existing Autogrow and Webcam nodes too, 3.4.2
+    // gives an INT that declares control_after_generate under another name
+    // (PrimitiveInt's value) its control slot, as stock does, and 4.0 stops a
+    // fresh ResolutionSelector saving a slot for its preview, which stock never
+    // saves, and stops a stray `loras` input. Keep the released baseline intact
+    // and snapshot only those intentional fixes. MatchType sockets now also
+    // start at their template allowed_types (stock 1.57.4). A fresh 3D node
+    // now saves its viewport slot (and Load3D its three button slots), and a
+    // CURVE goes out in stock's typed wrapper, as stock 1.58.5 does. A
+    // DynamicCombo child named seed gets no control slot: stock knows it as
+    // `parent.seed`, which its seed/noise_seed convention does not match.
     const correctionDir = process.env.LEGACY_CORE_CORRECTIONS_DIR;
     if (correctionDir) {
       const corrections = Object.fromEntries(Object.keys(original).filter(type => JSON.stringify(digest[type]) !== JSON.stringify(original[type])).map(type => [type, digest[type]]));
@@ -86,9 +93,15 @@ describe.each(VERSIONS)('ComfyUI core %s', version => {
       return;
     }
     const corrections = readGzipJson(path.join(FIXTURES, `legacyCore-${version}.authoring.json.gz`));
+    // 4.0 also stopped sending a `loras` input on non-Lora-Manager nodes whose
+    // values happen to hold an empty list; that is the only change allowed there.
+    const onlyDropsLoras = (type: string) => {
+      const { loras, ...rest } = (original[type]?.prompt ?? {}) as Record<string, unknown>;
+      return loras !== undefined && JSON.stringify({ ...original[type], prompt: rest }) === JSON.stringify(corrections[type]);
+    };
     for (const type of Object.keys(corrections)) {
       const spec = JSON.stringify(objectInfo[type].input);
-      expect(type === 'WebcamCapture' || spec.includes('COMFY_AUTOGROW_V3') || /"control_after_generate":(true|")/.test(spec)).toBe(true);
+      expect(type === 'WebcamCapture' || /COMFY_AUTOGROW_V3|RESOLUTION_PREVIEW|COMFY_MATCHTYPE_V3|"LOAD_3D"|"CURVE"|COMFY_DYNAMICCOMBO_V3/.test(spec) || /"control_after_generate":(true|")/.test(spec) || onlyDropsLoras(type)).toBe(true);
     }
     const baseline = { ...original, ...corrections };
     expect(Object.keys(digest)).toEqual(Object.keys(baseline));

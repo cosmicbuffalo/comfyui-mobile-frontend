@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   buildWorkflowPromptInputs,
+  getNodeWidgetIndexMap,
   getWidgetValue,
   getWorkflowWidgetIndexMap,
   isWidgetInputType,
@@ -912,6 +913,41 @@ describe('resolveSource', () => {
     });
   });
 
+  describe('an easy-use getNode', () => {
+    // 1 Loader → 2 easy setNode('vae'); 3 getter('vae') → 4 VAEDecode.
+    const wf = (getterType: string): Workflow => ({
+      last_node_id: 4,
+      last_link_id: 2,
+      nodes: [
+        makeNode(1, 'Loader', { outputs: [{ name: 'VAE', type: 'VAE', links: [1] }] }),
+        makeNode(2, 'easy setNode', { inputs: [{ name: 'VAE', type: 'VAE', link: 1 }], widgets_values: ['vae'] }),
+        makeNode(3, getterType, { outputs: [{ name: 'VAE', type: 'VAE', links: [2] }], widgets_values: ['vae'] }),
+        makeNode(4, 'VAEDecode', { inputs: [{ name: 'vae', type: 'VAE', link: 2 }] }),
+      ],
+      links: [
+        [1, 1, 0, 2, 0, 'VAE'],
+        [2, 3, 0, 4, 0, 'VAE'],
+      ],
+      groups: [],
+      config: {},
+      version: 1,
+    });
+
+    it('reads the easy setNode of that name in its own graph', () => {
+      const keys = new Map<number, string>([[1, '1'], [2, '2'], [3, '3'], [4, '4']]);
+      expect(resolveSource(wf('easy getNode'), 2, new Set(), keys)).toEqual({ nodeId: 1, slotIndex: 0 });
+    });
+
+    it('does not look up into an enclosing graph', () => {
+      const keys = new Map<number, string>([[1, '1'], [2, '2'], [3, '10:3'], [4, '10:4']]);
+      expect(resolveSource(wf('easy getNode'), 2, new Set(), keys)).toBeNull();
+    });
+
+    it('is not what a KJNodes GetNode reads', () => {
+      expect(resolveSource(wf('GetNode'), 2)).toBeNull();
+    });
+  });
+
   it('serializes scoped KJNodes sources with prompt keys through buildWorkflowPromptInputs', () => {
     const target = makeNode(104, 'KSampler', {
       inputs: [{ name: 'model', type: 'MODEL', link: 3 }],
@@ -1409,8 +1445,9 @@ describe('lora manager prompt serialization', () => {
       { text: 0, loras: 1 },
     );
 
+    // Desktop re-syncs the text from the list, appending tags it lacks.
     expect(inputs).toMatchObject({
-      text: 'prompt',
+      text: 'prompt <lora:foo.safetensors:0.70>',
       loras: { __value__: loras },
     });
   });
@@ -1682,18 +1719,82 @@ describe('filename_prefix replacements', () => {
 
 });
 
-describe('a widget the saved node predates', () => {
-  it('sends the value stock creates the widget with', () => {
+describe('Lora Manager list inputs', () => {
+  const workflow = { last_node_id: 1, last_link_id: 0, nodes: [], links: [], groups: [], config: {}, version: 0.4 } as Workflow;
+  const types = {
+    'Image Comparer (rgthree)': { input: { required: {} }, output: [], output_name: [], name: 'Image Comparer (rgthree)', display_name: 'Image Comparer', description: '', python_module: '', category: '' },
+    'Lora Loader (LoraManager)': { input: { required: {} }, output: [], output_name: [], name: 'Lora Loader (LoraManager)', display_name: 'Lora Loader', description: '', python_module: '', category: '' },
+  } as unknown as NodeTypes;
+
+  it('sends no loras for a node that only happens to hold an empty list', () => {
+    const node = makeNode(1, 'Image Comparer (rgthree)', { widgets_values: [[]] });
+    expect(buildWorkflowPromptInputs(workflow, types, node, node.type, new Set([1]), null)).not.toHaveProperty('loras');
+  });
+
+  it('still wraps a Lora Manager loader list as stock serializes it', () => {
+    const loras = [{ name: 'style', strength: 0.8, active: true }];
+    const node = makeNode(1, 'Lora Loader (LoraManager)', { widgets_values: ['<lora:style:0.8>', loras] });
+    expect(buildWorkflowPromptInputs(workflow, types, node, node.type, new Set([1]), null).loras).toEqual({ __value__: loras });
+  });
+});
+
+describe('Power Lora Loader rows', () => {
+  it('names each row lora_1, lora_2, … in order, as rgthree does on load', () => {
     const workflow = { last_node_id: 1, last_link_id: 0, nodes: [], links: [], groups: [], config: {}, version: 0.4 } as Workflow;
     const types = {
-      Join: {
-        input: { required: { delimiter: ['STRING', { default: ', ' }] }, optional: { text_a: ['STRING', { multiline: true }], count: ['INT', {}] } },
-        input_order: { required: ['delimiter'], optional: ['text_a', 'count'] },
-        output: ['STRING'], output_name: ['STRING'], name: 'Join', display_name: 'Join', description: '', python_module: '', category: '',
-      },
+      'Power Lora Loader (rgthree)': { input: { required: {} }, output: [], output_name: [], name: 'Power Lora Loader (rgthree)', display_name: 'Power Lora Loader', description: '', python_module: '', category: '' },
     } as unknown as NodeTypes;
-    const node = makeNode(1, 'Join', { widgets_values: ['. '] });
-    expect(buildWorkflowPromptInputs(workflow, types, node, 'Join', new Set([1]), null)).toEqual({ delimiter: '. ', text_a: '', count: 0 });
+    const first = { on: true, lora: 'a.safetensors', strength: 1 };
+    const second = { on: false, lora: 'b.safetensors', strength: 0.5 };
+    const node = makeNode(1, 'Power Lora Loader (rgthree)', {
+      widgets_values: [{}, { type: 'PowerLoraLoaderHeaderWidget' }, first, second, {}, ''],
+    });
+    const inputs = buildWorkflowPromptInputs(workflow, types, node, node.type, new Set([1]), null);
+    expect(Object.keys(inputs).filter((key) => key.startsWith('lora_'))).toEqual(['lora_1', 'lora_2']);
+    expect(inputs.lora_1).toEqual(first);
+    expect(inputs.lora_2).toEqual(second);
+  });
+
+  it('sends strengthTwo only in Separate Model & Clip mode, as serializeValue does', () => {
+    const workflow = { last_node_id: 1, last_link_id: 0, nodes: [], links: [], groups: [], config: {}, version: 0.4 } as Workflow;
+    const types = {
+      'Power Lora Loader (rgthree)': { input: { required: {} }, output: [], output_name: [], name: 'Power Lora Loader (rgthree)', display_name: 'Power Lora Loader', description: '', python_module: '', category: '' },
+    } as unknown as NodeTypes;
+    const row = { on: true, lora: 'a.safetensors', strength: 0.7, strengthTwo: null };
+    const build = (mode: string) => {
+      const node = makeNode(1, 'Power Lora Loader (rgthree)', { widgets_values: [{}, row], properties: { 'Show Strengths': mode } });
+      return buildWorkflowPromptInputs(workflow, types, node, node.type, new Set([1]), null).lora_1;
+    };
+    expect(build('Single Strength')).toEqual({ on: true, lora: 'a.safetensors', strength: 0.7 });
+    expect(build('Separate Model & Clip')).toEqual({ on: true, lora: 'a.safetensors', strength: 0.7, strengthTwo: 1 });
+  });
+});
+
+describe('filename_prefix text replacements', () => {
+  const workflow = { last_node_id: 1, last_link_id: 0, nodes: [], links: [], groups: [], config: {}, version: 0.4 } as Workflow;
+  const saver = (name: string) => ({
+    [name]: { input: { required: { filename_prefix: ['STRING', {}] } }, output: [], output_name: [], name, display_name: name, description: '', python_module: '', category: '' },
+  }) as unknown as NodeTypes;
+  const prefix = (type: string) => buildWorkflowPromptInputs(
+    workflow, saver(type), makeNode(1, type, { widgets_values: ['out/%date:yyyy%'] }), type, new Set([1]), null,
+  ).filename_prefix;
+
+  it("resolves the date on stock's own save nodes", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-10-30T12:00:00'));
+    expect(prefix('SaveImage')).toBe('out/2026');
+  });
+
+  it('resolves them on the custom savers whose own JS does', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-10-30T12:00:00'));
+    expect(prefix('VHS_VideoCombine')).toBe('out/2026');
+    expect(prefix('SaveImageKJ')).toBe('out/2026');
+    expect(prefix('VideoCombineV2')).toBe('out/2026');
+  });
+
+  it('leaves the tokens to any other node', () => {
+    expect(prefix('SaveImageWithMetaData')).toBe('out/%date:yyyy%');
   });
 });
 
@@ -1723,6 +1824,46 @@ describe('a widget input fed by a muted node', () => {
     };
     expect(build(2).vae_name).toBe('b.safetensors');
     expect(build(0).vae_name).toEqual(['1', 0]);
+  });
+});
+
+describe('a widget the saved node predates', () => {
+  it('sends the value stock creates the widget with', () => {
+    const workflow = { last_node_id: 1, last_link_id: 0, nodes: [], links: [], groups: [], config: {}, version: 0.4 } as Workflow;
+    const types = {
+      Join: {
+        input: { required: { delimiter: ['STRING', { default: ', ' }] }, optional: { text_a: ['STRING', { multiline: true }], count: ['INT', {}] } },
+        input_order: { required: ['delimiter'], optional: ['text_a', 'count'] },
+        output: ['STRING'], output_name: ['STRING'], name: 'Join', display_name: 'Join', description: '', python_module: '', category: '',
+      },
+    } as unknown as NodeTypes;
+    const node = makeNode(1, 'Join', { widgets_values: ['. '] });
+    expect(buildWorkflowPromptInputs(workflow, types, node, 'Join', new Set([1]), null)).toEqual({ delimiter: '. ', text_a: '', count: 0 });
+  });
+});
+
+describe("alekpet's Google Translate nodes", () => {
+  const types = {
+    GoogleTranslateTextNode: {
+      input: { required: {
+        from_translate: [['auto', 'en'], {}], to_translate: [['en', 'fr'], {}], manual_translate: ['BOOLEAN', {}], text: ['STRING', { multiline: true }],
+      } },
+      input_order: { required: ['from_translate', 'to_translate', 'manual_translate', 'text'] },
+      output: ['STRING'], output_name: ['text'], name: 'GoogleTranslateTextNode', display_name: 'Google Translate', description: '', python_module: '', category: '',
+    },
+  } as unknown as NodeTypes;
+  const workflow = { last_node_id: 1, last_link_id: 0, nodes: [], links: [], groups: [], config: {}, version: 0.4 } as Workflow;
+  const prompt = (values: unknown[]) => {
+    const n = makeNode(1, 'GoogleTranslateTextNode', { widgets_values: values });
+    return buildWorkflowPromptInputs(workflow, types, n, n.type, new Set([1]), getNodeWidgetIndexMap(workflow, n));
+  };
+
+  it('reads text past the spliced Manual Translate button, and sends the button as stock does', () => {
+    expect(prompt(['auto', 'en', false, 'Manual Trasnlate', 'a red fox'])).toEqual({ from_translate: 'auto', to_translate: 'en', manual_translate: false, 'Manual Trasnlate': 'Manual Trasnlate', text: 'a red fox' });
+  });
+
+  it('keeps schema order for a save without the button', () => {
+    expect(prompt(['auto', 'en', false, 'a red fox']).text).toBe('a red fox');
   });
 });
 

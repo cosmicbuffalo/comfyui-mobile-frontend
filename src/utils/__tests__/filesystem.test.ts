@@ -56,6 +56,16 @@ describe('resolveInputPathForFile', () => {
     );
   });
 
+  it('uses the name the server gave a copy that landed beside another account\'s file', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ name: 'a_1.png', subfolder: '', type: 'input' }),
+    }));
+    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch);
+
+    await expect(resolveInputPathForFile(makeFile(), 'output')).resolves.toBe('a_1.png');
+  });
+
   it('can hide the copied input after server-side copy', async () => {
     const fetchMock = vi
       .fn()

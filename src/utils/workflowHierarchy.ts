@@ -22,6 +22,7 @@ import {
 } from "@/utils/mobileLayout";
 import { computeGroupParentsFor, computeNodeGroupsFor } from "@/utils/nodeGroups";
 import type { ScopeFrame } from "@/utils/canonicalWorkflowOps";
+import { findSubgraph } from "@/utils/canonicalWorkflowOps";
 
 export type HierarchicalKey = string;
 export type ScopedNodeIdentity = { nodeId: number; subgraphId: string | null };
@@ -499,9 +500,7 @@ export function findSubgraphHierarchicalKey(
   workflow: Workflow,
   subgraphId: string,
 ): HierarchicalKey | null {
-  const subgraph = (workflow.definitions?.subgraphs ?? []).find(
-    (entry) => entry.id === subgraphId,
-  );
+  const subgraph = findSubgraph(workflow, subgraphId);
   return subgraph?.itemKey ?? null;
 }
 

@@ -61,8 +61,9 @@ export function getHistoryImageFileId(image: HistoryImageSource): string {
 // Reading only `type` silently returned null for every grid thumbnail — the
 // caller then records nothing, with no error to notice.
 //
-// No production caller on this branch: the per-device download history that
-// consumes it ships in 3.1.1.
+// Called by `ensureViewerImageIdentity` below to reconstruct a viewer item's
+// file identity from its URL; the per-device download history planned to key
+// off the same ids has not shipped.
 export function fileIdFromAssetUrl(url: string): string | null {
   try {
     const parsed = new URL(url, window.location.origin);
@@ -84,11 +85,10 @@ export interface HistoryImageItem {
   durationSeconds?: number;
   success?: boolean;
   hidden?: boolean;
+  hiddenOutput?: boolean;
 }
 
 interface BuildViewerImageOptions {
-  onlyOutput?: boolean;
-  preferOutputPerItem?: boolean;
   alt?: string | ((imageIndex: number, itemIndex: number) => string);
 }
 
@@ -96,7 +96,7 @@ export function buildViewerImages(
   items: HistoryImageItem[],
   options: BuildViewerImageOptions = {}
 ): ViewerImage[] {
-  const { onlyOutput = false, preferOutputPerItem = false, alt } = options;
+  const { alt } = options;
   const images: ViewerImage[] = [];
 
   items.forEach((item, itemIndex) => {
@@ -104,12 +104,8 @@ export function buildViewerImages(
     const metadata = extractMetadata(item.prompt);
     const durationSeconds = item.durationSeconds;
     const success = item.success !== false;
-    const itemHasOutput =
-      preferOutputPerItem && outputs.some((img) => img.type === 'output');
 
     outputs.forEach((img, imageIndex) => {
-      if (onlyOutput && img.type !== 'output') return;
-      if (itemHasOutput && img.type !== 'output') return;
       const altText = typeof alt === 'function' ? alt(imageIndex, itemIndex) : alt;
       // Anything in the standard 3d bucket is a model, whatever its extension.
       const mediaType = img.model3d ? 'model' : getMediaType(img.filename);
@@ -180,9 +176,3 @@ export function ensureViewerImageIdentity(item: ViewerImage): ViewerImage {
   };
 }
 
-export function buildOutputPreferredViewerImages(
-  items: HistoryImageItem[],
-  options: Omit<BuildViewerImageOptions, 'onlyOutput' | 'preferOutputPerItem'> = {}
-): ViewerImage[] {
-  return buildViewerImages(items, { ...options, preferOutputPerItem: true });
-}

@@ -14,7 +14,7 @@ import {
   makeScopeLink,
 } from "@/utils/canonicalWorkflowOps";
 import {
-  getSetGetName,
+  relayFamiliesMatch, getSetGetName,
   isGetNode,
   isSetGetNode,
   isSetNode,
@@ -68,7 +68,7 @@ function resolveTrueSource(
   if (isGetNode(node)) {
     const name = getSetGetName(node);
     if (!name) return null;
-    const setter = nodes.find((n) => isSetNode(n) && getSetGetName(n) === name);
+    const setter = nodes.find((n) => isSetNode(n) && relayFamiliesMatch(n, node) && getSetGetName(n) === name);
     inputLinkId = setter?.inputs?.[0]?.link;
   } else {
     inputLinkId = node.inputs?.[0]?.link;

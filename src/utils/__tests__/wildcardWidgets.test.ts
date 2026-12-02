@@ -4,6 +4,7 @@ import {
   buildWildcardOptions,
   comboOptionList,
   decorateWildcardPromptWidgets,
+  insertPickerFor,
   isWildcardSelectWidget,
   isWildcardTargetWidget,
   POPULATED_TEXT_PLACEHOLDER,
@@ -110,5 +111,32 @@ describe('appending a wildcard to prompt text', () => {
     expect(appendWildcard(null, '__color__')).toBe('__color__');
     // A non-string slot (never written yet) must not stringify into the prompt.
     expect(appendWildcard(0, '__color__')).toBe('__color__');
+  });
+});
+
+describe('insertPickerFor', () => {
+  it('appends an easy prompt pick with that menu\'s separator', () => {
+    const subject = insertPickerFor(['👤Select the subject add to the text', 'a girl'])!;
+    expect(subject.insert('', 'a girl')).toBe('a girl');
+    expect(subject.insert('masterpiece', 'a girl')).toBe('masterpiece a girl');
+    expect(insertPickerFor({ options: ['🎬Select the action add to the text', 'running'] })!.insert('a girl', 'running')).toBe('a girl,running');
+  });
+
+  it('adds an easy wildcards LoRA as a lora tag without its extension', () => {
+    const lora = insertPickerFor(['Select the LoRA to add to the text', 'style/ink.safetensors'])!;
+    expect(lora.insert('a cat ', 'style/ink.safetensors')).toBe('a cat <lora:style/ink>');
+  });
+
+  it('knows a placeholder spelled with "to add" or with its emoji written either way', () => {
+    const prefix = insertPickerFor(['Select the prefix to add to the text', 'best quality'])!;
+    expect(prefix.placeholder).toBe('Select the prefix to add to the text');
+    expect(prefix.insert('a cat', 'best quality')).toBe('a cat best quality');
+    expect(insertPickerFor(['\u{1F51E}\uFE0FSelect the nsfw add to the text', 'x'])!.insert('a', 'x')).toBe('a,x');
+    expect(insertPickerFor(['\u2600Select the illumination environment add to the text', 'x'])!.insert('a', 'x')).toBe('a,x');
+    expect(insertPickerFor(['\u{1F39E}Select the background add to the text', 'x'])!.insert('a', 'x')).toBe('a x');
+  });
+
+  it('is null for an ordinary combo', () => {
+    expect(insertPickerFor(['euler', 'dpmpp_2m'])).toBeNull();
   });
 });

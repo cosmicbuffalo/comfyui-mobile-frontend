@@ -1,9 +1,12 @@
 import type { NodeTypes, Workflow, WorkflowGroup, WorkflowNode } from "@/api/types";
 import { resolveSeedWidgetIndices } from "@/hooks/useWorkflow/seedExpansion";
+import { changedSeedWidgets } from "@/utils/undoSeeds";
+import { collectScopedWorkflowNodes } from "@/utils/workflowNodes";
 
 // Classify the change between two workflow states for the undo system:
-//  - meaningful: anything changed other than seed widget values (seed-only
-//    changes are excluded from undo history).
+//  - meaningful: anything changed other than seed widget values (a seed bump
+//    is excluded from undo history; a seed set by hand is added back by the
+//    capture, see `seedChanges`).
 //  - structural: a non-widget change (node/group/link/subgraph add/remove, or a
 //    node's geometry/title/wiring) — used to decide coalescing (rapid widget
 //    edits coalesce into one step; structural ops never do).
@@ -11,11 +14,22 @@ import { resolveSeedWidgetIndices } from "@/hooks/useWorkflow/seedExpansion";
 //    whether a burst of edits is all one node's, and so coalescible).
 //  - changedTargets: what the edit touched, scope-qualified, in the order to
 //    try revealing it — an undo scrolls to the first one it can still find.
+//  - seedChanges: the seed widgets whose value changed, by name. Not part of
+//    `meaningful`: whether they are an edit depends on who wrote them (see
+//    utils/seedBump), which only the capture knows.
 export interface WorkflowChangeDiff {
   meaningful: boolean;
   structural: boolean;
   changedNodeIds: number[];
   changedTargets: WorkflowChangeTarget[];
+  seedChanges: WorkflowSeedChange[];
+}
+
+export interface WorkflowSeedChange {
+  subgraphId: string | null;
+  nodeId: number;
+  widget: string;
+  widgetIndex: number;
 }
 
 /**
@@ -68,6 +82,7 @@ const EMPTY: WorkflowChangeDiff = {
   structural: false,
   changedNodeIds: [],
   changedTargets: [],
+  seedChanges: [],
 };
 
 // All nodes across scopes, keyed by SCOPE + id. Node ids are only unique within
@@ -87,12 +102,7 @@ function scopeIdFromNodeKey(key: string): string | null {
 }
 
 function collectNodes(workflow: Workflow): Map<string, WorkflowNode> {
-  const map = new Map<string, WorkflowNode>();
-  for (const node of workflow.nodes ?? []) map.set(scopedNodeKey(null, node.id), node);
-  for (const sg of workflow.definitions?.subgraphs ?? []) {
-    for (const node of sg.nodes ?? []) map.set(scopedNodeKey(sg.id, node.id), node);
-  }
-  return map;
+  return new Map(collectScopedWorkflowNodes(workflow).map(({ node, subgraphId }) => [scopedNodeKey(subgraphId, node.id), node]));
 }
 
 /**
@@ -221,6 +231,7 @@ export function diffWorkflowChange(
   const nextNodes = collectNodes(next);
   const changedNodeIds: number[] = [];
   const changedTargets: WorkflowChangeTarget[] = [];
+  const seedChanges: WorkflowSeedChange[] = [];
   let structural = false;
 
   const noteNode = (
@@ -244,6 +255,11 @@ export function diffWorkflowChange(
       continue;
     }
     if (a === b) continue;
+    if (a.widgets_values !== b.widgets_values) {
+      for (const seed of changedSeedWidgets(prev, a, next, b, nodeTypes)) {
+        seedChanges.push({ subgraphId, nodeId: b.id, ...seed });
+      }
+    }
     const nonWidget = nodeNonWidgetDiffers(a, b);
     if (nonWidget) {
       noteNode(subgraphId, b, "edited");
@@ -335,5 +351,5 @@ export function diffWorkflowChange(
   }
 
   const meaningful = structural || changedNodeIds.length > 0;
-  return { meaningful, structural, changedNodeIds, changedTargets };
+  return { meaningful, structural, changedNodeIds, changedTargets, seedChanges };
 }

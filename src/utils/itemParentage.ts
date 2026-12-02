@@ -16,6 +16,7 @@ import {
   nodeCardBorderSurface,
   nodeCardSurface,
 } from '@/utils/workflowSurfaceColor';
+import { findSubgraph } from '@/utils/canonicalWorkflowOps';
 
 /**
  * The containers a node sits inside, outermost first, each carrying the colour
@@ -63,7 +64,7 @@ export function resolveItemReferenceAppearance(
   const pushGroups = (nodeId: number, scopeId: string | null) => {
     for (const groupId of groupChainFor(layout, nodeId, scopeId)) {
       const groups = scopeId
-        ? workflow.definitions?.subgraphs?.find((sg) => sg.id === scopeId)?.groups
+        ? findSubgraph(workflow, scopeId)?.groups
         : workflow.groups;
       const group = groups?.find((entry) => entry.id === groupId);
       const color = resolveWorkflowColor(group?.color);

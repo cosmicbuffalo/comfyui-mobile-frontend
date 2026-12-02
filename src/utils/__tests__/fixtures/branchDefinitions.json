@@ -1,0 +1,165 @@
+{
+  "BranchNode": {
+    "input": {
+      "required": {
+        "autogrow": [
+          "COMFY_AUTOGROW_V3",
+          {
+            "template": {
+              "input": {
+                "required": {},
+                "optional": {
+                  "branch": [
+                    "COMFY_MATCHTYPE_V3",
+                    {
+                      "lazy": true,
+                      "template": {
+                        "template_id": "switch",
+                        "allowed_types": "*"
+                      }
+                    }
+                  ]
+                }
+              },
+              "prefix": "branch",
+              "min": 1,
+              "max": 32
+            }
+          }
+        ],
+        "branch": [
+          "STRING",
+          {
+            "widgetType": "COMFY_BRANCH_SELECTOR",
+            "multiline": false
+          }
+        ],
+        "branch_names": [
+          "ARRAY",
+          {
+            "widgetType": "COMFY_BRANCH_INPUT_NAMES",
+            "socketless": true
+          }
+        ]
+      }
+    },
+    "input_order": {
+      "required": [
+        "autogrow",
+        "branch",
+        "branch_names"
+      ]
+    },
+    "is_input_list": false,
+    "output": [
+      "COMFY_MATCHTYPE_V3"
+    ],
+    "output_is_list": [
+      false
+    ],
+    "output_name": [
+      "output"
+    ],
+    "output_tooltips": [
+      null
+    ],
+    "output_matchtypes": [
+      "switch"
+    ],
+    "name": "BranchNode",
+    "display_name": "Branch",
+    "description": "Select from connected inputs by name. Inputs can be renamed by double clicking them.",
+    "python_module": "comfy_extras.nodes_logic",
+    "category": "utilities/logic",
+    "output_node": false,
+    "deprecated": false,
+    "experimental": true,
+    "dev_only": false,
+    "api_node": false,
+    "price_badge": null,
+    "search_aliases": [
+      "switch",
+      "choice",
+      "pick"
+    ],
+    "essentials_category": null,
+    "has_intermediate_output": false
+  },
+  "ComfySwitchNode": {
+    "input": {
+      "required": {
+        "switch": [
+          "BOOLEAN",
+          {}
+        ]
+      },
+      "optional": {
+        "on_false": [
+          "COMFY_MATCHTYPE_V3",
+          {
+            "lazy": true,
+            "template": {
+              "template_id": "switch",
+              "allowed_types": "*"
+            }
+          }
+        ],
+        "on_true": [
+          "COMFY_MATCHTYPE_V3",
+          {
+            "lazy": true,
+            "template": {
+              "template_id": "switch",
+              "allowed_types": "*"
+            }
+          }
+        ]
+      }
+    },
+    "input_order": {
+      "required": [
+        "switch"
+      ],
+      "optional": [
+        "on_false",
+        "on_true"
+      ]
+    },
+    "is_input_list": false,
+    "output": [
+      "COMFY_MATCHTYPE_V3"
+    ],
+    "output_is_list": [
+      false
+    ],
+    "output_name": [
+      "output"
+    ],
+    "output_tooltips": [
+      null
+    ],
+    "output_matchtypes": [
+      "switch"
+    ],
+    "name": "ComfySwitchNode",
+    "display_name": "If/Else Switch",
+    "description": "",
+    "python_module": "comfy_extras.nodes_logic",
+    "category": "utilities/logic",
+    "output_node": false,
+    "deprecated": false,
+    "experimental": true,
+    "dev_only": false,
+    "api_node": false,
+    "price_badge": null,
+    "search_aliases": [
+      "if",
+      "then",
+      "switch",
+      "conditional",
+      "branch"
+    ],
+    "essentials_category": null,
+    "has_intermediate_output": false
+  }
+}

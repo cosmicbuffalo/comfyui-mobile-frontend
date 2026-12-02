@@ -39,6 +39,35 @@ export function collectScopedWorkflowNodes(workflow: Workflow): ScopedNode[] {
 }
 
 /**
+ * Replace the nodes of the root and of every subgraph definition. `patch`
+ * returns a scope's new node list, or null to leave it; a list whose entries
+ * are all unchanged counts as left. The same workflow object comes back when
+ * no scope changed.
+ */
+export function mapScopeNodes(
+  workflow: Workflow,
+  patch: (nodes: WorkflowNode[], subgraphId: string | null) => WorkflowNode[] | null,
+): Workflow {
+  const moved = (before: WorkflowNode[], after: WorkflowNode[] | null): after is WorkflowNode[] =>
+    after !== null && (after.length !== before.length || after.some((node, index) => node !== before[index]));
+  const rootNodes = patch(workflow.nodes ?? [], null);
+  const rootChanged = moved(workflow.nodes ?? [], rootNodes);
+  let subgraphsChanged = false;
+  const subgraphs = workflow.definitions?.subgraphs?.map((subgraph) => {
+    const nodes = patch(subgraph.nodes ?? [], subgraph.id);
+    if (!moved(subgraph.nodes ?? [], nodes)) return subgraph;
+    subgraphsChanged = true;
+    return { ...subgraph, nodes };
+  });
+  if (!rootChanged && !subgraphsChanged) return workflow;
+  return {
+    ...workflow,
+    ...(rootChanged ? { nodes: rootNodes } : {}),
+    ...(subgraphsChanged ? { definitions: { ...workflow.definitions, subgraphs } } : {}),
+  } as Workflow;
+}
+
+/**
  * Collect every group in the workflow: root-level groups plus the groups inside
  * each subgraph definition.
  */

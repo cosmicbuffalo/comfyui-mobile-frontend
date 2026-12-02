@@ -22,9 +22,11 @@
  * it would force a version bump on the workflow persistence path for no reason.
  */
 
+import { persistedWritesSuspended } from '@/utils/idbStorage';
+import { legacyStorageMigrated } from '@/utils/legacyStorageMigration';
 import { maskHistoryLimitForDimensions } from '@/utils/maskEditor/historyLimit';
 
-const DB_NAME = 'comfy-mobile-mask-history';
+const DB_NAME = 'cueforge-mask-history';
 const STORE_NAME = 'history';
 /** Only the most recent lineage is kept, matching the in-memory policy. */
 const RECORD_KEY = 'current';
@@ -60,7 +62,7 @@ let dbPromise: Promise<IDBDatabase> | null = null;
 
 function getDb(): Promise<IDBDatabase> {
   if (!dbPromise) {
-    dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+    dbPromise = legacyStorageMigrated.then(() => new Promise<IDBDatabase>((resolve, reject) => {
       const request = indexedDB.open(DB_NAME, 1);
       request.onupgradeneeded = () => {
         if (!request.result.objectStoreNames.contains(STORE_NAME)) {
@@ -69,7 +71,7 @@ function getDb(): Promise<IDBDatabase> {
       };
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
-    });
+    }));
   }
   return dbPromise;
 }
@@ -81,7 +83,14 @@ function idbRun<T>(
   return getDb().then((db) => new Promise<T>((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, mode);
     const request = run(tx.objectStore(STORE_NAME));
-    request.onsuccess = () => resolve(request.result as T);
+    // A write is only durable once the transaction commits; request success
+    // can still be followed by an abort (quota).
+    if (mode === 'readwrite') {
+      tx.oncomplete = () => resolve(request.result as T);
+      tx.onabort = () => reject(tx.error ?? request.error);
+    } else {
+      request.onsuccess = () => resolve(request.result as T);
+    }
     request.onerror = () => reject(request.error);
   }));
 }
@@ -133,17 +142,18 @@ export interface PersistableHistory {
 /**
  * Encode and store a history. Safe to call without awaiting -- failures are
  * swallowed, because losing persisted undo is not worth interrupting a save
- * the user already completed.
+ * the user already completed. Resolves true only once the record is committed,
+ * so callers can tell whether the in-memory copy is still the only one.
  */
-export async function persistMaskHistory(history: PersistableHistory): Promise<void> {
-  if (!idbAvailable) return;
+export async function persistMaskHistory(history: PersistableHistory): Promise<boolean> {
+  if (!idbAvailable) return false;
   const token = ++writeToken;
   try {
     const entries = await Promise.all(history.entries.map(async (entry) => ({
       mask: await imageDataToBlob(entry.mask),
       paint: await imageDataToBlob(entry.paint),
     })));
-    if (token !== writeToken) return;
+    if (token !== writeToken || persistedWritesSuspended()) return false;
 
     const record: StoredRecord = {
       lineage: history.lineage,
@@ -155,8 +165,10 @@ export async function persistMaskHistory(history: PersistableHistory): Promise<v
       entries,
     };
     await idbRun('readwrite', (store) => store.put(record, RECORD_KEY));
+    return true;
   } catch {
     // Quota exceeded, private mode, a closed database — the editor still works.
+    return false;
   }
 }
 

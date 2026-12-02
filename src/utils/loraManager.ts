@@ -10,26 +10,35 @@ export interface LoraManagerEntry {
   [key: string]: unknown;
 }
 
-const LORA_LOADER_NODE_TYPES = new Set([
-  'Lora Loader (LoraManager)'
-]);
-const LORA_TEXT_LOADER_NODE_TYPES = new Set([
-  'LoRA Text Loader (LoraManager)'
-]);
-const LORA_CHAIN_PROVIDER_NODE_TYPES = new Set([
-  'Lora Stacker (LoraManager)',
-  'Lora Randomizer (LoraManager)',
-  'Lora Cycler (LoraManager)'
-]);
-const LORA_DIRECT_PROVIDER_NODE_TYPES = new Set([
-  'Lora Stacker (LoraManager)',
-  'Lora Randomizer (LoraManager)',
-  'Lora Cycler (LoraManager)',
-  'WanVideo Lora Select (LoraManager)'
-]);
-const LORA_CYCLER_NODE_TYPES = new Set([
-  'Lora Cycler (LoraManager)'
-]);
+type LoraManagerRole = 'loader' | 'text' | 'chain' | 'direct' | 'cycler';
+
+// Exact type names, plus the name fragments that pick up a "(LoraManager)" type
+// the pack ships later.
+const LORA_MANAGER_ROLES: Record<LoraManagerRole, { types: readonly string[]; hints: readonly string[] }> = {
+  loader: { types: ['Lora Loader (LoraManager)'], hints: ['lora loader'] },
+  text: { types: ['LoRA Text Loader (LoraManager)'], hints: ['lora text loader'] },
+  chain: {
+    types: ['Lora Stacker (LoraManager)', 'Lora Randomizer (LoraManager)', 'Lora Cycler (LoraManager)'],
+    hints: ['lora stacker', 'lora randomizer', 'lora cycler'],
+  },
+  direct: {
+    types: [
+      'Lora Stacker (LoraManager)',
+      'Lora Randomizer (LoraManager)',
+      'Lora Cycler (LoraManager)',
+      'WanVideo Lora Select (LoraManager)',
+    ],
+    hints: ['lora stacker', 'lora randomizer', 'lora cycler', 'wanvideo lora select'],
+  },
+  cycler: { types: ['Lora Cycler (LoraManager)'], hints: ['lora cycler'] },
+};
+
+function hasLoraManagerRole(nodeType: string, role: LoraManagerRole): boolean {
+  const { types, hints } = LORA_MANAGER_ROLES[role];
+  if (types.includes(nodeType)) return true;
+  const lowered = nodeType.toLowerCase();
+  return lowered.includes('(loramanager)') && hints.some((hint) => lowered.includes(hint));
+}
 
 const EPSILON = Number.EPSILON;
 
@@ -54,44 +63,11 @@ export function isPowerLoraLoaderNodeType(nodeType: string | undefined | null): 
   return nodeType === POWER_LORA_LOADER_NODE_TYPE;
 }
 
-export function isLoraLoaderNodeType(nodeType: string): boolean {
-  if (LORA_LOADER_NODE_TYPES.has(nodeType)) return true;
-  const lowered = nodeType.toLowerCase();
-  return lowered.includes('(loramanager)') && lowered.includes('lora loader');
-}
-
-export function isLoraTextLoaderNodeType(nodeType: string): boolean {
-  if (LORA_TEXT_LOADER_NODE_TYPES.has(nodeType)) return true;
-  const lowered = nodeType.toLowerCase();
-  return lowered.includes('(loramanager)') && lowered.includes('lora text loader');
-}
-
-export function isLoraChainProviderNodeType(nodeType: string): boolean {
-  if (LORA_CHAIN_PROVIDER_NODE_TYPES.has(nodeType)) return true;
-  const lowered = nodeType.toLowerCase();
-  return lowered.includes('(loramanager)') && (
-    lowered.includes('lora stacker') ||
-    lowered.includes('lora randomizer') ||
-    lowered.includes('lora cycler')
-  );
-}
-
-export function isLoraDirectProviderNodeType(nodeType: string): boolean {
-  if (LORA_DIRECT_PROVIDER_NODE_TYPES.has(nodeType)) return true;
-  const lowered = nodeType.toLowerCase();
-  return lowered.includes('(loramanager)') && (
-    lowered.includes('lora stacker') ||
-    lowered.includes('lora randomizer') ||
-    lowered.includes('lora cycler') ||
-    lowered.includes('wanvideo lora select')
-  );
-}
-
-export function isLoraCyclerNodeType(nodeType: string): boolean {
-  if (LORA_CYCLER_NODE_TYPES.has(nodeType)) return true;
-  const lowered = nodeType.toLowerCase();
-  return lowered.includes('(loramanager)') && lowered.includes('lora cycler');
-}
+export const isLoraLoaderNodeType = (nodeType: string): boolean => hasLoraManagerRole(nodeType, 'loader');
+export const isLoraTextLoaderNodeType = (nodeType: string): boolean => hasLoraManagerRole(nodeType, 'text');
+export const isLoraChainProviderNodeType = (nodeType: string): boolean => hasLoraManagerRole(nodeType, 'chain');
+export const isLoraDirectProviderNodeType = (nodeType: string): boolean => hasLoraManagerRole(nodeType, 'direct');
+export const isLoraCyclerNodeType = (nodeType: string): boolean => hasLoraManagerRole(nodeType, 'cycler');
 
 export function normalizeLoraManagerName(name: string): string {
   const normalized = name.replace(/\\/g, '/').trim();
@@ -232,134 +208,4 @@ export function mergeLoras(
   }
 
   return result;
-}
-
-function normalizeStrengthValue(value: unknown): string {
-  const numeric = Number(value);
-  if (!Number.isFinite(numeric)) {
-    return (1).toFixed(2);
-  }
-  return numeric.toFixed(2);
-}
-
-function shouldIncludeClipStrength(
-  lora: LoraManagerEntry | undefined,
-  hadClipFromText: unknown
-): boolean {
-  const clip = lora?.clipStrength;
-  const strength = lora?.strength;
-
-  if (clip === undefined || clip === null) {
-    return Boolean(hadClipFromText);
-  }
-
-  const clipValue = Number(clip);
-  const strengthValue = Number(strength);
-
-  if (!Number.isFinite(clipValue) || !Number.isFinite(strengthValue)) {
-    return Boolean(hadClipFromText);
-  }
-
-  if (Math.abs(clipValue - strengthValue) > EPSILON) {
-    return true;
-  }
-
-  return Boolean(lora?.expanded || hadClipFromText);
-}
-
-function cleanupLoraSyntax(text: string): string {
-  if (!text) {
-    return '';
-  }
-
-  let cleaned = text
-    .replace(/\s+/g, ' ')
-    .replace(/,\s*,+/g, ',')
-    .replace(/\s*,\s*/g, ',')
-    .trim();
-
-  if (cleaned === ',') {
-    return '';
-  }
-
-  cleaned = cleaned.replace(/(^,)|(,$)/g, '');
-  cleaned = cleaned.replace(/,\s*/g, ', ');
-
-  return cleaned.trim();
-}
-
-export function applyLoraValuesToText(
-  originalText: string,
-  loras: LoraManagerEntry[]
-): string {
-  const baseText = typeof originalText === 'string' ? originalText : '';
-  const loraArray = Array.isArray(loras) ? loras : [];
-  const loraMap = new Map<string, LoraManagerEntry>();
-
-  loraArray.forEach((lora) => {
-    if (!lora || !lora.name) return;
-    const name = normalizeLoraManagerName(lora.name);
-    if (!name) return;
-    loraMap.set(name, normalizeLoraEntry({ ...lora, name }));
-  });
-
-  LORA_PATTERN.lastIndex = 0;
-  const retainedNames = new Set<string>();
-
-  const updated = baseText.replace(
-    LORA_PATTERN,
-    (_match, rawName, strength, clipStrength) => {
-      const name = normalizeLoraManagerName(rawName);
-      const lora = loraMap.get(name);
-      if (!lora) {
-        return '';
-      }
-
-      retainedNames.add(name);
-
-      const formattedStrength = normalizeStrengthValue(
-        lora.strength ?? strength
-      );
-      const formattedClip = normalizeStrengthValue(
-        lora.clipStrength ?? lora.strength ?? clipStrength
-      );
-
-      const includeClip = shouldIncludeClipStrength(lora, clipStrength);
-
-      if (includeClip) {
-        return `<lora:${name}:${formattedStrength}:${formattedClip}>`;
-      }
-
-      return `<lora:${name}:${formattedStrength}>`;
-    }
-  );
-
-  const cleaned = cleanupLoraSyntax(updated);
-
-  if (loraMap.size === retainedNames.size) {
-    return cleaned;
-  }
-
-  const missingEntries: string[] = [];
-  loraMap.forEach((lora, name) => {
-    if (retainedNames.has(name)) return;
-    const formattedStrength = normalizeStrengthValue(lora.strength);
-    const formattedClip = normalizeStrengthValue(
-      lora.clipStrength ?? lora.strength
-    );
-    const includeClip = shouldIncludeClipStrength(lora, null);
-
-    const syntax = includeClip
-      ? `<lora:${name}:${formattedStrength}:${formattedClip}>`
-      : `<lora:${name}:${formattedStrength}>`;
-
-    missingEntries.push(syntax);
-  });
-
-  if (missingEntries.length === 0) {
-    return cleaned;
-  }
-
-  const separator = cleaned ? ' ' : '';
-  return `${cleaned}${separator}${missingEntries.join(' ')}`.trim();
 }

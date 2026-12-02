@@ -1,6 +1,16 @@
-import type { Workflow, WorkflowNode } from '@/api/types';
+import type { NodeTypes, Workflow, WorkflowLink, WorkflowNode, WorkflowSubgraphLink } from '@/api/types';
+import { getLinkId, getLinkOriginId } from '@/utils/canonicalWorkflowOps';
 import { collectAllWorkflowNodes } from '@/utils/workflowNodes';
-import { getWidgetValue, getWorkflowWidgetIndexMap } from './widgetSlots';
+import { getActiveNodeInputDefinitions } from './dynamicComboRebuild';
+import { getNodeWidgetIndexMap, getPrimitiveInlineValue, getWidgetValue, getWorkflowWidgetIndexMap, isRecord } from './widgetSlots';
+
+/** What a run sends, which stock's live widgets already hold. */
+export interface ReplacementContext {
+  nodeTypes?: NodeTypes;
+  seedOverrides?: Record<number, number>;
+  /** The seeds a run resolved, keyed "nodeId" at the root and "subgraphId:nodeId" inside a definition. */
+  scopedSeedOverrides?: Record<string, number>;
+}
 
 const DATE_PARTS = {
   d: (date: Date) => date.getDate(),
@@ -35,17 +45,43 @@ function resolveReplacementWidgetValue(
   workflow: Workflow,
   node: WorkflowNode,
   widgetName: string,
+  context?: ReplacementContext,
 ): unknown {
+  // A PrimitiveNode has already written its value into the widget it feeds.
+  // Link ids are per graph: look the link up where the node lives.
+  const fedLink = node.inputs?.find((input) => input.widget?.name === widgetName && input.link != null)?.link;
+  const scope = workflow.nodes.includes(node)
+    ? workflow
+    : workflow.definitions?.subgraphs?.find((subgraph) => subgraph.nodes?.includes(node));
+  const scopeLinks: Array<WorkflowLink | WorkflowSubgraphLink> = scope?.links ?? [];
+  const link = fedLink == null ? undefined : scopeLinks.find((candidate) => getLinkId(candidate) === fedLink);
+  const feeder = link === undefined ? undefined : scope?.nodes?.find((candidate) => candidate.id === getLinkOriginId(link));
+  if (feeder?.type === 'PrimitiveNode') {
+    const value = getPrimitiveInlineValue(feeder);
+    if (value !== undefined) return value;
+  }
+  if (widgetName === 'seed' || widgetName === 'noise_seed') {
+    const scoped = context?.scopedSeedOverrides?.[scope === workflow ? String(node.id) : `${(scope as { id?: string } | undefined)?.id}:${node.id}`];
+    if (scoped !== undefined) return scoped;
+    if (context?.seedOverrides?.[node.id] !== undefined) return context.seedOverrides[node.id];
+  }
+
   const widgetIndexMap = getWorkflowWidgetIndexMap(workflow, node.id);
   const mappedIndex = widgetIndexMap?.[widgetName];
   if (mappedIndex !== undefined) {
     return getWidgetValue(node, widgetName, mappedIndex);
   }
+  if (isRecord(node.widgets_values)) return getWidgetValue(node, widgetName, undefined);
 
-  return getWidgetValue(node, widgetName, undefined);
+  // A stock-saved node: find the widget's slot from its schema.
+  const typeDef = context?.nodeTypes?.[node.type];
+  if (!typeDef) return undefined;
+  const definition = getActiveNodeInputDefinitions(typeDef, node, getNodeWidgetIndexMap(workflow, node))
+    .find((entry) => entry.qualifiedName === widgetName && entry.widgetIndex !== null);
+  return definition?.value;
 }
 
-function applyTextReplacements(workflow: Workflow, value: string): string {
+export function applyTextReplacements(workflow: Workflow, value: string, context?: ReplacementContext): string {
   const allNodes = collectAllWorkflowNodes(workflow);
 
   return value.replace(/%([^%]+)%/g, (match, text: string) => {
@@ -78,7 +114,7 @@ function applyTextReplacements(workflow: Workflow, value: string): string {
     }
 
     const node = nodes[0];
-    const widgetValue = resolveReplacementWidgetValue(workflow, node, split[1]);
+    const widgetValue = resolveReplacementWidgetValue(workflow, node, split[1], context);
     if (widgetValue === undefined) {
       console.warn(
         "[workflowInputs] Unable to find widget",
@@ -94,13 +130,51 @@ function applyTextReplacements(workflow: Workflow, value: string): string {
   });
 }
 
+// The nodes whose filename_prefix serializeValue applies the replacements:
+// stock's Comfy.SaveImageExtraOutput list, then VideoHelperSuite's
+// addDateFormatting, KJNodes' jsnodes.js and FeiHou's
+// video_combine_v2.js. Any other node gets the raw text (and may
+// resolve the tokens itself).
+const SAVE_NODE_TYPES = new Set([
+  "SaveImage",
+  "SaveImageAdvanced",
+  "SaveSVGNode",
+  "SaveVideo",
+  "SaveAnimatedWEBP",
+  "SaveWEBM",
+  "SaveAudio",
+  "SaveAudioMP3",
+  "SaveAudioOpus",
+  "SaveAudioAdvanced",
+  "SaveGLB",
+  "Save3DAdvanced",
+  "SaveGaussianSplat",
+  "SavePointCloud",
+  "SaveAnimatedPNG",
+  "CLIPSave",
+  "VAESave",
+  "ModelSave",
+  "LoraSave",
+  "SaveLatent",
+  "VHS_VideoCombine",
+  "SaveImageKJ",
+  "SaveImageWithAlpha",
+  "SaveStringKJ",
+  "DecodeAndSaveVideo",
+  "ModelSaveKJ",
+  "LoraExtractKJ",
+  "VideoCombineV2",
+]);
+
 export function finalizeInputValue(
   workflow: Workflow,
+  classType: string,
   inputName: string,
   value: unknown,
+  context?: ReplacementContext,
 ): unknown {
-  if (inputName === "filename_prefix" && typeof value === "string") {
-    return applyTextReplacements(workflow, value);
+  if (inputName === "filename_prefix" && typeof value === "string" && SAVE_NODE_TYPES.has(classType)) {
+    return applyTextReplacements(workflow, value, context);
   }
   return value;
 }

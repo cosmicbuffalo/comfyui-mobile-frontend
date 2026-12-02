@@ -1,5 +1,5 @@
 import type { Workflow, WorkflowNode } from "@/api/types";
-import { getSetGetName, isGetNode, isSetNode } from "@/utils/setGetNodes";
+import { relayFamiliesMatch, getSetGetName, isGetNode, isSetNode } from "@/utils/setGetNodes";
 
 // The output-slot label of whatever feeds a SetNode's single input (the value it
 // stores) — following the link to the source node's output name.
@@ -41,7 +41,7 @@ export function resolveSetGetConnectionLabel(
     // outgoing side names the underlying value (its Set's source).
     if (direction === "input") return name;
     const setNode = workflow.nodes.find(
-      (n) => isSetNode(n) && getSetGetName(n) === name,
+      (n) => isSetNode(n) && relayFamiliesMatch(n, node) && getSetGetName(n) === name,
     );
     return upstreamSourceLabel(workflow, setNode) ?? fallback;
   }

@@ -3,6 +3,7 @@ import {
   MOBILE_INSTANCE_NUMBER_PROPERTY,
   getInstanceNumber,
   getMobileDefMeta,
+  findSubgraph,
 } from '@/utils/canonicalWorkflowOps';
 import { collectSubgraphInstances } from '@/utils/boundarySlotLabels';
 
@@ -45,7 +46,7 @@ export function numberSubgraphInstances(
     assigned.set(node.id, cursor);
   }
 
-  const def = workflow.definitions?.subgraphs?.find((sg) => sg.id === subgraphId);
+  const def = findSubgraph(workflow, subgraphId);
   const highest = taken.size > 0 ? Math.max(...taken) : 0;
   // The stored counter wins when it is ahead: an instance can be deleted, and
   // reusing its number would make two different things share a name over time.

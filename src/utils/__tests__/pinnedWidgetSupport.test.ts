@@ -14,4 +14,9 @@ describe('supportsPinnedWidgetEditor', () => {
   it('does not offer a pin for a custom control with no shared editor', () => {
     expect(supportsPinnedWidgetEditor('CUSTOM_COLOR', { default: '#ffffff' })).toBe(false);
   });
+
+  it('does not offer a pin for an INT drawn as a colour picker', () => {
+    expect(supportsPinnedWidgetEditor('INT', { display: 'color', min: 0, max: 0xffffff })).toBe(false);
+    expect(supportsPinnedWidgetEditor('INT', { min: 0, max: 10 })).toBe(true);
+  });
 });

@@ -1,3 +1,4 @@
+import { getWorkflowForPersistence } from '@/utils/workflowPersistence';
 import { describe, expect, it } from 'vitest';
 import type { Workflow, WorkflowNode } from '@/api/types';
 import { getInstanceNumber, getMobileDefMeta } from '../canonicalWorkflowOps';
@@ -187,6 +188,17 @@ describe('createSubgraphFromSelection', () => {
     expect(widget.name).toBe('steps');
     expect(widget.connected).toBe(true);
     expect(widget.value).toBe(7);
+  });
+
+  it('saves a node-id counter that covers the new placeholder', () => {
+    const result = select(makeWorkflow(), [2, 3]);
+    const saved = getWorkflowForPersistence(result.workflow)!;
+    const ids = [
+      ...saved.nodes.map((entry) => entry.id),
+      ...(saved.definitions?.subgraphs ?? []).flatMap((definition) => (definition.nodes ?? []).map((entry) => entry.id)),
+    ];
+    expect(ids).toContain(result.placeholderNodeId);
+    expect(saved.last_node_id).toBe(Math.max(...ids));
   });
 
   it('refuses an empty selection', () => {
