@@ -1,6 +1,7 @@
 import { Children, cloneElement, isValidElement, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { components, type MenuListProps, type OptionProps } from 'react-select';
 import type { ComboSelectOption } from './ModelComboOption';
+import { stickyOcclusion, visibleBottomInList, visibleTopInList } from './stickyOcclusion';
 
 const WINDOW_THRESHOLD = 100;
 const OVERSCAN = 5;
@@ -10,9 +11,92 @@ export function WindowedComboMenuList(props: MenuListProps<ComboSelectOption, bo
   const children = Children.toArray(props.children);
   const options = children.filter((child) => isValidElement<OptionProps<ComboSelectOption, boolean>>(child) && child.props.data);
   if (options.length <= WINDOW_THRESHOLD || options.length !== children.length) {
-    return <components.MenuList {...props} />;
+    return <PlainRows {...props} />;
   }
   return <WindowedRows {...props} rows={options as React.ReactElement<OptionProps<ComboSelectOption, boolean>>[]} />;
+}
+
+function assignRef<T>(ref: React.Ref<T> | undefined, value: T | null) {
+  if (typeof ref === 'function') ref(value);
+  else if (ref) (ref as React.MutableRefObject<T | null>).current = value;
+}
+
+/** Scroll `row` into the part of `scroll` not covered by the pinned controls. */
+function bringRowIntoView(scroll: HTMLElement, list: HTMLElement, row: HTMLElement) {
+  const top = row.getBoundingClientRect().top - list.getBoundingClientRect().top;
+  const bottom = top + row.getBoundingClientRect().height;
+  const visibleTop = visibleTopInList(scroll, list);
+  const visibleBottom = visibleBottomInList(scroll, list);
+  if (top < visibleTop) scroll.scrollTop += top - visibleTop;
+  else if (bottom > visibleBottom) scroll.scrollTop += bottom - visibleBottom;
+}
+
+/**
+ * Short lists render every row. In the full-screen picker the modal scrolls
+ * rather than the list, so react-select can't bring the selected row into view
+ * itself; do it once on open, clear of the search pinned at the bottom, and
+ * again for each row the arrow keys move to.
+ */
+function PlainRows({ innerRef, ...props }: MenuListProps<ComboSelectOption, boolean>) {
+  const root = useRef<HTMLDivElement | null>(null);
+  // Arrow keys move react-select's focus, which must stay in sight; a pointer
+  // moving the focus is already looking at the row it hovers.
+  const keepFocusVisible = useRef(false);
+  const prefix = props.selectProps.classNamePrefix ?? 'react-select';
+
+  const externalScroller = () => {
+    const list = root.current;
+    if (!list || getComputedStyle(list).overflowY !== 'visible') return null;
+    const scroll = list.closest<HTMLElement>('.scroll-container');
+    return scroll ? { list, scroll } : null;
+  };
+
+  useLayoutEffect(() => {
+    const found = externalScroller();
+    if (!found) return;
+    const { list, scroll } = found;
+    // After react-select focuses its search input, like the windowed list.
+    // react-select leaves aria-selected off on Apple devices, so find the
+    // selected row by its class.
+    const frame = requestAnimationFrame(() => {
+      const selected = list.querySelector<HTMLElement>(`.${prefix}__option--is-selected`);
+      if (selected) bringRowIntoView(scroll, list, selected);
+    });
+    const onKeyDown = () => { keepFocusVisible.current = true; };
+    const release = () => { keepFocusVisible.current = false; };
+    const onPointerMove = (event: PointerEvent) => { if (event.movementX || event.movementY) release(); };
+    document.addEventListener('keydown', onKeyDown, true);
+    scroll.addEventListener('wheel', release, { passive: true });
+    scroll.addEventListener('touchmove', release, { passive: true });
+    scroll.addEventListener('pointerdown', release, { passive: true });
+    scroll.addEventListener('pointermove', onPointerMove, { passive: true });
+    return () => {
+      cancelAnimationFrame(frame);
+      document.removeEventListener('keydown', onKeyDown, true);
+      scroll.removeEventListener('wheel', release);
+      scroll.removeEventListener('touchmove', release);
+      scroll.removeEventListener('pointerdown', release);
+      scroll.removeEventListener('pointermove', onPointerMove);
+    };
+    // Once per open; the prefix is fixed for a given picker.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!keepFocusVisible.current) return;
+    const found = externalScroller();
+    if (!found) return;
+    const focused = found.list.querySelector<HTMLElement>(`.${prefix}__option--is-focused`);
+    if (focused) bringRowIntoView(found.scroll, found.list, focused);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.focusedOption]);
+
+  return (
+    <components.MenuList {...props} innerRef={(element) => {
+      root.current = element;
+      assignRef(innerRef, element);
+    }} />
+  );
 }
 
 function WindowedRows({ rows, ...props }: MenuListProps<ComboSelectOption, boolean> & {
@@ -95,7 +179,11 @@ function WindowedRows({ rows, ...props }: MenuListProps<ComboSelectOption, boole
     // row. Native focus scrolling would otherwise undo our initial position.
     const initialFrame = requestAnimationFrame(() => {
       if (initialTop > 0) {
-        const top = scroll === list ? scroll.scrollTop : Math.max(0, scroll.getBoundingClientRect().top - list.getBoundingClientRect().top);
+        // Land the selected row just below anything pinned over the top of
+        // the scroller; with nothing pinned this is the old placement.
+        const top = stickyOcclusion(scroll, list) > 0
+          ? visibleTopInList(scroll, list)
+          : scroll === list ? scroll.scrollTop : Math.max(0, scroll.getBoundingClientRect().top - list.getBoundingClientRect().top);
         scroll.scrollTop += initialTop - top;
       }
       measure();
@@ -156,12 +244,17 @@ function WindowedRows({ rows, ...props }: MenuListProps<ComboSelectOption, boole
     if (!focusChanged && previous.height === height && previous.revision === revision && previous.top === top) return;
     lastFocus.current = { value, input, options: props.options, height, revision, top };
     if (!keepFocusVisible.current) return;
-    let target = top;
+    // A row hidden under the pinned search control and selectors (pinned to
+    // the bottom of the scroller, or the top) is not in view.
+    const visibleTop = Math.max(top, visibleTopInList(scroll, list));
+    const visibleBottom = Math.min(top + height, visibleBottomInList(scroll, list));
+    let shift = 0;
     if (focused >= 0) {
-      if (offsets[focused] < top) target = offsets[focused];
-      else if (offsets[focused + 1] > top + height) target = offsets[focused + 1] - height;
-    } else if (top > total) target = 0;
-    if (target !== top) {
+      if (offsets[focused] < visibleTop) shift = offsets[focused] - visibleTop;
+      else if (offsets[focused + 1] > visibleBottom) shift = offsets[focused + 1] - visibleBottom;
+    } else if (top > total) shift = -top;
+    if (shift !== 0) {
+      const target = Math.max(0, top + shift);
       scroll.scrollTop += target - top;
       setViewport({ top: target, height });
       lastFocus.current.top = target;

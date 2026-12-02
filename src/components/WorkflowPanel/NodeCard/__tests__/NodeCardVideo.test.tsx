@@ -1,7 +1,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Workflow, WorkflowNode } from '@/api/types';
+import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
 import { NodeCard } from '@/components/WorkflowPanel/NodeCard';
 import { useWorkflowStore } from '@/hooks/useWorkflow';
 import { useGenerationSettingsStore } from '@/hooks/useGenerationSettings';
@@ -9,6 +9,7 @@ import { useWorkflowErrorsStore } from '@/hooks/useWorkflowErrors';
 import { useQueueStore } from '@/hooks/useQueue';
 import { useBookmarksStore } from '@/hooks/useBookmarks';
 import { useWorkflowSelectionStore } from '@/hooks/useWorkflowSelection';
+import { buildWorkflowPromptInputs } from '@/utils/workflowInputs';
 import { makeLocationPointer } from '@/utils/mobileLayout';
 
 function makeNode(): WorkflowNode {
@@ -247,76 +248,28 @@ describe('NodeCard emitted video output', () => {
     expect(container.textContent).toContain('audio');
   });
 
-  it('persists Deno compare preview controls into the workflow widgets', async () => {
-    node = {
-      ...node,
-      type: 'DenoVideoCompare',
-      widgets_values: ['Slider', 0.4, 'B', false, 4, false],
-    };
-    const frames = (side: 'a' | 'b') => Array.from({ length: 4 }, (_, index) => ({
-      filename: `${side}_${String(index).padStart(6, '0')}.webp`,
-      subfolder: 'deno_vcmp_store',
-      type: 'temp',
-    }));
-    const current = useWorkflowStore.getState().workflow!;
-    useWorkflowStore.setState({
-      workflow: { ...current, nodes: [node] },
-      nodeTypes: {
-        ...useWorkflowStore.getState().nodeTypes,
-        DenoVideoCompare: {
-          input: {
-            required: {
-              mode: [['Slider', 'Side by Side', 'Difference', 'Toggle'], { default: 'Slider' }],
-              split_position: ['FLOAT', { default: 0.5 }],
-              toggle_image: [['A', 'B'], { default: 'B' }],
-              swap: ['BOOLEAN', { default: false }],
-              fps: ['FLOAT', { default: 24 }],
-              burn_labels: ['BOOLEAN', { default: false }],
-            },
-          },
-          input_order: {
-            required: ['mode', 'split_position', 'toggle_image', 'swap', 'fps', 'burn_labels'],
-          },
-          output: ['IMAGE'], output_node: true,
-          name: 'DenoVideoCompare', display_name: '(Deno) Video Compare',
-          description: '', python_module: 'comfyui_deno_custom_nodes', category: 'Deno',
-        },
-      },
-      nodeComparerOutputs: {
-        '91': {
-          a: frames('a'),
-          b: frames('b'),
-          video: {
-            mode: 'Slider', splitPosition: 0.4, toggleImage: 'B', swapped: false,
-            fps: 4, sourceFps: 4, duration: 1, frameCount: 4,
-            subfolder: 'deno_vcmp_store', haveA: true, haveB: true,
-            aSourceWidth: 640, aSourceHeight: 360, aSourceCount: 4,
-            bSourceWidth: 640, bSourceHeight: 360, bSourceCount: 4,
-            audioA: null, audioB: null,
+  it('queues a Deno compare node whose panel saved an extra DOM widget value', () => {
+    const nodeTypes = {
+      DenoVideoCompare: {
+        input: {
+          required: {
+            mode: [['Slider', 'Side by Side', 'Difference', 'Toggle'], { default: 'Slider' }],
+            split_position: ['FLOAT', { default: 0.5 }],
+            toggle_image: [['A', 'B'], { default: 'B' }],
+            swap: ['BOOLEAN', { default: false }],
+            fps: ['FLOAT', { default: 24 }],
+            burn_labels: ['BOOLEAN', { default: false }],
           },
         },
+        input_order: { required: ['mode', 'split_position', 'toggle_image', 'swap', 'fps', 'burn_labels'] },
+        output: ['IMAGE'], output_node: true,
+        name: 'DenoVideoCompare', display_name: '(Deno) Video Compare',
+        description: '', python_module: 'comfyui_deno_custom_nodes', category: 'Deno',
       },
-      nodeOutputs: {},
-    });
-    await act(async () => root.render(<NodeCard node={node} />));
-
-    const compare = container.querySelector('[data-deno-video-compare]')!;
-    const compareButtons = Array.from(compare.querySelectorAll('button'));
-    const split = compare.querySelector<HTMLInputElement>('input[aria-label="Comparison split"]')!;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(split, '73');
-      split.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    await act(async () => compareButtons.find((button) => button.textContent === 'Difference')!.click());
-    await act(async () => compareButtons.find((button) => button.textContent === 'Swap A/B')!.click());
-    await act(async () => compareButtons.find((button) => button.textContent === 'Toggle')!.click());
-    await act(async () => (
-      compare.querySelector('button[aria-label^="Showing video"]') as HTMLButtonElement
-    ).click());
-
-    expect(useWorkflowStore.getState().workflow?.nodes[0].widgets_values).toEqual([
-      'Toggle', 0.73, 'A', true, 4, false,
-    ]);
+    } as unknown as NodeTypes;
+    const compare = { ...node, type: 'DenoVideoCompare', widgets_values: ['Toggle', 0.73, 'A', true, 4, false, ''] };
+    const workflow = { ...useWorkflowStore.getState().workflow!, nodes: [compare] } as Workflow;
+    expect(buildWorkflowPromptInputs(workflow, nodeTypes, compare, 'DenoVideoCompare', new Set([91]), null)).toEqual({ mode: 'Toggle', split_position: 0.73, toggle_image: 'A', swap: true, fps: 4, burn_labels: false });
   });
 
   it('shows core Compare Images results in the A/B comparer, without a compare_view row', async () => {

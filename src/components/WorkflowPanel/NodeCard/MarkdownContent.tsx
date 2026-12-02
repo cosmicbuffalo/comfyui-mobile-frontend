@@ -1,7 +1,11 @@
 import { useMemo, type ReactNode } from 'react';
 import { parseMarkdown, type MdBlock, type MdInline } from '../../../utils/markdown';
 
-function renderInline(nodes: MdInline[], keyPrefix: string): ReactNode[] {
+function isLocalImage(src: string): boolean {
+  try { return new URL(src, window.location.href).origin === window.location.origin; } catch { return false; }
+}
+
+function renderInline(nodes: MdInline[], keyPrefix: string, localImagesOnly = false): ReactNode[] {
   return nodes.map((node, index) => {
     const key = `${keyPrefix}-${index}`;
     switch (node.type) {
@@ -12,15 +16,15 @@ function renderInline(nodes: MdInline[], keyPrefix: string): ReactNode[] {
       case 'strong':
         return (
           <strong key={key} className="font-semibold text-slate-100">
-            {renderInline(node.children, key)}
+            {renderInline(node.children, key, localImagesOnly)}
           </strong>
         );
       case 'em':
-        return <em key={key}>{renderInline(node.children, key)}</em>;
+        return <em key={key}>{renderInline(node.children, key, localImagesOnly)}</em>;
       case 'del':
         return (
           <del key={key} className="opacity-70">
-            {renderInline(node.children, key)}
+            {renderInline(node.children, key, localImagesOnly)}
           </del>
         );
       case 'codeSpan':
@@ -38,10 +42,11 @@ function renderInline(nodes: MdInline[], keyPrefix: string): ReactNode[] {
             rel="noreferrer"
             className="text-cyan-300 underline break-all"
           >
-            {renderInline(node.children, key)}
+            {renderInline(node.children, key, localImagesOnly)}
           </a>
         );
       case 'image':
+        if (localImagesOnly && !isLocalImage(node.src)) return <span key={key}>{node.alt}</span>;
         return (
           <img
             key={key}
@@ -64,7 +69,7 @@ const HEADING_CLASSES: Record<number, string> = {
   6: 'text-xs font-semibold mt-2 mb-1 first:mt-0 uppercase tracking-wide text-slate-400',
 };
 
-function renderBlocks(blocks: MdBlock[], keyPrefix: string): ReactNode[] {
+function renderBlocks(blocks: MdBlock[], keyPrefix: string, localImagesOnly = false): ReactNode[] {
   return blocks.map((block, index) => {
     const key = `${keyPrefix}-${index}`;
     switch (block.type) {
@@ -72,14 +77,14 @@ function renderBlocks(blocks: MdBlock[], keyPrefix: string): ReactNode[] {
         const Tag = `h${Math.min(6, block.level)}` as 'h1';
         return (
           <Tag key={key} className={`md-heading ${HEADING_CLASSES[block.level] ?? HEADING_CLASSES[6]}`}>
-            {renderInline(block.children, key)}
+            {renderInline(block.children, key, localImagesOnly)}
           </Tag>
         );
       }
       case 'paragraph':
         return (
           <p key={key} className="md-paragraph my-2 first:mt-0 last:mb-0 break-words">
-            {renderInline(block.children, key)}
+            {renderInline(block.children, key, localImagesOnly)}
           </p>
         );
       case 'codeBlock':
@@ -93,7 +98,7 @@ function renderBlocks(blocks: MdBlock[], keyPrefix: string): ReactNode[] {
       case 'blockquote':
         return (
           <blockquote key={key} className="md-quote">
-            {renderBlocks(block.children, key)}
+            {renderBlocks(block.children, key, localImagesOnly)}
           </blockquote>
         );
       case 'list': {
@@ -111,8 +116,8 @@ function renderBlocks(blocks: MdBlock[], keyPrefix: string): ReactNode[] {
               return (
                 <li key={itemKey} className="md-list-item">
                   {tight && item[0].type === 'paragraph'
-                    ? renderInline(item[0].children, itemKey)
-                    : renderBlocks(item, itemKey)}
+                    ? renderInline(item[0].children, itemKey, localImagesOnly)
+                    : renderBlocks(item, itemKey, localImagesOnly)}
                 </li>
               );
             })}
@@ -127,7 +132,7 @@ function renderBlocks(blocks: MdBlock[], keyPrefix: string): ReactNode[] {
                 <tr>
                   {block.header.map((cell, cellIndex) => (
                     <th key={`${key}-h${cellIndex}`} style={{ textAlign: block.align[cellIndex] ?? undefined }}>
-                      {renderInline(cell, `${key}-h${cellIndex}`)}
+                      {renderInline(cell, `${key}-h${cellIndex}`, localImagesOnly)}
                     </th>
                   ))}
                 </tr>
@@ -140,7 +145,7 @@ function renderBlocks(blocks: MdBlock[], keyPrefix: string): ReactNode[] {
                         key={`${key}-r${rowIndex}c${cellIndex}`}
                         style={{ textAlign: block.align[cellIndex] ?? undefined }}
                       >
-                        {renderInline(cell, `${key}-r${rowIndex}c${cellIndex}`)}
+                        {renderInline(cell, `${key}-r${rowIndex}c${cellIndex}`, localImagesOnly)}
                       </td>
                     ))}
                   </tr>
@@ -155,10 +160,11 @@ function renderBlocks(blocks: MdBlock[], keyPrefix: string): ReactNode[] {
 
 interface MarkdownContentProps {
   text: string;
+  localImagesOnly?: boolean;
 }
 
 /** Renders MarkdownNote bodies as formatted content instead of raw syntax. */
-export function MarkdownContent({ text }: MarkdownContentProps) {
+export function MarkdownContent({ text, localImagesOnly = false }: MarkdownContentProps) {
   const blocks = useMemo(() => parseMarkdown(text), [text]);
-  return <div className="md-content">{renderBlocks(blocks, 'md')}</div>;
+  return <div className="md-content">{renderBlocks(blocks, 'md', localImagesOnly)}</div>;
 }

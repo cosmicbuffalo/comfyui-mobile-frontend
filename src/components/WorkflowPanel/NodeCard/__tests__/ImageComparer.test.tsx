@@ -1,0 +1,70 @@
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
+import { useWorkflowStore } from '@/hooks/useWorkflow';
+import { buildWorkflowPromptInputs } from '@/utils/workflowInputs';
+import { NodeCardImageComparer } from '../ImageComparer';
+
+let host: HTMLDivElement, root: Root;
+const images = (side: string) => [0, 1].map(i => ({ filename: `${side}${i}.png`, subfolder: 'compare', type: 'temp' }));
+const viewer = vi.fn();
+const render = (a = images('a'), b = images('b'), show = true) => root.render(<NodeCardImageComparer show={show} aImages={a} bImages={b} displayName="Preview" onOpenViewer={viewer} />);
+beforeEach(() => {
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host); viewer.mockClear();
+  vi.stubGlobal('fetch', vi.fn());
+});
+afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); useWorkflowStore.setState({ workflow: null, nodeTypes: null }); });
+
+it('captures only the handle, clamps the divider and handle, preserves the node and opens the selected batch', async () => {
+  const node: WorkflowNode = { id: 1, itemKey: 'root/node:1', type: 'Image Comparer (rgthree)', pos: [0, 0], size: [300, 300], flags: {}, order: 0, mode: 0, inputs: [], outputs: [], properties: { retained: true }, widgets_values: [{ images: [] }] };
+  const types = { [node.type]: { name: node.type, input: { required: {} }, output: [] } } as unknown as NodeTypes;
+  useWorkflowStore.setState({ workflow: { nodes: [node], links: [], groups: [], config: {}, version: 0.4 } as unknown as Workflow, nodeTypes: types });
+  const before = JSON.stringify(useWorkflowStore.getState().workflow);
+  await act(async () => render());
+  const stage = host.querySelector<HTMLElement>('.image-comparer-stage')!;
+  const line = host.querySelector<HTMLElement>('.compare-divider')!;
+  const handle = host.querySelector<HTMLElement>('.compare-divider-handle')!;
+  stage.getBoundingClientRect = () => ({ left: 10, top: 20, width: 400, height: 200 }) as DOMRect;
+  let captured = false;
+  handle.setPointerCapture = vi.fn(() => { captured = true; }); handle.hasPointerCapture = vi.fn(() => captured);
+  const pointer = async (target: HTMLElement, type: string, x: number, y: number) => act(async () => target.dispatchEvent(new MouseEvent(type, { bubbles: true, clientX: x, clientY: y })));
+  await pointer(handle, 'pointermove', 410, 20);
+  expect(line.style.left).toBe('50%');
+  await pointer(handle, 'pointerdown', 410, 20);
+  expect(handle.setPointerCapture).toHaveBeenCalledOnce();
+  expect(line.style.left).toBe('50%');
+  await pointer(handle, 'pointermove', 310, 190);
+  expect(line.style.left).toBe('75%'); expect(handle.style.top).toBe('85%');
+  expect(host.querySelector<HTMLImageElement>('img[alt="Preview image A"]')!.style.clipPath).toBe('inset(0 25% 0 0)');
+  await pointer(handle, 'pointermove', 900, -100);
+  expect(line.style.left).toBe('100%'); expect(parseFloat(handle.style.top)).toBeCloseTo(14);
+  captured = false;
+  await pointer(handle, 'pointermove', 10, 220);
+  expect(line.style.left).toBe('100%');
+  await act(async () => handle.click()); expect(viewer).not.toHaveBeenCalled();
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Compare batch image 2"]')!.click());
+  expect(host.querySelector<HTMLImageElement>('img[alt="Preview image A"]')!.src).toContain('a1.png');
+  await act(async () => stage.click());
+  expect(viewer).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({ comparison: expect.objectContaining({ aSrc: expect.stringContaining('a1.png'), bSrc: expect.stringContaining('b1.png') }) })]), 1, false);
+  expect(JSON.stringify(useWorkflowStore.getState().workflow)).toBe(before);
+  const saved = JSON.parse(before) as Workflow;
+  expect(buildWorkflowPromptInputs(saved, types, saved.nodes[0], node.type, new Set([1]), null)).toEqual({});
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('keeps the handle centered for short images and preserves divider position across batch and visibility changes', async () => {
+  await act(async () => render());
+  const stage = host.querySelector<HTMLElement>('.image-comparer-stage')!;
+  stage.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 20 }) as DOMRect;
+  const handle = host.querySelector<HTMLElement>('.compare-divider-handle')!;
+  handle.hasPointerCapture = () => true;
+  await act(async () => handle.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: -10, clientY: 99 })));
+  expect(host.querySelector<HTMLElement>('.compare-divider')!.style.left).toBe('0%');
+  expect(handle.style.top).toBe('50%');
+  await act(async () => render(images('a'), images('b'), false)); expect(host.innerHTML).toBe('');
+  await act(async () => render()); expect(host.querySelector<HTMLElement>('.compare-divider')!.style.left).toBe('0%');
+  await act(async () => render(images('a'), []));
+  expect(host.querySelector('.image-comparer-fallback')).not.toBeNull(); expect(host.querySelector('.compare-divider')).toBeNull();
+  await act(async () => render([], [])); expect(host.innerHTML).toBe('');
+});

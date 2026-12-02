@@ -395,6 +395,25 @@ export class MaskCanvasEngine {
     this.pushHistory();
   }
 
+  /**
+   * Abandon the stroke in progress and put the layers back as they were before
+   * it, without touching the history. Ending the stroke and undoing it instead
+   * pushed it first, which cut off any redo steps and, at the step limit,
+   * shifted the oldest undo step out to make room for a stroke never kept.
+   */
+  cancelStroke(): void {
+    if (!this.strokeActive) return;
+    this.strokeActive = false;
+    this.strokePoints = [];
+    this.strokeRemainder = 0;
+    this.strokeStampedIndex = 0;
+    const entry = this.history[this.historyIndex];
+    if (!entry) return;
+    this.mask.ctx.putImageData(entry.mask, 0, 0);
+    this.paint.ctx.putImageData(entry.paint, 0, 0);
+    this.render();
+  }
+
   private stampAt(path: Point[]): void {
     if (path.length === 0) return;
 

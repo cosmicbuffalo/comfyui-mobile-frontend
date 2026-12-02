@@ -7,8 +7,10 @@ import { resolveLoadImagePreview } from '@/utils/loadImagePreview';
 import {
   clearMaskHistory,
   lineageForRef,
+  maskHistoryKey,
   maskRefKey,
   peekMaskHistory,
+  releaseMaskHistoryBuffers,
   retainMaskHistory,
 } from '../maskHistoryCache';
 
@@ -16,6 +18,9 @@ import {
 function entries(...tags: string[]): HistoryEntry[] {
   return tags.map((tag) => ({ mask: tag, paint: tag } as unknown as HistoryEntry));
 }
+
+/** The node editing the image; a lineage belongs to one node. */
+const NODE = 'node:12';
 
 const original: ImageRef = { filename: 'photo.png', subfolder: '', type: 'input' };
 const firstSave: ImageRef = {
@@ -29,34 +34,50 @@ beforeEach(() => clearMaskHistory());
 
 describe('lineageForRef', () => {
   it('is the ref itself until a save claims it', () => {
-    expect(lineageForRef(original)).toBe(maskRefKey(original));
+    expect(lineageForRef(original, NODE)).toBe(maskHistoryKey(NODE, original));
   });
 
   it('follows a save to the file it produced', () => {
     // Each save writes a new timestamped file, so without this the next opening
     // would look like a different image entirely.
     retainMaskHistory({
-      lineage: maskRefKey(original), savedRef: firstSave,
+      itemKey: NODE,
+      lineage: maskHistoryKey(NODE, original), savedRef: firstSave,
       width: 10, height: 10, entries: entries('a'), index: 0,
     });
-    expect(lineageForRef(firstSave)).toBe(maskRefKey(original));
+    expect(lineageForRef(firstSave, NODE)).toBe(maskHistoryKey(NODE, original));
   });
 
   it('chains across repeated saves back to the original', () => {
-    const root = maskRefKey(original);
+    const root = maskHistoryKey(NODE, original);
     retainMaskHistory({
+      itemKey: NODE,
       lineage: root, savedRef: firstSave, width: 10, height: 10, entries: entries('a'), index: 0,
     });
     retainMaskHistory({
-      lineage: lineageForRef(firstSave), savedRef: secondSave,
+      itemKey: NODE,
+      lineage: lineageForRef(firstSave, NODE), savedRef: secondSave,
       width: 10, height: 10, entries: entries('a', 'b'), index: 1,
     });
-    expect(lineageForRef(secondSave)).toBe(root);
+    expect(lineageForRef(secondSave, NODE)).toBe(root);
+  });
+
+  it('keeps two nodes editing the same file apart', () => {
+    // Two LoadImage nodes on one file are separate edits with separate undo.
+    retainMaskHistory({
+      itemKey: NODE,
+      lineage: lineageForRef(original, NODE), savedRef: firstSave,
+      width: 10, height: 10, entries: entries('a'), index: 0,
+    });
+    expect(lineageForRef(original, 'node:13')).not.toBe(lineageForRef(original, NODE));
+    expect(peekMaskHistory(lineageForRef(original, 'node:13'), 10, 10)).toBeNull();
+    // Nor does the other node pick up this node's saved file's chain.
+    expect(lineageForRef(firstSave, 'node:13')).not.toBe(lineageForRef(firstSave, NODE));
   });
 
   it('keeps unrelated images apart', () => {
     const other: ImageRef = { filename: 'other.png', subfolder: '', type: 'input' };
-    expect(lineageForRef(other)).not.toBe(lineageForRef(original));
+    expect(lineageForRef(other, NODE)).not.toBe(lineageForRef(original, NODE));
   });
 
   it('distinguishes the same filename in different folders', () => {
@@ -66,10 +87,11 @@ describe('lineageForRef', () => {
 });
 
 describe('peekMaskHistory', () => {
-  const root = maskRefKey(original);
+  const root = maskHistoryKey(NODE, original);
 
   function retain(index = 1) {
     retainMaskHistory({
+      itemKey: NODE,
       lineage: root, savedRef: firstSave,
       width: 100, height: 50, entries: entries('base', 'painted'), index,
     });
@@ -86,7 +108,7 @@ describe('peekMaskHistory', () => {
     // This is the whole point: reopening the node loads the SAVED file, not the
     // original, and must still find the history.
     retain();
-    expect(peekMaskHistory(lineageForRef(firstSave), 100, 50)).not.toBeNull();
+    expect(peekMaskHistory(lineageForRef(firstSave, NODE), 100, 50)).not.toBeNull();
   });
 
   it('does not consume the history', () => {
@@ -113,6 +135,7 @@ describe('peekMaskHistory', () => {
     // Only one lineage is held at a time; entries are full-resolution buffers.
     retain();
     retainMaskHistory({
+      itemKey: NODE,
       lineage: 'input:/other.png', savedRef: secondSave,
       width: 100, height: 50, entries: entries('x'), index: 0,
     });
@@ -121,19 +144,37 @@ describe('peekMaskHistory', () => {
   });
 });
 
+describe('releaseMaskHistoryBuffers', () => {
+  it('drops the retained buffers but keeps the lineage chain', () => {
+    const root = maskHistoryKey(NODE, original);
+    retainMaskHistory({
+      itemKey: NODE,
+      lineage: root, savedRef: firstSave,
+      width: 100, height: 50, entries: entries('base', 'painted'), index: 1,
+    });
+    releaseMaskHistoryBuffers();
+    // The heavy buffers are gone...
+    expect(peekMaskHistory(root, 100, 50)).toBeNull();
+    // ...but a later save can still find its way back to the original lineage,
+    // which is what lets a reload's persisted-history lookup resolve by file.
+    expect(lineageForRef(firstSave, NODE)).toBe(root);
+  });
+});
+
 
 /**
  * The full production chain, which is where this actually broke.
  *
- * Save writes a ref with a bare filename; the widget stores it annotated
- * (`clipspace/x.png [input]`); reopening parses that widget value back into a
- * ref. Every module in that loop was individually correct, but the parse kept
- * " [input]" glued to the filename, so the reopened ref was a different string
- * from the one the save had recorded and the history was never found.
+ * Save writes a ref with a bare filename; the widget stores it as a path
+ * (`clipspace/x.png`, annotated only for a non-input root); reopening parses
+ * that widget value back into a ref. Every module in that loop was
+ * individually correct, but the parse once kept " [input]" glued to the
+ * filename, so the reopened ref was a different string from the one the save
+ * had recorded and the history was never found.
  */
 describe('save -> widget value -> reopen lineage (regression)', () => {
   const NODE_TYPES = {
-    LoadImage: { input: { required: { image: [['photo.png']] } }, output: ['IMAGE', 'MASK'] },
+    LoadImage: { input: { required: { image: [['photo.png'], { image_upload: true }] } }, output: ['IMAGE', 'MASK'] },
   } as unknown as NodeTypes;
 
   function refFromWidgetValue(value: string): ImageRef {
@@ -150,30 +191,47 @@ describe('save -> widget value -> reopen lineage (regression)', () => {
 
   it('finds the history after a save, through the widget value', () => {
     const opened = refFromWidgetValue('photo.png');
-    const lineage = lineageForRef(opened);
+    const lineage = lineageForRef(opened, NODE);
 
     const saved: ImageRef = {
       filename: 'clipspace-painted-masked-42.png', subfolder: 'clipspace', type: 'input',
     };
     retainMaskHistory({
+      itemKey: NODE,
       lineage, savedRef: saved, width: 64, height: 64, entries: entries('base', 'edit'), index: 1,
     });
 
     // What the node's widget now holds, and what the next opening parses.
     const widgetValue = formatImageWidgetValue(saved);
-    expect(widgetValue).toBe('clipspace/clipspace-painted-masked-42.png [input]');
+    expect(widgetValue).toBe('clipspace/clipspace-painted-masked-42.png');
 
     const reopened = refFromWidgetValue(widgetValue);
-    expect(lineageForRef(reopened)).toBe(lineage);
-    expect(peekMaskHistory(lineageForRef(reopened), 64, 64)?.entries).toHaveLength(2);
+    expect(lineageForRef(reopened, NODE)).toBe(lineage);
+    expect(peekMaskHistory(lineageForRef(reopened, NODE), 64, 64)?.entries).toHaveLength(2);
+  });
+
+  it('still finds the history through an annotated value', () => {
+    const lineage = lineageForRef(refFromWidgetValue('photo.png'), NODE);
+    const saved: ImageRef = {
+      filename: 'clipspace-painted-masked-43.png', subfolder: 'clipspace', type: 'input',
+    };
+    retainMaskHistory({
+      itemKey: NODE,
+      lineage, savedRef: saved, width: 64, height: 64, entries: entries('base', 'edit'), index: 1,
+    });
+
+    // The shape earlier saves wrote, which workflows still carry.
+    const reopened = refFromWidgetValue('clipspace/clipspace-painted-masked-43.png [input]');
+    expect(lineageForRef(reopened, NODE)).toBe(lineage);
   });
 
   it('survives a second save on top of the first', () => {
-    const lineage = lineageForRef(refFromWidgetValue('photo.png'));
+    const lineage = lineageForRef(refFromWidgetValue('photo.png'), NODE);
     const first: ImageRef = {
       filename: 'clipspace-painted-masked-1.png', subfolder: 'clipspace', type: 'input',
     };
     retainMaskHistory({
+      itemKey: NODE,
       lineage, savedRef: first, width: 64, height: 64, entries: entries('a', 'b'), index: 1,
     });
 
@@ -182,12 +240,13 @@ describe('save -> widget value -> reopen lineage (regression)', () => {
       filename: 'clipspace-painted-masked-2.png', subfolder: 'clipspace', type: 'input',
     };
     retainMaskHistory({
-      lineage: lineageForRef(reopened), savedRef: second,
+      itemKey: NODE,
+      lineage: lineageForRef(reopened, NODE), savedRef: second,
       width: 64, height: 64, entries: entries('a', 'b', 'c'), index: 2,
     });
 
     const again = refFromWidgetValue(formatImageWidgetValue(second));
-    expect(lineageForRef(again)).toBe(lineage);
-    expect(peekMaskHistory(lineageForRef(again), 64, 64)?.entries).toHaveLength(3);
+    expect(lineageForRef(again, NODE)).toBe(lineage);
+    expect(peekMaskHistory(lineageForRef(again, NODE), 64, 64)?.entries).toHaveLength(3);
   });
 });

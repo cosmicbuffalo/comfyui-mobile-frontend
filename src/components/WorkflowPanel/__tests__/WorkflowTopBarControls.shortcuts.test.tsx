@@ -2,6 +2,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Workflow } from '@/api/types';
+import { registerDomHostBridge } from '@/domHost/bridge';
 import { WorkflowTopBarControls } from '../WorkflowTopBarControls';
 
 const mocks = vi.hoisted(() => ({
@@ -140,6 +141,19 @@ describe('WorkflowTopBarControls desktop save shortcuts', () => {
     expect(mocks.saveUserWorkflow).toHaveBeenCalledWith('saved-workflow.json', workflow);
   });
 
+  it('completes the save on the tab it started from, with the working copy it saved', async () => {
+    await act(async () => {
+      saveShortcut();
+    });
+
+    expect(mocks.setSavedWorkflow).toHaveBeenCalledWith(
+      workflow,
+      'saved-workflow.json',
+      'session-1',
+      workflow,
+    );
+  });
+
   it('opens Save As with Shift+Command+S', async () => {
     await act(async () => {
       saveShortcut(true);
@@ -237,5 +251,29 @@ describe('WorkflowTopBarControls desktop save shortcuts', () => {
 
     expect(event.defaultPrevented).toBe(false);
     expect(mocks.saveUserWorkflow).not.toHaveBeenCalled();
+  });
+});
+
+describe('workflow save commits the pending panel edit', () => {
+  it('saves the value a panel edit still in its debounce holds on Command+S', async () => {
+    const node = { id: 1, type: 'Test', pos: [0, 0], size: [200, 100], flags: {}, order: 0, mode: 0, inputs: [], outputs: [], properties: {}, widgets_values: ['old'] };
+    const before = { ...workflow, nodes: [node] } as unknown as Workflow;
+    const after = { ...workflow, nodes: [{ ...node, widgets_values: ['last edit'] }] } as unknown as Workflow;
+    mocks.dirty = true;
+    mocks.isDesktop = true;
+    mocks.state.workflow = before;
+    registerDomHostBridge({ flush: () => { mocks.state.workflow = after; } } as never);
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<WorkflowTopBarControls />));
+      mocks.saveUserWorkflow.mockClear();
+      await act(async () => { saveShortcut(); });
+      expect(mocks.saveUserWorkflow).toHaveBeenCalledOnce();
+      expect((mocks.saveUserWorkflow.mock.calls as unknown[][])[0]?.[1]).toEqual(after);
+    } finally {
+      registerDomHostBridge(null);
+      await act(async () => root.unmount());
+    }
   });
 });

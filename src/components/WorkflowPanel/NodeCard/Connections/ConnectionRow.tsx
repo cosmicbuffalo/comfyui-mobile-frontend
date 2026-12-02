@@ -1,4 +1,4 @@
-import type { PointerEvent as ReactPointerEvent, ReactNode, RefObject } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode, RefObject } from 'react';
 import { PlusIcon, PromotedWidgetIcon } from '@/components/icons';
 
 interface ConnectionRowProps {
@@ -50,7 +50,11 @@ interface ConnectionRowProps {
   /** Spoken action for assistive tech and deterministic native UI driving. */
   ariaLabel?: string;
   connectionCount: number;
+  /** Set when the button opens a menu (the link destinations popover). */
+  hasPopupMenu?: boolean;
+  popupExpanded?: boolean;
   onClick: () => void;
+  onKeyDown?: (event: ReactKeyboardEvent<HTMLButtonElement>) => void;
   onPointerDown?: (event: ReactPointerEvent) => void;
   onPointerMove?: (event: ReactPointerEvent) => void;
   // The event matters: the long-press hook matches it against the pointer it
@@ -79,7 +83,10 @@ export function ConnectionRow({
   buttonId,
   ariaLabel,
   connectionCount,
+  hasPopupMenu = false,
+  popupExpanded = false,
   onClick,
+  onKeyDown,
   onPointerDown,
   onPointerMove,
   onPointerUp,
@@ -123,7 +130,10 @@ export function ConnectionRow({
       <button
         id={buttonId}
         aria-label={ariaLabel}
+        aria-haspopup={hasPopupMenu ? 'menu' : undefined}
+        aria-expanded={hasPopupMenu ? popupExpanded : undefined}
         onClick={onClick}
+        onKeyDown={onKeyDown}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}

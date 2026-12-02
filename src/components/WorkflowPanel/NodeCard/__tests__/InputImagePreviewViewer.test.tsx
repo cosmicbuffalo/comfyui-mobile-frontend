@@ -8,6 +8,8 @@ import { useWorkflowErrorsStore } from '@/hooks/useWorkflowErrors';
 import { useQueueStore } from '@/hooks/useQueue';
 import { useBookmarksStore } from '@/hooks/useBookmarks';
 import { useWorkflowSelectionStore } from '@/hooks/useWorkflowSelection';
+import { registerMaskEditorAdapter } from '@/components/shared/maskEditorAdapters';
+import { useMaskEditorStore } from '@/hooks/useMaskEditor';
 import { makeLocationPointer } from '@/utils/mobileLayout';
 
 function makeLoadImageNode(): WorkflowNode {
@@ -120,6 +122,37 @@ describe('NodeCard input image preview', () => {
     expect(images).toHaveLength(1);
     expect(images[0].filename).toBe('portrait.jpeg');
     expect(images[0].file.id).toBe('input/portrait.jpeg');
+  });
+
+  it('offers the mask editor on the loaded input and opens the exact input ref', async () => {
+    await act(async () => root.render(<NodeCard node={node} />));
+    await act(async () => container.querySelector('img')?.dispatchEvent(new Event('load')));
+    const edit = container.querySelector<HTMLButtonElement>('.node-card-edit-mask');
+    expect(edit?.textContent).toContain('Edit mask');
+    await act(async () => edit?.click());
+    expect(useMaskEditorStore.getState().target).toMatchObject({
+      itemKey: node.itemKey, nodeId: 12, ref: { filename: 'portrait.jpeg', subfolder: '', type: 'input' },
+    });
+    useMaskEditorStore.getState().close();
+  });
+
+  it('offers a registered adapter label and source for a different node type', async () => {
+    node = { ...node, type: 'TestBackend' };
+    const state = useWorkflowStore.getState();
+    useWorkflowStore.setState({ workflow: { ...state.workflow!, nodes: [node] }, nodeTypes: { ...state.nodeTypes, TestBackend: { ...state.nodeTypes!.LoadImage, name: 'TestBackend' } } });
+    const unregister = registerMaskEditorAdapter({
+      key: 'test-backend', matches: (n) => n.type === 'TestBackend', label: () => 'Paint test',
+      resolveSource: () => ({ filename: 'other.png', subfolder: 'custom', type: 'input' }),
+      writeResult: () => {},
+    });
+    try {
+      await act(async () => root.render(<NodeCard node={node} />));
+      await act(async () => container.querySelector('img')?.dispatchEvent(new Event('load')));
+      const edit = container.querySelector<HTMLButtonElement>('.node-card-edit-mask');
+      expect(edit?.textContent).toContain('Paint test');
+      await act(async () => edit?.click());
+      expect(useMaskEditorStore.getState().target).toMatchObject({ adapterKey: 'test-backend', ref: { filename: 'other.png', subfolder: 'custom', type: 'input' } });
+    } finally { unregister(); useMaskEditorStore.getState().close(); }
   });
 
   it('still follows the queue when the preview is the node output', async () => {

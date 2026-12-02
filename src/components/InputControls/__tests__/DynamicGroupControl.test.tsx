@@ -161,3 +161,16 @@ it('keeps unrelated DynamicGroup templates generic', () => {
   expect(groups()[0].classList.contains('opacity-60')).toBe(false);
   expect(button('Add Item')).toBeTruthy();
 });
+
+it.each([true, false])('shows saved over-limit rows and permits correction (LoRA: %s)', lora => {
+  const extra = lora ? { max: 2 } : { max: 2, group_name: 'Item', template: { required: { strength: ['FLOAT', { default: 1 }] } } };
+  render([row(), row(), row()], extra);
+  expect(groups()).toHaveLength(3);
+  expect(container.querySelector('.dynamic-group-over-limit')?.textContent).toContain('3 rows; maximum is 2');
+  expect(button(lora ? 'Add Lora' : 'Add Item').disabled).toBe(true);
+  click('Remove row 3');
+  expect(groups()).toHaveLength(2);
+  expect(container.querySelector('.dynamic-group-over-limit')).toBeNull();
+  click('Remove row 2');
+  expect(button(lora ? 'Add Lora' : 'Add Item').disabled).toBe(false);
+});

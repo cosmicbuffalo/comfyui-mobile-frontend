@@ -75,6 +75,14 @@ it('handles a speculative splat import rejection while the file fetch is pending
   expect(onError).toHaveBeenCalledOnce();
 });
 
+it('releases the viewport, and its WebGL context, when the model fails to load', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 500 })));
+  await act(async () => root.render(<ModelViewer src="/view?filename=mesh.glb" filename="mesh.glb" />));
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  expect(viewports).toHaveLength(1);
+  expect(viewports[0].domElement.parentElement).toBeNull();
+});
+
 it('keeps a rolled orthographic output camera through controls updates and wheel zoom', async () => {
   // Core CreateCameraInfo sends the quaternion and useCustomUp, without customUp.
   const rolled = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), Math.PI / 2);

@@ -1,4 +1,5 @@
-import type { RefObject } from 'react';
+import { useState, type RefObject } from 'react';
+import { useCoarsePointer } from '@/hooks/useCoarsePointer';
 import { TextareaActions } from '../../InputControls/TextareaActions';
 import { useI18n } from '@/i18n';
 
@@ -26,6 +27,11 @@ export function NodeCardNote({
   onNoteTap
 }: NodeCardNoteProps) {
   const { t } = useI18n();
+  // On a touch screen the edit box is kept short, to leave room above the
+  // keyboard. With a mouse there is no keyboard to make room for, so it keeps
+  // the height the note was showing at instead of collapsing under the cursor.
+  const coarsePointer = useCoarsePointer();
+  const [shownHeight, setShownHeight] = useState<number | null>(null);
   const handleNoteUpdate = (value: string) => {
     if (noteWidgetIndex === null) return;
     onUpdateNote(value);
@@ -60,13 +66,17 @@ export function NodeCardNote({
           data-swipe-nav-ignore="true"
           className="w-full p-3 border rounded-lg text-base resize-none note-display"
           rows={Math.min(8, Math.max(3, noteText.split('\n').length))}
+          style={!coarsePointer && shownHeight ? { height: shownHeight } : undefined}
         />
       ) : (
         <div
           className={`w-full p-3 border rounded-lg text-base break-words note-display${
             isMarkdown ? ' note-markdown' : ' whitespace-pre-wrap'
           }`}
-          onDoubleClick={() => setIsEditingNote(true)}
+          onDoubleClick={(event) => {
+            setShownHeight(event.currentTarget.offsetHeight);
+            setIsEditingNote(true);
+          }}
           onTouchEnd={onNoteTap}
         >
           {noteBody}

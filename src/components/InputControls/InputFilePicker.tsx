@@ -4,6 +4,7 @@ import {
   getScreenPreviewUrl,
   getUserImages,
   searchUserImagesByPrompt,
+  uploadFailureMessage,
   uploadImageFile,
 } from "@/api/client";
 import { resolveInputPathForFile } from "@/utils/filesystem";
@@ -35,13 +36,25 @@ import {
 } from "./inputPickerUtils";
 import { isOutputFileSelectable } from "./outputPickerUtils";
 import { useShowHiddenStore } from "@/hooks/useShowHidden";
+import { useHiddenControlsEnabled } from "@/hooks/useHiddenControls";
 
 interface InputFilePickerProps {
   open: boolean;
   onClose: () => void;
   // `source` reports which folder the value came from: "input" for a direct
   // pick, "output" for a file that was copied into the input folder first.
-  onPick: (value: string, source: AssetSource) => void;
+  /**
+   * `pickedWasHidden` reports the chosen file's own hidden state at pick time.
+   * An output pick is COPIED into the inputs, so the value handed back names a
+   * different file than the one marked — the flag is the only place that
+   * information survives.
+   */
+  onPick?: (value: string, source: AssetSource, pickedWasHidden?: boolean) => void;
+  /**
+   * Use the selected server file directly instead of copying outputs into the
+   * input directory. This keeps the browser UI reusable for account assets.
+   */
+  onPickFile?: (file: FileItem, source: AssetSource) => void | Promise<void>;
   // Which tab the picker opens on. Defaults to inputs.
   defaultSource?: AssetSource;
   // Folder that output picks are copied into so a LoadImage-style node (which
@@ -52,9 +65,17 @@ interface InputFilePickerProps {
   // The node's existing value. When it names a file, the picker starts in that
   // file's folder and outlines it as the committed selection.
   selectedValue?: unknown;
+  /** Restrict the tabs shown by the browser (for example, outputs only). */
+  allowedSources?: readonly AssetSource[];
+  title?: string;
+  workingLabel?: string;
+  zIndex?: number;
+  /** Over or under the bottom bar; see FullscreenWidgetModal's `layer`. */
+  layer?: "under" | "over";
 }
 
 const noop = () => undefined;
+const DEFAULT_SOURCES: readonly AssetSource[] = ["input", "output"];
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 function formatDateLabel(timestamp?: number): string {
@@ -83,10 +104,16 @@ export function InputFilePicker({
   open,
   onClose,
   onPick,
+  onPickFile,
   defaultSource = "input",
   uploadFolder = "input",
   supportsVideoUpload = false,
   selectedValue,
+  allowedSources = DEFAULT_SOURCES,
+  title,
+  workingLabel,
+  zIndex,
+  layer = "under",
 }: InputFilePickerProps) {
   const { t } = useI18n();
   const favorites = useOutputsStore((state) => state.favorites);
@@ -101,17 +128,24 @@ export function InputFilePicker({
     () => getInputPickerSelectionLocation(selectedValue, defaultSource),
     [defaultSource, selectedValue],
   );
-  const [source, setSource] = useState<AssetSource>(
-    () => selectionLocation?.source ?? defaultSource,
-  );
+  // Where to open: the committed value's own folder when there is one, else the
+  // default — but never a tab this picker is not allowed to show.
+  const preferredSource = selectionLocation?.source ?? defaultSource;
+  const initialSource = allowedSources.includes(preferredSource)
+    ? preferredSource
+    : (allowedSources[0] ?? "input");
+  const [source, setSource] = useState<AssetSource>(initialSource);
   const [folder, setFolder] = useState<string | null>(
-    () => selectionLocation?.folder ?? null,
+    () => (initialSource === selectionLocation?.source
+      ? selectionLocation.folder
+      : null),
   );
   const [files, setFiles] = useState<FileItem[]>([]);
   const [searchResults, setSearchResults] = useState<FileItem[] | null>(null);
   const [search, setSearch] = useState("");
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
   const showHidden = useShowHiddenStore((state) => state.showHidden);
+  const hiddenControls = useHiddenControlsEnabled();
   const toggleShowHidden = useShowHiddenStore((state) => state.toggleShowHidden);
   const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [sortMode, setSortMode] = useState<SortMode>("created");
@@ -203,19 +237,27 @@ export function InputFilePicker({
 
   useEffect(() => {
     if (open) return;
-    setSource(selectionLocation?.source ?? defaultSource);
-    setFolder(selectionLocation?.folder ?? null);
+    setSource(initialSource);
+    setFolder(initialSource === selectionLocation?.source
+      ? selectionLocation.folder
+      : null);
     setSearch("");
+    // Rows belong to the source and folder they were listed from; the reset
+    // above may change both, and stale rows would be resolved against the new one.
+    setFiles([]);
     setSearchResults(null);
     setMenuOpen(false);
     setIsCopying(false);
-  }, [open, defaultSource, selectionLocation]);
+  }, [open, initialSource, selectionLocation]);
 
   // Switching tabs resets the folder/search context, which belongs to the
   // previous source.
   const switchSource = (next: AssetSource) => {
     if (next === source) return;
     setSource(next);
+    // Rows from the old source would otherwise stay tappable and be resolved
+    // against the new one while its listing loads.
+    setFiles([]);
     setFolder(null);
     setSearch("");
     setSearchResults(null);
@@ -227,12 +269,28 @@ export function InputFilePicker({
   const rejectedIds = storeRejected;
 
   const pickFile = async (file: FileItem) => {
+    if (onPickFile) {
+      if (!isOutputFileSelectable(file.type, supportsVideoUpload)) return;
+      setIsCopying(true);
+      try {
+        await onPickFile(file, source);
+      } catch (err) {
+        console.error("Failed to use selected file:", err);
+        setError(`Failed to use "${file.name}"`);
+      } finally {
+        setIsCopying(false);
+      }
+      return;
+    }
     if (!isOutput) {
       // Subfolder files (including files beneath a hidden folder) are not part
       // of LoadImage's top-level object_info choices. Name the input directory
       // explicitly so ComfyUI validates the existing file by path instead of
       // the control later mistaking it for a missing combo option.
-      onPick(await resolveInputPathForFile(file, source), source);
+      // `file.hidden` is the listing's own answer, folder inheritance
+      // included — exact, where re-deriving it later from the widget value
+      // would be a guess about which source a bare path belongs to.
+      onPick?.(await resolveInputPathForFile(file, source), source, Boolean(file.hidden));
       return;
     }
     // Output files live outside the input folder a LoadImage node reads from, so
@@ -267,10 +325,10 @@ export function InputFilePicker({
       if (favoriteIds.includes(file.id) && !favoriteIds.includes(copiedId)) {
         toggleFavorite(copiedId);
       }
-      onPick(value, "output");
+      onPick?.(value, "output", Boolean(file.hidden));
     } catch (err) {
       console.error("Failed to copy output file:", err);
-      setError(`Failed to copy "${file.name}" to inputs`);
+      setError(uploadFailureMessage(err, `Failed to copy "${file.name}" to inputs`));
     } finally {
       setIsCopying(false);
     }
@@ -281,6 +339,13 @@ export function InputFilePicker({
   const pickFileRef = useRef(pickFile);
   useEffect(() => {
     pickFileRef.current = pickFile;
+  });
+
+  // Same reason: the viewer asks which item is the committed one every time it
+  // pages, long after the offer was registered.
+  const selectionLocationRef = useRef(selectionLocation);
+  useEffect(() => {
+    selectionLocationRef.current = selectionLocation;
   });
 
   // A closed picker owns no offer. The viewer store also drops it when the
@@ -362,6 +427,13 @@ export function InputFilePicker({
     // captured when the viewer opened.
     setViewerPickAction({
       label: t("Select current"),
+      // Paging onto the file this widget already holds is not a change to
+      // offer, it's the one to confirm — so the button says so, and the viewer
+      // marks the item the way the grid marks it.
+      selectedLabel: t("Keep selected"),
+      isSelected: (item) => Boolean(
+        item.file && selectionLocationRef.current?.fileId === item.file.id,
+      ),
       canPick: (item) => Boolean(
         item.file && isOutputFileSelectable(item.file.type, supportsVideoUpload),
       ),
@@ -396,119 +468,45 @@ export function InputFilePicker({
 
   const closeMenu = () => setMenuOpen(false);
   return (
-    <FullscreenWidgetModal isOpen={open && !viewerOpen} title={t('Select {noun}', { noun: t(noun) })} onClose={onClose} background="opaque">
+    <FullscreenWidgetModal
+      isOpen={open && !viewerOpen}
+      title={title ?? t('Select {noun}', { noun: t(noun) })}
+      onClose={onClose}
+      background="opaque"
+      zIndex={zIndex}
+      layer={layer}
+      fill
+    >
         <div className="relative flex min-h-full flex-col gap-3" data-swipe-nav-ignore="true">
           {isCopying && (
             <div className="absolute inset-0 z-50 flex items-center justify-center bg-slate-950/70">
-              <span className="text-sm text-slate-300">{t('Copying file...')}</span>
+              <span className="text-sm text-slate-300">
+                {workingLabel ?? (onPickFile ? t('Using file...') : t('Copying file...'))}
+              </span>
             </div>
           )}
-          <div className="input-picker-toolbar sticky top-0 z-30 -mx-1 flex items-center gap-2 bg-slate-950/95 px-1 py-2">
-            <SearchBar
-              value={search}
-              onChange={setSearch}
-              onClear={() => setSearch("")}
-              placeholder={isOutput ? t("Search outputs...") : t("Search inputs...")}
-              className="min-w-0 flex-1"
-              autoFocus
-            />
-            <div className="relative shrink-0">
-              <ContextMenuButton
-                buttonRef={menuButtonRef}
-                onClick={() => setMenuOpen((current) => !current)}
-                ariaLabel={t("Input picker options")}
-                className="border border-white/10 bg-slate-900/95 text-slate-200 hover:bg-slate-800"
-              />
-              {menuOpen && (
-                <div ref={menuRef} className="input-picker-menu absolute right-0 top-12 z-40 w-52">
-                  <ContextMenuBuilder
-                    items={[
-                      {
-                        key: "favorites",
-                        label: t("Favorites Only"),
-                        icon: <HeartIcon className="h-4 w-4" />,
-                        rightSlot: favoritesOnly ? <CheckIcon className="h-4 w-4 text-cyan-300" /> : null,
-                        onClick: () => {
-                          const next = !favoritesOnly;
-                          setFavoritesOnly(next);
-                          // Favorites is a flat whole-tree view, so drop any
-                          // folder/search scope when entering it.
-                          if (next) {
-                            setFolder(null);
-                            setSearch("");
-                            setSearchResults(null);
-                          }
-                        },
-                      },
-                      { type: "divider", key: "filter-sort-divider" },
-                      {
-                        key: "sort-name",
-                        label: t("Sort by Name"),
-                        rightSlot: sortDirection(sortMode, "name"),
-                        onClick: () => setSortMode((current) => nextSortMode(current, "name")),
-                      },
-                      {
-                        key: "sort-date",
-                        label: t("Sort by Created Date"),
-                        rightSlot: sortDirection(sortMode, "created"),
-                        onClick: () => setSortMode((current) => nextSortMode(current, "created")),
-                      },
-                      {
-                        key: "sort-size",
-                        label: t("Sort by Size"),
-                        rightSlot: sortDirection(sortMode, "size"),
-                        onClick: () => setSortMode((current) => nextSortMode(current, "size")),
-                      },
-                      { type: "divider", key: "view-divider" },
-                      {
-                        key: "show-hidden",
-                        label: showHidden ? t("Hide Hidden Files") : t("Show Hidden Files"),
-                        icon: showHidden
-                          ? <EyeOffIcon className="h-4 w-4" />
-                          : <EyeIcon className="h-4 w-4" />,
-                        onClick: () => {
-                          toggleShowHidden();
-                          closeMenu();
-                        },
-                      },
-                      {
-                        key: "view-mode",
-                        label: viewMode === "grid" ? t("List View") : t("Grid View"),
-                        icon: viewMode === "grid"
-                          ? <DocumentLinesIcon className="h-4 w-4" />
-                          : <DiceIcon className="h-4 w-4" />,
-                        onClick: () => {
-                          setViewMode((current) => current === "grid" ? "list" : "grid");
-                          closeMenu();
-                        },
-                      },
-                    ]}
-                  />
-                </div>
-              )}
+          {allowedSources.length > 1 && (
+            <div className="input-picker-source-toggle flex shrink-0 rounded-lg border border-white/10 bg-slate-900/95 p-1 text-sm">
+              {allowedSources.map((option) => {
+                const active = source === option;
+                return (
+                  <button
+                    key={option}
+                    type="button"
+                    onClick={() => switchSource(option)}
+                    className={`flex-1 rounded-md px-3 py-1.5 font-medium transition-colors ${
+                      active
+                        ? "bg-cyan-500/20 text-cyan-200"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                    aria-pressed={active}
+                  >
+                    {option === "input" ? t("Inputs") : t("Outputs")}
+                  </button>
+                );
+              })}
             </div>
-          </div>
-
-          <div className="input-picker-source-toggle flex shrink-0 rounded-lg border border-white/10 bg-slate-900/95 p-1 text-sm">
-            {(["input", "output"] as const).map((option) => {
-              const active = source === option;
-              return (
-                <button
-                  key={option}
-                  type="button"
-                  onClick={() => switchSource(option)}
-                  className={`flex-1 rounded-md px-3 py-1.5 font-medium transition-colors ${
-                    active
-                      ? "bg-cyan-500/20 text-cyan-200"
-                      : "text-slate-400 hover:text-slate-200"
-                  }`}
-                  aria-pressed={active}
-                >
-                  {option === "input" ? t("Inputs") : t("Outputs")}
-                </button>
-              );
-            })}
-          </div>
+          )}
 
           <div className="flex items-center overflow-hidden whitespace-nowrap rounded-lg border border-white/10 bg-slate-900/95 px-3 py-2 text-sm">
             {crumbs.map((crumb, index) => {
@@ -580,6 +578,98 @@ export function InputFilePicker({
               {t('No matching {type} {noun}s', { type: isOutput ? t('output') : t('input'), noun: t(noun) })}
             </div>
           )}
+
+          {/* Search pinned to the bottom of the picker, in thumb reach; the modal
+              tracks the visual viewport, so it rides above the keyboard. */}
+          <div
+            className="input-picker-toolbar sticky z-30 -mx-1 mt-auto flex items-center gap-2 bg-slate-950/95 px-1 py-2"
+            style={{ bottom: "-1rem" }}
+          >
+            <SearchBar
+              value={search}
+              onChange={setSearch}
+              onClear={() => setSearch("")}
+              placeholder={isOutput ? t("Search outputs...") : t("Search inputs...")}
+              className="min-w-0 flex-1"
+              autoFocus
+            />
+            <div className="relative shrink-0">
+              <ContextMenuButton
+                buttonRef={menuButtonRef}
+                onClick={() => setMenuOpen((current) => !current)}
+                ariaLabel={t("Input picker options")}
+                className="border border-white/10 bg-slate-900/95 text-slate-200 hover:bg-slate-800"
+              />
+              {menuOpen && (
+                <div ref={menuRef} className="input-picker-menu absolute bottom-12 right-0 z-40 w-52">
+                  <ContextMenuBuilder
+                    items={[
+                      {
+                        key: "favorites",
+                        label: t("Favorites Only"),
+                        icon: <HeartIcon className="h-4 w-4" />,
+                        rightSlot: favoritesOnly ? <CheckIcon className="h-4 w-4 text-cyan-300" /> : null,
+                        onClick: () => {
+                          const next = !favoritesOnly;
+                          setFavoritesOnly(next);
+                          // Favorites is a flat whole-tree view, so drop any
+                          // folder/search scope when entering it.
+                          if (next) {
+                            setFolder(null);
+                            setSearch("");
+                            setSearchResults(null);
+                          }
+                        },
+                      },
+                      { type: "divider", key: "filter-sort-divider" },
+                      {
+                        key: "sort-name",
+                        label: t("Sort by Name"),
+                        rightSlot: sortDirection(sortMode, "name"),
+                        onClick: () => setSortMode((current) => nextSortMode(current, "name")),
+                      },
+                      {
+                        key: "sort-date",
+                        label: t("Sort by Created Date"),
+                        rightSlot: sortDirection(sortMode, "created"),
+                        onClick: () => setSortMode((current) => nextSortMode(current, "created")),
+                      },
+                      {
+                        key: "sort-size",
+                        label: t("Sort by Size"),
+                        rightSlot: sortDirection(sortMode, "size"),
+                        onClick: () => setSortMode((current) => nextSortMode(current, "size")),
+                      },
+                      { type: "divider", key: "view-divider" },
+                      {
+                        key: "show-hidden",
+                        label: showHidden ? t("Hide Hidden Files") : t("Show Hidden Files"),
+                        icon: showHidden
+                          ? <EyeOffIcon className="h-4 w-4" />
+                          : <EyeIcon className="h-4 w-4" />,
+                        onClick: () => {
+                          toggleShowHidden();
+                          closeMenu();
+                        },
+                        hidden: !hiddenControls,
+                      },
+                      {
+                        key: "view-mode",
+                        label: viewMode === "grid" ? t("List View") : t("Grid View"),
+                        icon: viewMode === "grid"
+                          ? <DocumentLinesIcon className="h-4 w-4" />
+                          : <DiceIcon className="h-4 w-4" />,
+                        onClick: () => {
+                          setViewMode((current) => current === "grid" ? "list" : "grid");
+                          closeMenu();
+                        },
+                      },
+                    ]}
+                  />
+                </div>
+              )}
+            </div>
+          </div>
         </div>
     </FullscreenWidgetModal>
   );

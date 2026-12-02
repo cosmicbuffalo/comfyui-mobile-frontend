@@ -21,6 +21,11 @@ import type { HistoryEntry } from './maskCanvasEngine';
  * output continues the lineage the session started from, which chains
  * arbitrarily many saves back to the original image.
  *
+ * A lineage also belongs to one node (its item key). Two LoadImage nodes that
+ * point at the same file are separate edits: keyed by the file alone they
+ * shared one undo history, so undoing in one node stepped back through the
+ * other's strokes.
+ *
  * ## Memory
  *
  * An entry is two full-resolution ImageData buffers. The engine keeps up to 20
@@ -51,9 +56,14 @@ export function maskRefKey(ref: ImageRef): string {
   return `${ref.type || 'input'}:${ref.subfolder || ''}/${ref.filename}`;
 }
 
-/** The lineage an opening ref belongs to: its own key unless a save claimed it. */
-export function lineageForRef(ref: ImageRef): string {
-  const key = maskRefKey(ref);
+/** One node's view of one file: the identity a lineage starts from. */
+export function maskHistoryKey(itemKey: string, ref: ImageRef): string {
+  return `${itemKey}|${maskRefKey(ref)}`;
+}
+
+/** The lineage a node's opening ref belongs to: its own key unless a save claimed it. */
+export function lineageForRef(ref: ImageRef, itemKey: string): string {
+  const key = maskHistoryKey(itemKey, ref);
   return lineageBySuccessor.get(key) ?? key;
 }
 
@@ -82,24 +92,26 @@ export function peekMaskHistory(
  * map is empty then, so the file the node points at has to be re-attached to
  * its lineage or the next save would start a new one.
  */
-export function registerLineage(ref: ImageRef, lineage: string): void {
-  const key = maskRefKey(ref);
+export function registerLineage(ref: ImageRef, itemKey: string, lineage: string): void {
+  const key = maskHistoryKey(itemKey, ref);
   if (key !== lineage) lineageBySuccessor.set(key, lineage);
 }
 
 /** Record a saved edit's history, and adopt its output file into the lineage. */
 export function retainMaskHistory(options: {
   lineage: string;
+  /** The node that saved; its next opening of `savedRef` continues the lineage. */
+  itemKey: string;
   savedRef: ImageRef;
   width: number;
   height: number;
   entries: HistoryEntry[];
   index: number;
 }): void {
-  const { lineage, savedRef, width, height, entries, index } = options;
+  const { lineage, itemKey, savedRef, width, height, entries, index } = options;
   retained = { lineage, width, height, entries, index };
 
-  const key = maskRefKey(savedRef);
+  const key = maskHistoryKey(itemKey, savedRef);
   if (key !== lineage) {
     lineageBySuccessor.set(key, lineage);
     // Oldest-first eviction; the map only exists to chain recent saves.
@@ -111,7 +123,21 @@ export function retainMaskHistory(options: {
   }
 }
 
-/** Test seam, and a way to release the buffers if that is ever needed. */
+/**
+ * Drop the retained ImageData buffers, keeping the (tiny) lineage chain intact.
+ *
+ * Called when the editor closes: the full-resolution buffers are only worth
+ * keeping around while a reopen could reuse them instantly, and that window
+ * has passed once the modal is gone. `lineageBySuccessor` must survive this —
+ * it is what lets a later reopen of the saved file still resolve back to the
+ * same lineage, via `loadPersistedMaskHistory`'s `savedKey` fallback, with
+ * nothing left in memory to peek at.
+ */
+export function releaseMaskHistoryBuffers(): void {
+  retained = null;
+}
+
+/** Test seam: resets everything, including the lineage chain. */
 export function clearMaskHistory(): void {
   retained = null;
   lineageBySuccessor.clear();

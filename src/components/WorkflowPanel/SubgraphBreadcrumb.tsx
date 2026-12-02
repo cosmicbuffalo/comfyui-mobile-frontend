@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useLayoutEffect, useMemo, useRef } from 'react';
 import { useWorkflowStore } from '@/hooks/useWorkflow';
 import { getInstanceNumber } from '@/utils/canonicalWorkflowOps';
 import { interpolateInstanceLabel } from '@/utils/subgraphInstanceLabels';
@@ -42,10 +42,21 @@ export function SubgraphBreadcrumb() {
 
   const hasBreadcrumbs = scopeStack.length > 1;
 
+  // The top bar's height includes this row even while it is empty. Anything
+  // that has to sit against the visible chrome (the update banner) subtracts
+  // the empty row's height, published here.
+  const rowRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    root.style.setProperty('--top-bar-reserved', hasBreadcrumbs ? '0px' : `${rowRef.current?.offsetHeight ?? 0}px`);
+    return () => { root.style.removeProperty('--top-bar-reserved'); };
+  }, [hasBreadcrumbs]);
+
   return (
     <div
+      ref={rowRef}
       aria-hidden={!hasBreadcrumbs}
-      className={`flex min-h-[33px] items-center gap-1 px-3 py-1.5 text-sm overflow-x-auto ${
+      className={`subgraph-breadcrumb flex min-h-[33px] items-center gap-1 px-3 py-1.5 text-sm overflow-x-auto ${
         hasBreadcrumbs
           ? 'bg-slate-900/95 border-b border-white/10'
           : 'pointer-events-none opacity-0'

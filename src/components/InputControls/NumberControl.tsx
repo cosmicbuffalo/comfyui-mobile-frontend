@@ -9,6 +9,7 @@ import {
 import { ControlLabelRow } from "./ControlLabelRow";
 import { useI18n } from "@/i18n";
 import { FullscreenWidgetModal } from "../modals/FullscreenWidgetModal";
+import { roundStockFloat, snapStockInt } from "@/utils/workflowInputs/numberWidgetOptions";
 
 interface NumberControlProps {
   containerClass?: string;
@@ -23,6 +24,8 @@ interface NumberControlProps {
   max?: number;
   step?: number;
   isInt?: boolean;
+  /** The INT snap grid when it differs from the stepper's step and min (default: those). */
+  snapGrid?: { step?: number; min?: number };
   hideLabel?: boolean;
   displayLabel?: string;
   hasError?: boolean;
@@ -52,6 +55,7 @@ export function NumberControl({
   max: maxProp,
   step: stepProp,
   isInt: isIntProp,
+  snapGrid,
   hideLabel = false,
   displayLabel,
   hasError = false,
@@ -67,9 +71,16 @@ export function NumberControl({
   const isInt =
     isIntProp ??
     (type ? type.toUpperCase() === "INT" : Number.isInteger(value));
-  const step = stepProp ?? options?.step ?? (isInt ? 1 : 0.1);
+  const step = stepProp ?? options?.step ?? (isInt ? 1 : 0.5);
   const min = minProp ?? (options?.min !== undefined ? options.min : -Infinity);
   const max = maxProp ?? (options?.max !== undefined ? options.max : Infinity);
+
+  // Stock's INT widget callback (useIntWidget onValueChange): after the clamp,
+  // snap to the step grid anchored at min % step, with min defaulting to 0.
+  const snapInt = (num: number) => {
+    if (!isInt) return num;
+    return snapStockInt(num, snapGrid ? snapGrid.step : step, snapGrid ? snapGrid.min : minProp ?? options?.min);
+  };
 
   useEffect(() => {
     setLocalValue(String(value));
@@ -82,7 +93,8 @@ export function NumberControl({
   const handleBlur = () => {
     let num = isInt ? parseInt(localValue, 10) : parseFloat(localValue);
     if (isNaN(num)) num = value;
-    num = Math.max(min, Math.min(max, num));
+    num = snapInt(Math.max(min, Math.min(max, num)));
+    if (!isInt) num = roundStockFloat(num, { ...options, min, max });
     onChange(num);
     setLocalValue(String(num));
   };
@@ -90,7 +102,8 @@ export function NumberControl({
   const adjust = (delta: number) => {
     const num =
       (isInt ? parseInt(localValue, 10) : parseFloat(localValue)) || 0;
-    const next = Math.max(min, Math.min(max, num + delta));
+    let next = snapInt(Math.max(min, Math.min(max, num + delta)));
+    if (!isInt) next = roundStockFloat(next, { ...options, min, max });
     onChange(next);
   };
 

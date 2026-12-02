@@ -61,7 +61,7 @@ function maxScrollTop(scroller: HTMLElement): number {
 }
 
 /** Extra trailing space this module has already granted the scroller. */
-export function readComboScrollSpace(scroller: HTMLElement): number {
+function readComboScrollSpace(scroller: HTMLElement): number {
   const raw = scroller.style.getPropertyValue(COMBO_SCROLL_SPACE_VAR);
   const parsed = Number.parseFloat(raw);
   return Number.isFinite(parsed) ? parsed : 0;
@@ -76,7 +76,7 @@ export function readComboScrollSpace(scroller: HTMLElement): number {
  * it to the top would only push the node's own header off the top of a panel
  * that is then mostly empty.
  */
-export function scrollerAcceptsExtraSpace(scroller: HTMLElement): boolean {
+function scrollerAcceptsExtraSpace(scroller: HTMLElement): boolean {
   if (scroller.dataset.nodeList !== "true") return false;
   return maxScrollTop(scroller) - readComboScrollSpace(scroller) > 0;
 }

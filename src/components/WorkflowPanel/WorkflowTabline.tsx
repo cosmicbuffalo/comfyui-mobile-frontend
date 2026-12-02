@@ -1,3 +1,4 @@
+import { jumpScrollBehavior } from '@/hooks/useGenerationSettings';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CloseIcon,
@@ -52,7 +53,7 @@ function sessionDisplayLabel(
 }
 
 /** Small circular-progress ring wrapping the left-slot indicator. */
-function ProgressRing({
+export function ProgressRing({
   progress,
   active,
   children,
@@ -67,17 +68,19 @@ function ProgressRing({
   const offset = c * (1 - clamped / 100);
   return (
     <span className="relative inline-flex items-center justify-center w-6 h-6 shrink-0">
-      {active && (
-        <svg className="absolute inset-0 -rotate-90" viewBox="0 0 24 24">
-          <circle
-            cx="12"
-            cy="12"
-            r={r}
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            className="text-white/15"
-          />
+      {/* The gray track is always drawn, so runs that are queued but not
+          started still read as a badge; the cyan arc is the running one. */}
+      <svg className="tab-run-ring absolute inset-0 -rotate-90" viewBox="0 0 24 24">
+        <circle
+          cx="12"
+          cy="12"
+          r={r}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          className="tab-run-ring-track text-white/15"
+        />
+        {active && (
           <circle
             cx="12"
             cy="12"
@@ -88,10 +91,10 @@ function ProgressRing({
             strokeLinecap="round"
             strokeDasharray={c}
             strokeDashoffset={offset}
-            className="text-cyan-300 transition-[stroke-dashoffset] duration-200"
+            className="tab-run-ring-progress text-cyan-300 transition-[stroke-dashoffset] duration-200"
           />
-        </svg>
-      )}
+        )}
+      </svg>
       <span className="relative flex items-center justify-center text-[10px] font-bold leading-none">
         {children}
       </span>
@@ -247,6 +250,8 @@ export function WorkflowTabline({ showTabs = true }: WorkflowTablineProps) {
   // Background (parked) tabs that hit a run error carry a marker here; the active
   // tab's error lives in the global banner instead.
   const sessionErrors = useWorkflowErrorsStore((s) => s.sessionErrors);
+  // A partial accept leaves only node errors for the owning tab.
+  const sessionNodeErrors = useWorkflowErrorsStore((s) => s.sessionNodeErrors);
 
   // Per-session queued count: queue items whose prompt_id maps to the session.
   const queuedCountBySession = useMemo(() => {
@@ -293,12 +298,15 @@ export function WorkflowTabline({ showTabs = true }: WorkflowTablineProps) {
         workflow: wf,
         runKey,
         queuedCount: queuedCountBySession[meta.id] ?? 0,
-        hasError: Boolean(sessionErrors[meta.id]),
+        hasError:
+          !isActive &&
+          Boolean(sessionErrors[meta.id] || sessionNodeErrors[meta.id]),
       };
     });
   }, [
     sessions,
     sessionErrors,
+    sessionNodeErrors,
     activeSessionId,
     parkedSessions,
     workflow,
@@ -342,7 +350,7 @@ export function WorkflowTabline({ showTabs = true }: WorkflowTablineProps) {
   const getActiveTab = () =>
     scrollRef.current?.querySelector<HTMLElement>('[data-active="true"]') ?? null;
 
-  const revealActiveTab = useCallback((behavior: ScrollBehavior = 'smooth') => {
+  const revealActiveTab = useCallback((behavior: ScrollBehavior = jumpScrollBehavior()) => {
     const el = scrollRef.current;
     const active = getActiveTab();
     if (!el || !active) return;
@@ -410,12 +418,12 @@ export function WorkflowTabline({ showTabs = true }: WorkflowTablineProps) {
         // Reveal the active tab, leaving a 2× indicator-width gap from the edge.
         el.scrollBy({
           left: aRect.left - cRect.left - 2 * INDICATOR_WIDTH,
-          behavior: 'smooth',
+          behavior: jumpScrollBehavior(),
         });
         return;
       }
     }
-    el.scrollTo({ left: 0, behavior: 'smooth' });
+    el.scrollTo({ left: 0, behavior: jumpScrollBehavior() });
   };
   const scrollRightEdge = () => {
     const el = scrollRef.current;
@@ -428,12 +436,12 @@ export function WorkflowTabline({ showTabs = true }: WorkflowTablineProps) {
         // Reveal the active tab, leaving a 2× indicator-width gap from the edge.
         el.scrollBy({
           left: aRect.right - cRect.right + 2 * INDICATOR_WIDTH,
-          behavior: 'smooth',
+          behavior: jumpScrollBehavior(),
         });
         return;
       }
     }
-    el.scrollTo({ left: el.scrollWidth, behavior: 'smooth' });
+    el.scrollTo({ left: el.scrollWidth, behavior: jumpScrollBehavior() });
   };
   useEffect(() => {
     const el = scrollRef.current;
@@ -457,7 +465,7 @@ export function WorkflowTabline({ showTabs = true }: WorkflowTablineProps) {
       revealActiveTab('auto');
     });
     const timeoutId = window.setTimeout(() => {
-      revealActiveTab('smooth');
+      revealActiveTab(jumpScrollBehavior());
     }, 80);
     return () => {
       window.cancelAnimationFrame(frameId);

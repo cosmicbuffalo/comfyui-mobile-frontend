@@ -7,7 +7,7 @@ import { createPortal } from "react-dom";
  * itself sits one step higher again, so it stays lit while the scrim dims
  * everything else.
  */
-export const INLINE_COMBO_SCRIM_Z = 2600;
+const INLINE_COMBO_SCRIM_Z = 2600;
 export const INLINE_COMBO_MENU_Z = INLINE_COMBO_SCRIM_Z + 1;
 
 /**

@@ -1,7 +1,7 @@
 import { WidgetRow } from './WidgetRow';
 import { useNodeWorkflow } from '@/hooks/useNodeWorkflow';
-import { Fragment, Suspense, useMemo, useState, type ReactNode } from 'react';
-import { lazyPanel } from '@/components/lazyPanel';
+import { Fragment, useMemo, useState, type ReactNode } from 'react';
+import { nodeControls, ownsWidget, type RenderWidgetDescriptor } from './nodeControls';
 import { Collapsible } from '@/components/Collapsible';
 import {
   ArrowDownIcon,
@@ -17,9 +17,8 @@ import { WidgetVariationsModal } from '@/components/modals/WidgetVariationsModal
 import { SectionFoldButton } from './SectionFoldButton';
 import { useParameterSectionFoldsStore } from '@/hooks/useParameterSectionFolds';
 import { WidgetControl } from '../../InputControls/WidgetControl';
-import { LoraRow } from '../../InputControls/LoraRow';
 import { widgetControlHasTopPadding } from '../../InputControls/widgetControlSpacing';
-import { NumberControl } from '../../InputControls/NumberControl';
+import { SeedControl } from '@/components/SeedControl/SeedControl';
 import { controlSecondaryButtonClassName } from '../../InputControls/controlStyles';
 import type { WorkflowNode } from '@/api/types';
 import {
@@ -29,10 +28,11 @@ import {
   useWorkflowStore
 } from '@/hooks/useWorkflow';
 import { useI18n } from '@/i18n';
+
 import { useConnectionSectionFoldsStore } from '@/hooks/useConnectionSectionFolds';
 import { connectionButtonDomId } from '@/utils/connectionFlash';
 import { subgraphBoundaryFoldKey } from '@/utils/subgraphBoundaryFold';
-import { SUBGRAPH_INPUT_NODE_ID } from '@/utils/canonicalWorkflowOps';
+import { SUBGRAPH_INPUT_NODE_ID, findSubgraph } from '@/utils/canonicalWorkflowOps';
 import { RowActionsMenu, type RowMenuAction } from './RowActionsMenu';
 import type { PromotableWidget } from '@/utils/promotableWidgets';
 import { widgetRowDomId } from '@/utils/workflowJumpTargets';
@@ -46,7 +46,6 @@ import {
 import { useLoraManagerStore } from '@/hooks/useLoraManager';
 import { useSeedStore } from '@/hooks/useSeed';
 import {
-  applyLoraValuesToText,
   createDefaultLoraEntry,
   extractLoraList,
   findLoraListIndex,
@@ -54,6 +53,7 @@ import {
   mergeLoras,
   normalizeLoraEntry
 } from '@/utils/loraManager';
+import { applyLoraValuesToText } from '@/utils/loraSyntax';
 import {
   buildTriggerWordListFromMessage,
   extractTriggerWordList,
@@ -69,9 +69,6 @@ import { variationOptionsFor } from '@/utils/widgetVariations';
 import { FastGroupsBypasserControls } from './FastGroupsBypasserControls';
 import { supportsPinnedWidgetEditor } from '@/utils/pinnedWidgetSupport';
 import { promotedWidgetKey, resolvePromotedWidgetKeys } from '@/utils/boundaryPromotion';
-
-const CameraControls = lazyPanel(() => import('@/components/ThreeView/CameraControls'), { prefetch: false });
-const BoundingBoxControls = lazyPanel(() => import('@/components/InputControls/BoundingBoxControls'), { prefetch: false });
 
 interface WidgetDescriptor {
   widgetIndex: number;
@@ -90,10 +87,6 @@ interface WidgetDescriptor {
    * boundary actions in the widget menu address.
    */
   inputIndex?: number;
-}
-
-interface RenderWidgetDescriptor extends WidgetDescriptor {
-  source: 'input' | 'widget';
 }
 
 interface NodeCardParametersProps {
@@ -251,17 +244,23 @@ export function NodeCardParameters({
     });
   };
   const syncTriggerWordsForNode = useLoraManagerStore((state) => state.syncTriggerWordsForNode);
-  const seedModeNodeId = promotedSeedModeNodeId ?? node.id;
-  const storedSeedMode = useSeedStore((state) => state.seedModes[seedModeNodeId]);
-  const lastSeedValue = useSeedStore((state) => state.seedLastValues[seedModeNodeId] ?? null);
   const isFastGroupsBypasser = /fast\s+groups/i.test(node.type) && /\(rgthree\)/i.test(node.type);
   const isRgthreeSeedNode = node.type === RGTHREE_SEED_NODE_TYPE;
-  const isCrLoraStackNode = /cr\s*lora\s*stack/i.test(node.type);
   const isLoraManagerNode = isLoraManagerNodeType(node.type);
   const isTriggerWordToggleNode = isTriggerWordToggleNodeType(node.type);
   const seedWidgetIndex = !isKSampler && workflowExists && nodeTypesExists
     ? findSeedWidgetIndex()
     : null;
+  // A seed promoted to the subgraph's boundary takes its mode from this
+  // node's own control_after_generate when it has one: that is the control
+  // stock runs for every instance, and the one the placeholder's row shows.
+  // Only a seed without that control keeps its mode with the placeholder.
+  const seedModeFollowsPlaceholder = promotedSeedModeNodeId !== undefined && !(
+    seedWidgetIndex !== null && hasSeedControlWidget(node, widgetValues[seedWidgetIndex + 1])
+  );
+  const seedModeNodeId = seedModeFollowsPlaceholder ? promotedSeedModeNodeId : node.id;
+  const storedSeedMode = useSeedStore((state) => state.seedModes[seedModeNodeId]);
+  const lastSeedValue = useSeedStore((state) => state.seedLastValues[seedModeNodeId] ?? null);
   // On a placeholder, every promoted seed whose interior widget carries
   // control_after_generate is drawn in its own boundary row as a value + mode
   // pair, and the mode is that interior widget's -- where stock keeps it
@@ -283,7 +282,7 @@ export function NodeCardParameters({
   // resolved descriptor list instead of guessing seedIndex + 1.
   const seedControlIndex = seedWidgetIndex === null
     ? null
-    : promotedSeedModeNodeId !== undefined
+    : seedModeFollowsPlaceholder
       ? null
       : isPlaceholder
         ? (findSeedControlWidgetIndex ? findSeedControlWidgetIndex() : null)
@@ -342,10 +341,15 @@ export function NodeCardParameters({
     const baseName = widget.name.split(': ').pop() ?? widget.name;
     return baseName !== 'seed' && baseName !== 'noise_seed';
   };
-  const genericWidget = (widget: WidgetDescriptor) => !(node.type === 'CreateBoundingBoxes' && ['editor_state', 'last_incoming'].includes(widget.inputName ?? widget.name)) && shouldRenderGenericWidget(widget);
+  const nativeControl = Object.hasOwn(nodeControls, node.type) ? nodeControls[node.type] : undefined;
+  const genericWidget = (widget: WidgetDescriptor) => {
+    const name = widget.inputName ?? widget.name;
+    return !ownsWidget(nativeControl?.owns, name)
+      && shouldRenderGenericWidget(widget);
+  };
   const inputWidgetsToRender = visibleInputWidgets.filter(genericWidget);
   const widgetsToRender = visibleWidgets.filter(genericWidget);
-  const showParameters = visibleWidgets.length > 0 || visibleInputWidgets.length > 0;
+  const showParameters = nativeControl?.alwaysShow || visibleWidgets.length > 0 || visibleInputWidgets.length > 0;
   // A node that is just a single widget with no other input slots (a
   // primitive-like node) gains nothing from popping its only value out, so the
   // pop-out button is suppressed there.
@@ -374,7 +378,7 @@ export function NodeCardParameters({
             ?.find((sg) => sg.id === parentFrame.id)
             ?.nodes?.find((n) => n.id === placeholderNodeId);
 
-    const subgraph = workflow.definitions?.subgraphs?.find((sg) => sg.id === currentFrame.id);
+    const subgraph = findSubgraph(workflow, currentFrame.id);
     return resolvePromotedWidgetKeys(placeholderNode, subgraph);
   }, [workflow, inSubgraphScope, scopeStack]);
   const isPromotedWidget = (widgetName: string): boolean => {
@@ -442,7 +446,7 @@ export function NodeCardParameters({
   ): { slot: number; label: string } | undefined => {
     const frame = scopeStack[scopeStack.length - 1];
     if (frame?.type !== 'subgraph' || !workflow) return undefined;
-    const def = workflow.definitions?.subgraphs?.find((sg) => sg.id === frame.id);
+    const def = findSubgraph(workflow, frame.id);
     if (!def) return undefined;
     const inputName = widget.inputName ?? widget.name;
     const inputSlot = (node.inputs ?? []).findIndex(
@@ -582,7 +586,7 @@ export function NodeCardParameters({
    */
   const menuHeadingJump = (widget: WidgetDescriptor): (() => void) | undefined => {
     if (!isPlaceholder || !workflow) return undefined;
-    const def = workflow.definitions?.subgraphs?.find((sg) => sg.id === node.type);
+    const def = findSubgraph(workflow, node.type);
     const slotIndex = widget.inputIndex ?? -1;
     if (!def || slotIndex < 0) return undefined;
     for (const link of def.links ?? []) {
@@ -876,12 +880,7 @@ export function NodeCardParameters({
     if (workflow && nodeTypes) {
       const textIndex = getWidgetIndexForInput('text');
       if (textIndex !== null && Array.isArray(node.widgets_values)) {
-        const currentText = node.widgets_values[textIndex];
-        const nextText = applyLoraValuesToText(
-          typeof currentText === 'string' ? currentText : '',
-          nextList as Array<{ name: string; strength: number | string; clipStrength?: number | string; active?: boolean; expanded?: boolean }>
-        );
-        updates[textIndex] = nextText;
+        updates[textIndex] = applyLoraValuesToText(node.widgets_values[textIndex], nextList);
       }
     }
     onUpdateNodeWidgets(updates);
@@ -1178,98 +1177,25 @@ export function NodeCardParameters({
     return `${prefix}-${widget.widgetIndex}-${widget.type}-${keySuffix}`;
   };
 
-  const getCrLoraStackGroupMeta = (name: string): { index: number; base: string } | null => {
-    const match = name.match(/^(.*?)[_\s-]?(\d+)$/);
-    if (!match) return null;
-    const index = Number.parseInt(match[2], 10);
-    if (!Number.isFinite(index)) return null;
-    const base = match[1].trim().replace(/[_\s-]+$/, '').toLowerCase();
-    if (!base) return null;
-    return { index, base };
+  const renderWidgets = (): RenderWidgetDescriptor[] => [
+    ...visibleInputWidgets.filter(shouldRenderGenericWidget).map((widget) => ({ ...widget, source: 'input' as const })),
+    ...visibleWidgets.filter(shouldRenderGenericWidget).map((widget) => ({ ...widget, source: 'widget' as const })),
+  ];
+
+  const widgetExtras = (widget: RenderWidgetDescriptor, options = widget.options) => {
+    const pinAllowed = canPinWidget(widget.type, widget.name, widget.options);
+    return {
+      hasError: hasWidgetError(widget),
+      isPromoted: isPromotedWidget(widget.name),
+      labelAccessory: rowMenuFor(widget),
+      isPinned: pinAllowed ? isWidgetPinned(widget.widgetIndex) : false,
+      onTogglePin: pinAllowed ? () => toggleWidgetPin(widget.widgetIndex, widget.name, widget.type, options, widget.inputName) : undefined,
+    };
   };
 
-  const getCrSwitchValue = (value: unknown): boolean => {
-    if (typeof value === 'boolean') return value;
-    if (typeof value === 'number') return value !== 0;
-    if (typeof value === 'string') {
-      const normalized = value.trim().toLowerCase();
-      if (['on', 'true', 'yes', '1'].includes(normalized)) return true;
-      if (['off', 'false', 'no', '0'].includes(normalized)) return false;
-    }
-    return Boolean(value);
-  };
-
-  const buildCrSwitchValue = (current: unknown, enabled: boolean): unknown => {
-    if (typeof current === 'boolean') return enabled;
-    if (typeof current === 'number') return enabled ? 1 : 0;
-    if (typeof current === 'string') {
-      const normalized = current.trim().toLowerCase();
-      if (normalized === 'on' || normalized === 'off') {
-        return enabled ? 'On' : 'Off';
-      }
-      if (normalized === 'true' || normalized === 'false') {
-        return enabled ? 'true' : 'false';
-      }
-      if (normalized === 'yes' || normalized === 'no') {
-        return enabled ? 'Yes' : 'No';
-      }
-    }
-    return enabled;
-  };
-
-  const applyCrLoraComboDisplayOptions = (widget: RenderWidgetDescriptor): Record<string, unknown> | unknown[] | undefined => {
-    if (!isCrLoraStackNode) return widget.options;
-    const groupMeta = getCrLoraStackGroupMeta(widget.name);
-    const isLoraField = Boolean(groupMeta && groupMeta.base.includes('lora'));
-    if (!isLoraField) return widget.options;
-    if (Array.isArray(widget.options)) {
-      return {
-        options: widget.options,
-        stripSafetensorsSuffix: true
-      };
-    }
-    if (widget.options && typeof widget.options === 'object') {
-      return {
-        ...widget.options,
-        stripSafetensorsSuffix: true
-      };
-    }
-    return { stripSafetensorsSuffix: true };
-  };
-
-  const crStackWidgets = useMemo<RenderWidgetDescriptor[]>(() => (
-    [
-      ...inputWidgetsToRender.map((widget) => ({ ...widget, source: 'input' as const })),
-      ...widgetsToRender.map((widget) => ({ ...widget, source: 'widget' as const }))
-    ]
-  ), [inputWidgetsToRender, widgetsToRender]);
-
-  const crStackGroupedWidgets = useMemo(() => {
-    const grouped = new Map<number, RenderWidgetDescriptor[]>();
-    const ungrouped: RenderWidgetDescriptor[] = [];
-    for (const widget of crStackWidgets) {
-      const meta = getCrLoraStackGroupMeta(widget.name);
-      if (!meta) {
-        ungrouped.push(widget);
-        continue;
-      }
-      const current = grouped.get(meta.index) ?? [];
-      current.push(widget);
-      grouped.set(meta.index, current);
-    }
-    const orderedGroups = Array.from(grouped.entries())
-      .sort((a, b) => a[0] - b[0])
-      .map(([index, widgets]) => ({ index, widgets }));
-    return { groups: orderedGroups, ungrouped };
-  }, [crStackWidgets]);
-
-  const handleCrWidgetChange = (widget: RenderWidgetDescriptor) => (newValue: unknown) => {
-    if (widget.source === 'input') {
-      handleInputWidgetChange(widget)(newValue);
-      return;
-    }
-    handleWidgetChange(widget)(newValue);
-  };
+  const handleRenderWidgetChange = (widget: RenderWidgetDescriptor) => widget.source === 'input'
+    ? handleInputWidgetChange(widget)
+    : handleWidgetChange(widget);
 
   if (!showParameters && !isFastGroupsBypasser && !showFastGroupConfig) return null;
 
@@ -1306,6 +1232,15 @@ export function NodeCardParameters({
           const max = typeof seedOptions.max === 'number' ? seedOptions.max : undefined;
           const step = typeof seedOptions.step === 'number' ? seedOptions.step : undefined;
 
+          const seedField = { kind: 'number' as const, props: {
+            name: seedLabel, onChange: handleSeedValueChange(seedIndex), disabled: isBypassed,
+            boundaryAnnotation: seedWidget ? widgetBoundaryAnnotation(seedWidget) : undefined,
+            onBoundaryJump: seedWidget ? widgetBoundaryJump(seedWidget) : undefined,
+            labelAccessory: rowMenuFor(seedMenuWidget), min, max, step,
+            hasError: errorInputNames.has('seed') || errorInputNames.has('noise_seed'),
+            isPromoted: isPromotedSeedBlock,
+          } };
+
           if (hasSeedControl) {
             const controlIndex = seedControlIndex ?? seedIndex + 1;
             // The node's own control_after_generate drives the seed, so pair
@@ -1314,37 +1249,14 @@ export function NodeCardParameters({
             // down in the generic widget list, detached from its control.
             return (
               <WidgetRow nodeId={node.id} widgetIndex={seedIndex} className="seed-control-widget">
-                <NumberControl
-                  name={seedLabel}
-                  value={rawSeedValue}
-                  onChange={handleSeedValueChange(seedIndex)}
-                  disabled={isBypassed}
-                  boundaryAnnotation={seedWidget ? widgetBoundaryAnnotation(seedWidget) : undefined}
-                  onBoundaryJump={seedWidget ? widgetBoundaryJump(seedWidget) : undefined}
-                  labelAccessory={rowMenuFor(seedMenuWidget)}
-                  min={min}
-                  max={max}
-                  step={step}
-                  hasError={errorInputNames.has('seed') || errorInputNames.has('noise_seed')}
-                  isPromoted={isPromotedSeedBlock}
-                />
-                <WidgetControl
-                  name={t('Seed control')}
-                  type="COMBO"
-                  value={seedControlValue}
-                  options={choices}
-                  onChange={handleSeedControlChange(controlIndex)}
-                  isPromoted={isPromotedWidget('control_after_generate')}
-                  compactTrailingControls
-                  labelAccessory={rowMenuFor(syntheticWidget({
-                    widgetIndex: controlIndex,
-                    name: t('Seed control'),
-                    inputName: 'control_after_generate',
-                    type: 'COMBO',
-                    value: seedControlValue,
-                    options: choices,
-                  }))}
-                />
+                <SeedControl value={rawSeedValue} field={seedField} modeControl={{
+                  name: t('Seed control'), type: 'COMBO', value: seedControlValue, options: choices,
+                  onChange: handleSeedControlChange(controlIndex), isPromoted: isPromotedWidget('control_after_generate'), compactTrailingControls: true,
+                  labelAccessory: rowMenuFor(syntheticWidget({
+                    widgetIndex: controlIndex, name: t('Seed control'), inputName: 'control_after_generate',
+                    type: 'COMBO', value: seedControlValue, options: choices,
+                  })),
+                }} />
               </WidgetRow>
             );
           }
@@ -1355,71 +1267,23 @@ export function NodeCardParameters({
           // special mode, matching the desktop rgthree behavior. The actual
           // seed used at queue time is resolved from this special value.
           const displaySeedValue = rawSeedValue;
-          const hasSeedError = errorInputNames.has('seed') || errorInputNames.has('noise_seed');
 
           return (
             <WidgetRow nodeId={node.id} widgetIndex={seedIndex} className="seed-value-widget mb-3">
-              <NumberControl
-                name={seedLabel}
-                value={displaySeedValue}
-                onChange={handleSeedValueChange(seedIndex)}
-                disabled={isBypassed}
-                boundaryAnnotation={seedWidget ? widgetBoundaryAnnotation(seedWidget) : undefined}
-                onBoundaryJump={seedWidget ? widgetBoundaryJump(seedWidget) : undefined}
-                min={min}
-                max={max}
-                step={step}
-                hasError={hasSeedError}
-                isPromoted={isPromotedSeedBlock}
-                labelAccessory={rowMenuFor(seedMenuWidget)}
-              />
-              {!isRgthreeSeedNode && (
-                <WidgetControl
-                  name={t('Seed control')}
-                  type="COMBO"
-                  value={seedMode}
-                  options={baseChoices}
-                  onChange={handleSeedModeValue}
-                  isPromoted={isPromotedSeedBlock}
-                  compactTrailingControls
-                  labelAccessory={rowMenuFor(syntheticWidget({
-                    widgetIndex: seedIndex,
-                    name: t('Seed control'),
-                    inputName: 'control_after_generate',
-                    type: 'COMBO',
-                    value: seedMode,
-                    options: baseChoices,
-                  }))}
-                />
-              )}
-              <div className="grid gap-2 mt-2">
-                <button
-                  type="button"
-                  className={controlSecondaryButtonClassName}
-                  onClick={() => setSeedMode(seedModeNodeId, 'randomize')}
-                  disabled={isBypassed}
-                >
-                  🎲 Randomize each time
-                </button>
-                <button
-                  type="button"
-                  className={controlSecondaryButtonClassName}
-                  onClick={handleSeedNewFixedRandomClick(seedIndex)}
-                  disabled={isBypassed}
-                >
-                  🎲 New fixed random
-                </button>
-                <button
-                  type="button"
-                  className={controlSecondaryButtonClassName}
-                  onClick={handleSeedUseLastClick(seedIndex)}
-                  disabled={isBypassed || typeof lastSeedValue !== 'number'}
-                >
-                  {typeof lastSeedValue === 'number'
-                    ? `♻️ Use last queued seed (${lastSeedValue})`
-                    : '♻️ Use last queued seed'}
-                </button>
-              </div>
+              <SeedControl value={displaySeedValue} field={seedField}
+                modeControl={isRgthreeSeedNode ? undefined : {
+                  name: t('Seed control'), type: 'COMBO', value: seedMode, options: baseChoices,
+                  onChange: handleSeedModeValue, isPromoted: isPromotedSeedBlock, compactTrailingControls: true,
+                  labelAccessory: rowMenuFor(syntheticWidget({
+                    widgetIndex: seedIndex, name: t('Seed control'), inputName: 'control_after_generate',
+                    type: 'COMBO', value: seedMode, options: baseChoices,
+                  })),
+                }}
+                actions={[{ className: 'grid gap-2 mt-2', actions: [
+                  { key: 'randomize', label: '🎲 Randomize each time', className: controlSecondaryButtonClassName, disabled: isBypassed, run: () => setSeedMode(seedModeNodeId, 'randomize') },
+                  { key: 'new', label: '🎲 New fixed random', className: controlSecondaryButtonClassName, disabled: isBypassed, run: handleSeedNewFixedRandomClick(seedIndex) },
+                  { key: 'last', label: typeof lastSeedValue === 'number' ? `♻️ Use last queued seed (${lastSeedValue})` : '♻️ Use last queued seed', className: controlSecondaryButtonClassName, disabled: isBypassed || typeof lastSeedValue !== 'number', run: handleSeedUseLastClick(seedIndex) },
+                ] }]} />
             </WidgetRow>
           );
       })()
@@ -1497,37 +1361,19 @@ export function NodeCardParameters({
         nodeId={node.id} widgetIndex={widget.widgetIndex}
         className="seed-control-widget"
       >
-        <NumberControl
-          name={widgetDisplayLabel(widget) ?? widget.name}
-          value={Number(value ?? 0)}
-          onChange={handleWidgetChange(widget)}
-          disabled={isBypassed}
-          boundaryAnnotation={widgetBoundaryAnnotation(widget)}
-          onBoundaryJump={widgetBoundaryJump(widget)}
-          labelAccessory={rowMenuFor(widget)}
-          min={typeof options.min === 'number' ? options.min : undefined}
-          max={typeof options.max === 'number' ? options.max : undefined}
-          step={typeof options.step === 'number' ? options.step : undefined}
-          hasError={hasWidgetError(widget)}
-          isPromoted={isPromotedWidget(widget.name)}
-        />
-        <WidgetControl
-          name={mentionsSeed(widget.inputName ?? widget.name)
-            ? t('Seed control')
-            : t('Control after generate')}
-          type="COMBO"
-          value={control.mode}
-          options={['fixed', 'randomize', 'increment', 'decrement']}
-          onChange={(value) => updateSubgraphInnerNodeWidget(
-            control.subgraphId,
-            control.node.id,
-            control.controlWidgetIndex,
-            value,
-            'control_after_generate',
-          )}
-          disabled={isBypassed}
-          compactTrailingControls
-        />
+        <SeedControl value={Number(value ?? 0)} field={{ kind: 'number', props: {
+          name: widgetDisplayLabel(widget) ?? widget.name, onChange: handleWidgetChange(widget), disabled: isBypassed,
+          boundaryAnnotation: widgetBoundaryAnnotation(widget), onBoundaryJump: widgetBoundaryJump(widget), labelAccessory: rowMenuFor(widget),
+          min: typeof options.min === 'number' ? options.min : undefined,
+          max: typeof options.max === 'number' ? options.max : undefined,
+          step: typeof options.step === 'number' ? options.step : undefined,
+          hasError: hasWidgetError(widget), isPromoted: isPromotedWidget(widget.name),
+        } }} modeControl={{
+          name: mentionsSeed(widget.inputName ?? widget.name) ? t('Seed control') : t('Control after generate'),
+          type: 'COMBO', value: control.mode, options: ['fixed', 'randomize', 'increment', 'decrement'],
+          onChange: value => updateSubgraphInnerNodeWidget(control.subgraphId, control.node.id, control.controlWidgetIndex, value, 'control_after_generate'),
+          disabled: isBypassed, compactTrailingControls: true,
+        }} />
       </WidgetRow>
     );
   };
@@ -1617,16 +1463,6 @@ export function NodeCardParameters({
     if (!showParameters) return false;
     if (rendersSpecializedSeedBlock) return true;
 
-    if (isCrLoraStackNode) {
-      // Group cards provide their own padded surface. Only a stack consisting
-      // entirely of ungrouped widgets can begin with a standard control.
-      if (crStackGroupedWidgets.groups.length > 0) return false;
-      const firstWidget = crStackGroupedWidgets.ungrouped[0];
-      return firstWidget
-        ? widgetControlHasTopPadding(firstWidget.type, firstWidget.options)
-        : false;
-    }
-
     const firstWidget = orderedWidgetRows[0]?.widget;
     if (firstWidget) {
       return widgetControlHasTopPadding(firstWidget.type, firstWidget.options);
@@ -1674,8 +1510,7 @@ export function NodeCardParameters({
       )}
       {showParameters && (
         <>
-          {(node.type === 'CameraAngle' || node.type === 'CreateCameraInfo') && <Suspense fallback={<div className="h-72" />}><CameraControls node={node} onChange={onUpdateNodeWidgets} disabled={isBypassed} /></Suspense>}
-          {node.type === 'CreateBoundingBoxes' && <Suspense fallback={<div className="h-72" />}><BoundingBoxControls node={node} onChange={onUpdateNodeWidgets} disabled={isBypassed} /></Suspense>}
+          {nativeControl?.render?.({ node, disabled: isBypassed, onChange: onUpdateNodeWidgets, t, widgets: renderWidgets(), widgetExtras, onWidgetChange: handleRenderWidgetChange })}
           {isKSampler && workflowExists && nodeTypesExists && (() => {
             const seedIndex = kSamplerSeedIndex;
             if (seedIndex === null) return null;
@@ -1691,127 +1526,24 @@ export function NodeCardParameters({
 
             return (
               <WidgetRow nodeId={node.id} widgetIndex={seedIndex}>
-                <WidgetControl
-                  name="seed"
-                  displayLabel={widgetDisplayLabel(seedWidget)}
-                  boundaryAnnotation={widgetBoundaryAnnotation(seedWidget)}
-                  onBoundaryJump={widgetBoundaryJump(seedWidget)}
-                  type="INT"
-                  value={seedValue}
-                  onChange={(newValue) => onUpdateNodeWidget(seedIndex, newValue, 'seed')}
-                  disabled={isBypassed}
-                  hasError={errorInputNames.has('seed')}
-                  isPromoted={isPromotedWidget('seed')}
-                  labelAccessory={rowMenuFor(syntheticWidget({
-                    widgetIndex: seedIndex,
-                    name: 'seed',
-                    type: 'INT',
-                    value: seedValue,
-                  }))}
-                />
-                {seedControlIndex < widgetValues.length && !hideSeedControl && (
-                  <WidgetControl
-                    name={t('Control mode')}
-                    type="COMBO"
-                    value={seedControlValue}
-                    options={seedControlChoices}
-                    onChange={handleSeedControlChange(seedControlIndex)}
-                    isPromoted={isPromotedWidget('control_after_generate')}
-                    compactTrailingControls
-                    labelAccessory={rowMenuFor(syntheticWidget({
-                      widgetIndex: seedControlIndex,
-                      name: t('Control mode'),
-                      inputName: 'control_after_generate',
-                      type: 'COMBO',
-                      value: seedControlValue,
-                      options: seedControlChoices,
-                    }))}
-                  />
-                )}
+                <SeedControl value={seedValue} field={{ kind: 'widget', props: {
+                  name: 'seed', displayLabel: widgetDisplayLabel(seedWidget), boundaryAnnotation: widgetBoundaryAnnotation(seedWidget), onBoundaryJump: widgetBoundaryJump(seedWidget),
+                  type: 'INT', onChange: newValue => onUpdateNodeWidget(seedIndex, newValue, 'seed'), disabled: isBypassed,
+                  hasError: errorInputNames.has('seed'), isPromoted: isPromotedWidget('seed'),
+                  labelAccessory: rowMenuFor(syntheticWidget({ widgetIndex: seedIndex, name: 'seed', type: 'INT', value: seedValue })),
+                } }} modeControl={seedControlIndex < widgetValues.length && !hideSeedControl ? {
+                  name: t('Control mode'), type: 'COMBO', value: seedControlValue, options: seedControlChoices,
+                  onChange: handleSeedControlChange(seedControlIndex), isPromoted: isPromotedWidget('control_after_generate'), compactTrailingControls: true,
+                  labelAccessory: rowMenuFor(syntheticWidget({
+                    widgetIndex: seedControlIndex, name: t('Control mode'), inputName: 'control_after_generate',
+                    type: 'COMBO', value: seedControlValue, options: seedControlChoices,
+                  })),
+                } : undefined} />
               </WidgetRow>
             );
           })()}
           {!seedBlockDrawsInline && promotedSeedBlock}
-          {isCrLoraStackNode ? (
-            <>
-              <div className="space-y-3">
-                {crStackGroupedWidgets.groups.map(({ index, widgets }) => {
-                  const part = (base: string) => widgets.find((widget) => getCrLoraStackGroupMeta(widget.name)?.base === base);
-                  const switchWidget = part('switch');
-                  const loraWidget = part('lora_name');
-                  const modelWidget = part('model_weight');
-                  const clipWidget = part('clip_weight');
-                  const rest = widgets.filter((widget) => ![switchWidget, loraWidget, modelWidget, clipWidget].includes(widget));
-                  // Pins, row menus, errors and promotion still belong to each widget.
-                  const extras = (widget: RenderWidgetDescriptor) => {
-                    const pinAllowed = canPinWidget(widget.type, widget.name, widget.options);
-                    return {
-                      hasError: hasWidgetError(widget),
-                      isPromoted: isPromotedWidget(widget.name),
-                      labelAccessory: rowMenuFor(widget),
-                      isPinned: pinAllowed ? isWidgetPinned(widget.widgetIndex) : false,
-                      onTogglePin: pinAllowed ? () => toggleWidgetPin(widget.widgetIndex, widget.name, widget.type, applyCrLoraComboDisplayOptions(widget), widget.inputName) : undefined,
-                    };
-                  };
-                  const numberField = (widget: RenderWidgetDescriptor) => ({
-                    ...extras(widget), name: widget.name, value: Number(widget.value), options: widget.options as Record<string, unknown>,
-                    onChange: handleCrWidgetChange(widget),
-                  });
-                  if (!loraWidget || !modelWidget) return null;
-                  return (
-                    <div key={`cr-lora-stack-group-${index}`} className="space-y-2">
-                      <LoraRow
-                        index={index - 1}
-                        disabled={isBypassed}
-                        enabled={switchWidget ? {
-                          value: getCrSwitchValue(switchWidget.value),
-                          onChange: (next) => handleCrWidgetChange(switchWidget)(buildCrSwitchValue(switchWidget.value, next)),
-                        } : undefined}
-                        lora={{ ...extras(loraWidget), name: loraWidget.name, value: String(loraWidget.value ?? ''), options: applyCrLoraComboDisplayOptions(loraWidget), onChange: handleCrWidgetChange(loraWidget) }}
-                        strength={numberField(modelWidget)}
-                        clipStrength={clipWidget ? numberField(clipWidget) : undefined}
-                      />
-                      {rest.map((widget) => (
-                        <WidgetControl
-                          key={getWidgetKey(widget, 'cr-lora-widget')}
-                          name={widget.name}
-                          type={widget.type}
-                          value={widget.value}
-                          options={applyCrLoraComboDisplayOptions(widget)}
-                          onChange={handleCrWidgetChange(widget)}
-                          disabled={isBypassed}
-                          {...extras(widget)}
-                        />
-                      ))}
-                    </div>
-                  );
-                })}
-              </div>
-              {crStackGroupedWidgets.ungrouped.map((widget) => {
-                const pinAllowed = canPinWidget(widget.type, widget.name, widget.options);
-                const widgetOptions = applyCrLoraComboDisplayOptions(widget);
-                return (
-                  <div key={getWidgetKey(widget, 'cr-lora-ungrouped')} className={isBypassed ? 'opacity-80' : ''}>
-                    <WidgetControl
-                      name={widget.name}
-                      type={widget.type}
-                      value={widget.value}
-                      options={widgetOptions}
-                      onChange={handleCrWidgetChange(widget)}
-                      disabled={isBypassed}
-                      isPinned={pinAllowed ? isWidgetPinned(widget.widgetIndex) : false}
-                      onTogglePin={pinAllowed ? () => toggleWidgetPin(widget.widgetIndex, widget.name, widget.type, widgetOptions, widget.inputName) : undefined}
-                      hasError={hasWidgetError(widget)}
-                      isPromoted={isPromotedWidget(widget.name)}
-                      labelAccessory={rowMenuFor(widget)}
-                    />
-                  </div>
-                );
-              })}
-            </>
-          ) : (
-            orderedWidgetRows.map((row) => row.node)
-          )}
+          {orderedWidgetRows.map((row) => row.node)}
           {node.type === 'PrimitiveNode' && (() => {
             const outputType = node.outputs?.[0]?.type;
             const normalizedType = String(outputType).toUpperCase();

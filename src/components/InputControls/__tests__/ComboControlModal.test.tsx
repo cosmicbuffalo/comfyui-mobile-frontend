@@ -112,6 +112,27 @@ describe('ComboControl modal picker', () => {
     expect(menu?.textContent).not.toContain('SDXL/paint_style.safetensors');
   });
 
+  it('opens a model picker in full on a mouse too when it has a base-model filter to offer', async () => {
+    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false, media: '(pointer: coarse)', addEventListener: () => {}, removeEventListener: () => {} })));
+    const files = ['a.safetensors', 'b.safetensors', 'c.safetensors', 'd.safetensors', 'e.safetensors'];
+    await act(async () => {
+      root.render(
+        <ComboControl
+          containerClass=""
+          name="lora_name"
+          value="a.safetensors"
+          options={{ options: files, modelLookup: (value: string) => ({ model_name: value, base_model: value === 'a.safetensors' ? 'Flux.1 D' : 'SDXL 1.0' }) }}
+          onChange={() => {}}
+          hasPin={false}
+        />,
+      );
+    });
+    await act(async () => {
+      container.querySelector<HTMLElement>('.combo-control-trigger')?.click();
+    });
+    expect(document.body.querySelector('[aria-label="Filter by base model"]')).not.toBeNull();
+  });
+
   it('only offers the base-model filter when it can narrow the list', async () => {
     const renderWith = async (baseModels: Record<string, string | undefined>) => {
       await act(async () => {
