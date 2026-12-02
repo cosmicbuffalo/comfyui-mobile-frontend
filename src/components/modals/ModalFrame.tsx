@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { Z_LAYERS } from '@/components/zLayers';
 
 interface ModalFrameProps {
   onClose: () => void;
@@ -14,7 +15,8 @@ export function ModalFrame({
   return (
     <div
       className="fixed inset-0 bg-black/50 flex items-center justify-center p-4"
-      style={{ zIndex }}
+      // Never under the bars: the backdrop dims the whole window.
+      style={{ zIndex: Math.max(zIndex, Z_LAYERS.aboveBottomBar) }}
       onClick={onClose}
       role="dialog"
       aria-modal="true"

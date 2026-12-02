@@ -200,11 +200,11 @@ describe('Dialog keyboard actions', () => {
     });
 
     const dialogRoot = document.querySelector<HTMLElement>('[data-dialog-root="true"]');
-    expect(dialogRoot?.style.top).toBe('0px');
-    expect(dialogRoot?.style.bottom).toBe('0px');
+    expect(dialogRoot?.style.paddingTop).toBe('');
+    expect(dialogRoot?.style.paddingBottom).toBe('');
   });
 
-  it('leaves room for the chrome bars when no viewer is open', async () => {
+  it('dims the chrome bars and keeps the dialog clear of them when no viewer is open', async () => {
     await act(async () => {
       root.render(
         <Dialog
@@ -216,8 +216,10 @@ describe('Dialog keyboard actions', () => {
     });
 
     const dialogRoot = document.querySelector<HTMLElement>('[data-dialog-root="true"]');
-    expect(dialogRoot?.style.top).toBe('var(--top-bar-offset, 0px)');
-    expect(dialogRoot?.style.bottom).toBe('var(--bottom-bar-offset, 0px)');
+    // The backdrop spans the window; only the dialog itself clears the bars.
+    expect(dialogRoot?.style.top).toBe('');
+    expect(dialogRoot?.style.paddingTop).toBe('calc(var(--top-bar-offset, 0px) + 1rem)');
+    expect(dialogRoot?.style.paddingBottom).toBe('calc(var(--bottom-bar-offset, 0px) + 1rem)');
   });
 
   it('remains interactive when rendered inside a pointer-events-none overlay', async () => {
