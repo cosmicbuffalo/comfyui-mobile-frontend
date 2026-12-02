@@ -55,11 +55,12 @@ export async function sendSubscription(
   return response.json();
 }
 
-export async function removeSubscription(endpoint: string): Promise<void> {
+export async function removeSubscription(endpoint: string, signal?: AbortSignal): Promise<void> {
   await fetch('/mobile/api/push/unsubscribe', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ endpoint }),
+    signal,
   });
 }
 

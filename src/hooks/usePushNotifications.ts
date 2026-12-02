@@ -35,6 +35,8 @@ function isStandalone(): boolean {
   );
 }
 
+const SERVER_REMOVAL_TIMEOUT_MS = 4000;
+
 /**
  * Best-effort teardown of this browser's push registration, for sign-out.
  *
@@ -53,7 +55,14 @@ export async function teardownPushSubscription({ removeOnServer = true } = {}): 
     const registration = await navigator.serviceWorker.getRegistration(SW_SCOPE);
     const subscription = await registration?.pushManager.getSubscription();
     if (!subscription) return;
-    if (removeOnServer) await removeSubscription(subscription.endpoint).catch(() => {});
+    if (removeOnServer) {
+      // Bounded: a connection that stalls instead of failing would otherwise
+      // hold the sign-out, and the browser unsubscribe below, forever.
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), SERVER_REMOVAL_TIMEOUT_MS);
+      await removeSubscription(subscription.endpoint, controller.signal).catch(() => {});
+      clearTimeout(timer);
+    }
     await subscription.unsubscribe().catch(() => {});
   } catch {
     // Best-effort by contract.
