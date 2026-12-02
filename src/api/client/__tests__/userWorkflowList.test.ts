@@ -4,7 +4,7 @@ import {
 } from '../userWorkflowList';
 import {
   createUserWorkflowFolder, deleteUserWorkflow, deleteUserWorkflowFolder,
-  renameUserWorkflowEntry, saveUserWorkflow,
+  renameUserWorkflowEntry, saveUserWorkflow, WorkflowSaveConflictError,
 } from '../workflows';
 import type { Workflow } from '@/api/types';
 
@@ -44,6 +44,16 @@ it('never repopulates with a response started before a successful mutation', asy
   expect(await first).toEqual(files('saved'));
   expect(getUserWorkflowListSnapshot().files).toEqual(files('saved')); expect(fetch).toHaveBeenCalledTimes(3);
 });
+it('refuses an occupied destination on create-only save', async () => {
+  const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 409 }));
+  vi.stubGlobal('fetch', fetch);
+  const workflow = { nodes: [], links: [] } as unknown as Workflow;
+  await expect(saveUserWorkflow('saved.json', workflow, false)).rejects.toThrow(WorkflowSaveConflictError);
+  expect(fetch).toHaveBeenCalledWith(
+    '/api/userdata/workflows%2Fsaved.json?overwrite=false', expect.objectContaining({ method: 'POST' }),
+  );
+});
+
 it('invalidates after each successful save, deletion, rename/move and folder mutation', async () => {
   const fetch = vi.fn(async (_url: string, options?: RequestInit) => options?.method ? new Response(null, { status: 204 }) : response('file'));
   vi.stubGlobal('fetch', fetch);

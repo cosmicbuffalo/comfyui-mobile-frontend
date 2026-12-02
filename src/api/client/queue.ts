@@ -1,3 +1,4 @@
+import { responseErrorMessage } from './errorMessage';
 import type { QueueInfo, History } from '../types';
 import type { QueueWorkflowDiff } from '@/utils/workflowDiff';
 
@@ -16,6 +17,47 @@ export async function getHistory(maxItems?: number): Promise<History> {
   // this endpoint is what rebuilds completed queue cards after an app restart.
   const response = await fetch(url, { cache: 'no-store' });
   if (!response.ok) throw new Error('Failed to fetch history');
+  return response.json();
+}
+
+export interface HistoryPage {
+  history: History;
+  hasMore: boolean;
+  // False when none of the `before` runs is still in history.
+  cursorFound: boolean;
+  visibilityRevision?: string;
+}
+
+/**
+ * The runs completed just before the earliest of `before` (the client's oldest
+ * few), newest-last like /history. Null when the mobile backend lacks the
+ * route (a server not restarted after an update): callers fall back to
+ * growing the /history window.
+ */
+export async function getHistoryPage(before: string[], maxItems: number): Promise<HistoryPage | null> {
+  const params = new URLSearchParams({ max_items: String(maxItems) });
+  for (const id of before) params.append('before', id);
+  const response = await fetch(`/mobile/api/history-page?${params}`, { cache: 'no-store' });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error('Failed to fetch history page');
+  const data = await response.json();
+  return {
+    history: (data?.history ?? {}) as History,
+    hasMore: data?.has_more === true,
+    cursorFound: data?.cursor_found !== false,
+    ...(typeof data?.visibility_revision === 'string' ? { visibilityRevision: data.visibility_revision } : {}),
+  };
+}
+
+/** One run, using the same ownership and visibility policy as the paged list. */
+export async function getHistoryItem(promptId: string, allowLegacy = true): Promise<History> {
+  const id = encodeURIComponent(promptId);
+  const options: RequestInit = { cache: 'no-store' };
+  let response = await fetch(`/mobile/api/history-item/${id}`, options);
+  if (response.status === 404 && allowLegacy) {
+    response = await fetch(`/api/history/${id}`, options);
+  }
+  if (!response.ok) throw new Error('Failed to fetch history item');
   return response.json();
 }
 
@@ -45,43 +87,52 @@ export async function promptHasHistory(promptId: string): Promise<boolean | null
   }
 }
 
-// Total number of runs in ComfyUI's history, and how many came from hidden
-// workflows (the frontend pages /history with max_items, so it only knows the
-// loaded count). Returns null if the mobile backend endpoint isn't available
-// (e.g. server not restarted after an update).
-export async function getHistoryCount(): Promise<{ count: number; hiddenCount: number } | null> {
+// Total number of runs in ComfyUI's history (the frontend pages /history with
+// max_items, so it only knows the loaded count), and how many of those runs
+// came from a workflow the user has hidden. Returns null if the mobile backend
+// endpoint isn't available (e.g. server not restarted after an update);
+// `hidden` is null on a server too old to report the tally.
+export async function getHistoryCount(): Promise<{ total: number; hidden: number | null } | null> {
   try {
     const response = await fetch(`/mobile/api/history-count`, { cache: 'no-store' });
     if (!response.ok) return null;
     const data = await response.json();
     if (typeof data.count !== 'number') return null;
     return {
-      count: data.count,
-      hiddenCount: typeof data.hidden_count === 'number' ? data.hidden_count : 0,
+      total: data.count,
+      hidden: typeof data.hidden_count === 'number' ? data.hidden_count : null,
     };
   } catch {
     return null;
   }
 }
 
-export async function interruptExecution(): Promise<void> {
-  await fetch(`/api/interrupt`, { method: 'POST' });
+/** Stock `api.interrupt`: names the job, so core only stops it if it is still the one running. */
+export async function interruptExecution(promptId?: string | null): Promise<void> {
+  const response = await fetch(`/api/interrupt`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: promptId ? JSON.stringify({ prompt_id: promptId }) : undefined,
+  });
+  if (!response.ok) throw new Error(`Interrupt failed: ${response.status}`);
 }
 
 export async function clearQueue(): Promise<void> {
-  await fetch(`/api/queue`, {
+  const response = await fetch(`/api/queue`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ clear: true })
   });
+  if (!response.ok) throw new Error(`Clearing the queue failed: ${response.status}`);
 }
 
 export async function deleteQueueItem(promptId: string): Promise<void> {
-  await fetch(`/api/queue`, {
+  const response = await fetch(`/api/queue`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ delete: [promptId] })
   });
+  if (!response.ok) throw new Error(`Deleting the queue item failed: ${response.status}`);
 }
 
 export interface PromptQueueRequest {
@@ -95,6 +146,7 @@ export interface PromptQueueRequest {
   // ComfyUI assigns front submissions a negative queue number, placing them
   // ahead of prompts that are still pending (without interrupting a running one).
   front?: boolean;
+  partial_execution_targets?: string[];
 }
 
 export interface PromptQueueResponse {
@@ -112,9 +164,7 @@ export async function queuePrompt(
   });
   if (!response.ok) {
     const data = await response.json().catch(() => null) as { error?: unknown } | null;
-    const message = typeof data?.error === 'string'
-      ? data.error
-      : 'Failed to queue prompt';
+    const message = responseErrorMessage(data) ?? 'Failed to queue prompt';
     throw new Error(message);
   }
   return response.json();

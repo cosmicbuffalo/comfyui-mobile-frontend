@@ -35,6 +35,7 @@ export interface LoraManagerModel {
   model_name: string;
   file_name: string; // stem, no extension
   preview_url: string; // already a usable relative URL; may end .mp4/.webm
+  preview_nsfw_level?: number; // CivitAI's rating of the preview; 0 when unrated
   base_model: string; // e.g. "Illustrious", "SDXL 1.0", "Flux.1 D"
   folder: string;
   sha256: string;
@@ -270,6 +271,8 @@ export interface CivitaiStatus {
   forcedByEnvironment: boolean;
   /** Multiuser, and this user is not an admin. Absent on older nodes. */
   adminOnly?: boolean;
+  /** This user may start lookups (the fetch routes' rule). Absent on older nodes. */
+  mayLookUp?: boolean;
 }
 
 export async function getCivitaiStatus(): Promise<CivitaiStatus> {
@@ -282,7 +285,7 @@ export async function getCivitaiStatus(): Promise<CivitaiStatus> {
 // have no metadata yet. The server queues the lookups and answers at once
 // (hashing a large checkpoint can take minutes), so this polls until nothing
 // is pending. Resolves true once they finish; false on failure or timeout.
-export const FETCH_MISSING_POLL_MS = 2_000;
+const FETCH_MISSING_POLL_MS = 2_000;
 const FETCH_MISSING_TIMEOUT_MS = 15 * 60_000;
 
 export async function fetchMissingStandalone(

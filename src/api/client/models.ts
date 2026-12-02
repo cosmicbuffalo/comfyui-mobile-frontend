@@ -1,3 +1,4 @@
+
 export interface LoraManagerRegistryNode {
   node_id: number;
   graph_id: string;
@@ -45,4 +46,3 @@ export async function requestTriggerWords(
   if (!response.ok) throw new Error('Failed to fetch trigger words');
 }
 
-// User workflows API
