@@ -234,12 +234,45 @@ describe('queue recovery', () => {
     );
 
     const first = useQueueStore.getState().restoreLostJobs({ auto: true });
-    await useQueueStore.getState().restoreLostJobs({ auto: true });
+    const second = useQueueStore.getState().restoreLostJobs({ auto: true });
     expect(mockQueuePrompt).toHaveBeenCalledTimes(1);
 
     release({ prompt_id: 'restored-prompt', number: 9 });
-    await first;
+    await Promise.all([first, second]);
     expect(mockQueuePrompt).toHaveBeenCalledTimes(1);
+    expect(useQueueStore.getState().isRestoringLostJobs).toBe(false);
+  });
+
+  it('retries on the later caller when the in-flight restore fails', async () => {
+    useQueueStore.setState({
+      isRestoringLostJobs: false,
+      shadowQueueJobs: {
+        'lost-pending': {
+          originalPromptId: 'lost-pending',
+          prompt: { node: {} },
+          extraData: {},
+          outputsToExecute: ['9'],
+          number: 4,
+          status: 'pending',
+          queuedAt: 1000,
+        },
+      },
+      recoverableJobIds: ['lost-pending'],
+    });
+    let fail: (err: Error) => void = () => {};
+    mockQueuePrompt.mockClear();
+    mockQueuePrompt.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { fail = reject; }) as never,
+    );
+
+    const first = useQueueStore.getState().restoreLostJobs({ auto: true });
+    const second = useQueueStore.getState().restoreLostJobs({ auto: true });
+    fail(new Error('link dropped'));
+    await expect(first).rejects.toThrow('link dropped');
+    await second;
+
+    expect(mockQueuePrompt).toHaveBeenCalledTimes(2);
+    expect(useQueueStore.getState().recoverableJobIds).toEqual([]);
     expect(useQueueStore.getState().isRestoringLostJobs).toBe(false);
   });
 
