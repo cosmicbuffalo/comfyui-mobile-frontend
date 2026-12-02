@@ -1389,6 +1389,23 @@ export function useWebSocket() {
           const queueState = useQueueStore.getState();
           const workflowState = useWorkflowStore.getState();
           const identifiedSince = reconnectIdentifiedPromptsRef.current;
+          // A run that ended while disconnected never sent its terminal
+          // frame, so its tab still shows it executing. Read after the
+          // restore so a tab just handed its next run is not cleared.
+          const sweepStaleSessions = (runningIds: Set<string>) => {
+            const current = useWorkflowStore.getState();
+            const staleSessions: Array<[string, string | null | undefined]> = [
+              [current.activeSessionId ?? '', current.executingPromptId],
+              ...Object.entries(current.parkedSessions).map(
+                ([id, snapshot]): [string, string | null | undefined] => [id, snapshot.executingPromptId],
+              ),
+            ];
+            for (const [id, promptId] of staleSessions) {
+              if (id && promptId && !runningIds.has(promptId) && !identifiedSince.has(promptId)) {
+                setExecutionState(false, null, null, 0, null, id);
+              }
+            }
+          };
           // A prompt that reported itself after the read began is newer than
           // the snapshot: neither restore it nor sweep it from that snapshot.
           const runningItem = queueState.running.find(
@@ -1408,22 +1425,7 @@ export function useWebSocket() {
                 setExecutionState(true, null, runningItem.prompt_id, 0, null, sessionId);
               }
             }
-            // A run that ended while disconnected never sent its terminal
-            // frame, so its tab still shows it executing. Read after the
-            // restore so a tab just handed its next run is not cleared.
-            const runningIds = new Set(queueState.running.map((item) => item.prompt_id));
-            const current = useWorkflowStore.getState();
-            const staleSessions: Array<[string, string | null | undefined]> = [
-              [current.activeSessionId ?? '', current.executingPromptId],
-              ...Object.entries(current.parkedSessions).map(
-                ([id, snapshot]): [string, string | null | undefined] => [id, snapshot.executingPromptId],
-              ),
-            ];
-            for (const [id, promptId] of staleSessions) {
-              if (id && promptId && !runningIds.has(promptId) && !identifiedSince.has(promptId)) {
-                setExecutionState(false, null, null, 0, null, id);
-              }
-            }
+            sweepStaleSessions(new Set(queueState.running.map((item) => item.prompt_id)));
           } else if (identifiedSince.size === 0) {
             const loopOwner = workflowState.infiniteLoopSessionId;
             const loopOwnerExists = Boolean(
@@ -1437,6 +1439,11 @@ export function useWebSocket() {
               loopOwnerExists &&
               useGenerationSettingsStore.getState().infiniteModeEnabled,
             );
+          } else {
+            // Something identified itself during the read, so a whole-store
+            // reset would clobber it; still clear the tabs the restart left
+            // executing a prompt that never reported in.
+            sweepStaleSessions(new Set());
           }
 
           reconnectQueuePendingRef.current = false;
