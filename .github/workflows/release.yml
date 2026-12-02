@@ -57,7 +57,19 @@ jobs:
           git tag "${TAG}" "${GITHUB_SHA}"
           git push origin "refs/tags/${TAG}"
 
+      # A manual run for a version that is already released (a registry
+      # retry) leaves that release alone: the action below refuses to update a
+      # published release and would fail the run.
+      - name: Check for a published release
+        id: existing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          STATE=$(gh release view "${{ steps.version.outputs.tag }}" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease' 2>/dev/null || true)
+          if [ "$STATE" = "false" ]; then echo "published=true" >> "$GITHUB_OUTPUT"; fi
+
       - name: Create and publish the release
+        if: ${{ steps.existing.outputs.published != 'true' }}
         uses: ncipollo/release-action@v1
         with:
           tag: ${{ steps.version.outputs.tag }}
