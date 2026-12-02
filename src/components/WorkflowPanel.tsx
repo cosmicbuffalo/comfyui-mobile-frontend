@@ -1625,7 +1625,10 @@ export const WorkflowPanel = memo(function WorkflowPanel({
             // have followed the hold.
             style={{
               ...bookmarkListMaskStyle,
-              touchAction: isBookmarkRepositioning ? "none" : "pan-y",
+              // Also `none` on a phone when the list has nothing to scroll, so
+              // an up or down flick reaches the bar and puts it away instead of
+              // being taken as a pan that goes nowhere.
+              touchAction: isBookmarkRepositioning || (!isDesktop && !bookmarkListOverflows) ? "none" : "pan-y",
             }}
           >
             {bookmarkEntries.map((entry, index) => isDesktop ? (

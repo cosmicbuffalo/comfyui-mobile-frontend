@@ -877,16 +877,12 @@ export function useBookmarkBar(deps: BookmarkBarDeps) {
       const dx = event.clientX - pointerState.startX;
       const dy = event.clientY - pointerState.startY;
       const dt = Date.now() - pointerState.startTime;
-      if (!isDesktop && Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) && dt < 500) {
-        // Toward the edge it is pinned to means "get out of the way"; away from
-        // it still means "move to the other side". One gesture, read by its
-        // direction, because both are about where the bar should sit.
-        const towardPinnedEdge = bookmarkBarSide === "left" ? dx < 0 : dx > 0;
-        if (towardPinnedEdge) {
-          setBookmarkBarCollapsed(true);
-        } else {
-          setBookmarkBarPosition({ side: bookmarkBarSide === "left" ? "right" : "left" });
-        }
+      if (!isDesktop && Math.hypot(dx, dy) > 40 && dt < 500) {
+        // Any flick puts the bar away, whichever way it goes: on a phone the
+        // bar is too narrow to aim a sideways one at. A list long enough to
+        // scroll takes vertical drags for itself and never reaches here.
+        // Changing sides is done by holding the bar and carrying it across.
+        setBookmarkBarCollapsed(true);
         // A flick that began on a bookmark still ends in that button's click.
         // Without swallowing it, swiping the bar away would also navigate to
         // whichever bookmark the finger happened to start on.
@@ -894,13 +890,11 @@ export function useBookmarkBar(deps: BookmarkBarDeps) {
       }
     },
     [
-      bookmarkBarSide,
       clearBookmarkLongPress,
       finalizeBookmarkPosition,
       isBookmarkDragging,
       isBookmarkRepositioning,
       isDesktop,
-      setBookmarkBarPosition,
       setBookmarkBarCollapsed,
       stopBookmarkRepositioning,
     ],

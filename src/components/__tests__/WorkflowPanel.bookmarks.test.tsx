@@ -903,8 +903,8 @@ describe('WorkflowPanel bookmark navigation', () => {
     Object.defineProperty(element, 'offsetHeight', { value: height, configurable: true });
   }
 
-  /** A short, fast, mostly-horizontal touch release — the flick. */
-  async function flickBar(bar: HTMLElement, fromX: number, toX: number) {
+  /** A short, fast touch release — the flick. Sideways unless `toY` is given. */
+  async function flickBar(bar: HTMLElement, fromX: number, toX: number, toY = 118) {
     // jsdom does not implement capture; the handler only needs it to exist.
     bar.setPointerCapture = vi.fn();
     bar.releasePointerCapture = vi.fn();
@@ -919,24 +919,23 @@ describe('WorkflowPanel bookmark navigation', () => {
         bubbles: true,
         pointerType: 'touch',
         clientX: toX,
-        clientY: 118,
+        clientY: toY,
       }));
     });
   }
 
-  it('flips the bar to the opposite side on a flick away from its edge', async () => {
+  it.each([
+    { direction: 'away from its edge', toX: 100, toY: 118 },
+    { direction: 'upwards', toX: 160, toY: 60 },
+    { direction: 'downwards', toX: 160, toY: 180 },
+  ])('collapses the bar on a flick $direction, keeping its side', async ({ toX, toY }) => {
     await renderMobileBookmarkBar();
-    const bar = barElement();
-    expect(bar.style.right).toBe('0.75rem');
+    expect(barElement().style.right).toBe('0.75rem');
 
-    // Pinned right, flicked left: the bar is being sent across, not dismissed.
-    await flickBar(bar, 160, 100);
+    await flickBar(barElement(), 160, toX, toY);
 
-    expect(useBookmarksStore.getState().bookmarkBarSide).toBe('left');
-    expect(useBookmarksStore.getState().bookmarkBarCollapsed).toBe(false);
-    // And the bar actually re-anchors on the other edge of the panel.
-    expect(bar.style.left).toBe('0.75rem');
-    expect(bar.style.right).toBe('');
+    expect(useBookmarksStore.getState().bookmarkBarCollapsed).toBe(true);
+    expect(useBookmarksStore.getState().bookmarkBarSide).toBe('right');
   });
 
   it('collapses the bar on a flick toward the edge it is pinned to', async () => {
@@ -1067,6 +1066,14 @@ describe('WorkflowPanel bookmark navigation', () => {
     // Otherwise a sideways drag on an entry is eaten as a horizontal scroll
     // that rubber-bands back, and never reaches the collapse gesture.
     expect(list.className).toContain('overflow-x-hidden');
+    // With nothing to scroll, the list leaves every drag to the bar, so an up
+    // or down flick collapses it.
+    expect(list.style.touchAction).toBe('none');
+
+    // Once there are more bookmarks than fit, vertical drags scroll the list.
+    Object.defineProperty(list, 'scrollHeight', { value: 600, configurable: true });
+    Object.defineProperty(list, 'clientHeight', { value: 200, configurable: true });
+    await act(async () => { list.dispatchEvent(new Event('scroll', { bubbles: true })); });
     expect(list.style.touchAction).toBe('pan-y');
   });
 
