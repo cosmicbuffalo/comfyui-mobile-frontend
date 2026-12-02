@@ -8,11 +8,9 @@ import { useDismissOnOutsideClick } from '@/hooks/useDismissOnOutsideClick';
 import { useDeleteRejectedShortcut } from '@/hooks/useDeleteRejectedShortcut';
 import { useAnyMediaViewerOpen } from '@/hooks/useAnyMediaViewerOpen';
 import { MEDIA_VIEWER_Z_INDEX } from '@/components/ImageViewer/MediaViewer';
-import {
-  deleteRejectedOutputs,
-  QUEUE_REJECT_SOURCES,
-  rejectedIdsForSources,
-} from '@/utils/deleteRejectedOutputs';
+import { deleteRejectedOutputs } from '@/utils/deleteRejectedOutputs';
+import { describeRejectedDeletion } from '@/utils/rejectedSources';
+import { useRejectedSourcesLoaded } from '@/hooks/useRejectedSourcesLoaded';
 import { useI18n } from '@/i18n';
 import { Dialog } from '@/components/modals/Dialog';
 import { QueueTopBarMenu } from './QueueTopBarMenu';
@@ -26,9 +24,9 @@ export function QueueTopBarControls() {
   const setCurrentPanel = useNavigationStore((s) => s.setCurrentPanel);
   const clearHistory = useHistoryStore((s) => s.clearHistory);
   const clearQueue = useQueueStore((s) => s.clearQueue);
-  const rejectedCount = useOutputsStore(
-    (s) => rejectedIdsForSources(s.rejected, QUEUE_REJECT_SOURCES).length,
-  );
+  const rejectedIds = useOutputsStore((s) => s.rejected);
+  const rejectedCount = rejectedIds.length;
+  const rejectedLoaded = useRejectedSourcesLoaded(menuOpen);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const viewerOpen = useAnyMediaViewerOpen();
@@ -44,7 +42,7 @@ export function QueueTopBarControls() {
   // reaches the queue's own delete-rejected (outputs + temp) here and the
   // outputs panel's source-scoped one there.
   useDeleteRejectedShortcut({
-    enabled: rejectedCount > 0,
+    enabled: rejectedCount > 0 && rejectedLoaded,
     onTrigger: () => setDeleteRejectedConfirmOpen(true),
   });
 
@@ -60,6 +58,7 @@ export function QueueTopBarControls() {
         onOpenClearHistoryConfirm={() => setClearHistoryConfirmOpen(true)}
         onOpenCancelPendingConfirm={() => setCancelPendingConfirmOpen(true)}
         onOpenDeleteRejectedConfirm={() => setDeleteRejectedConfirmOpen(true)}
+        deleteRejectedAvailable={rejectedLoaded}
       />
       {cancelPendingConfirmOpen && createPortal(
         <Dialog
@@ -92,7 +91,7 @@ export function QueueTopBarControls() {
           title={rejectedCount === 1
             ? t('Delete {count} rejected output?', { count: rejectedCount })
             : t('Delete {count} rejected outputs?', { count: rejectedCount })}
-          description={t("This permanently deletes the files marked as rejected from your server's output folder and removes them from the queue. This can't be undone.")}
+          description={describeRejectedDeletion(rejectedIds, t)}
           // The chord that opens this works from inside the full-screen viewer
           // too, where a dialog at the default layer would mount underneath the
           // overlay: invisible, unclickable, and focused on Delete.
@@ -105,9 +104,10 @@ export function QueueTopBarControls() {
             },
             {
               label: t('Delete rejected'),
+              autoFocus: true,
               onClick: () => {
                 void (async () => {
-                  await deleteRejectedOutputs(QUEUE_REJECT_SOURCES);
+                  await deleteRejectedOutputs();
                   setDeleteRejectedConfirmOpen(false);
                 })();
               },

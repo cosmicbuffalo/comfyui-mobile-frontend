@@ -5,7 +5,9 @@ import { useAnyMediaViewerOpen } from '@/hooks/useAnyMediaViewerOpen';
 import { MEDIA_VIEWER_Z_INDEX } from '@/components/ImageViewer/MediaViewer';
 import { useShowHiddenStore } from '@/hooks/useShowHidden';
 import { useDeleteRejectedShortcut } from '@/hooks/useDeleteRejectedShortcut';
-import { deleteRejectedOutputs, rejectedIdsForSources } from '@/utils/deleteRejectedOutputs';
+import { deleteRejectedOutputs } from '@/utils/deleteRejectedOutputs';
+import { describeRejectedDeletion } from '@/utils/rejectedSources';
+import { useRejectedSourcesLoaded } from '@/hooks/useRejectedSourcesLoaded';
 import { CheckIcon, DiceIcon, DocumentLinesIcon, EyeIcon, EyeOffIcon, FolderIcon, ArrowRightIcon, SearchIcon, TrashIcon } from '@/components/icons';
 import { ContextMenuButton } from '@/components/buttons/ContextMenuButton';
 import { ContextMenuBuilder } from '@/components/menus/ContextMenuBuilder';
@@ -31,10 +33,6 @@ export function OutputsTopBarMenu({
   onGoToWorkflow
 }: OutputsTopBarMenuProps) {
   const { t } = useI18n();
-  // The source the user is actually browsing: Delete rejected only removes
-  // files from it, so switching to `input` and deleting can't take outputs with
-  // it (and vice versa).
-  const source = useOutputsStore((s) => s.source);
   const viewMode = useOutputsStore((s) => s.viewMode);
   const showHidden = useShowHiddenStore((s) => s.showHidden);
   const toggleShowHidden = useShowHiddenStore((s) => s.toggleShowHidden);
@@ -43,10 +41,9 @@ export function OutputsTopBarMenu({
   const setSearchOpen = useOutputsStore((s) => s.setSearchOpen);
   const toggleSelectionMode = useOutputsStore((s) => s.toggleSelectionMode);
   const setNewFolderModalOpen = useOutputsStore((s) => s.setNewFolderModalOpen);
-  const rejected = useOutputsStore((s) => s.rejected);
-  // Only what this source holds — the count in the label, the visibility of the
-  // entry, and the delete itself all read the same list.
-  const rejectedHere = rejectedIdsForSources(rejected, [source]);
+  const rejectedIds = useOutputsStore((s) => s.rejected);
+  const rejectedCount = rejectedIds.length;
+  const rejectedLoaded = useRejectedSourcesLoaded(open);
   const fetchFiles = useOutputsStore((s) => s.fetchFiles);
   const [deleteRejectedOpen, setDeleteRejectedOpen] = useState(false);
   const viewerOpen = useAnyMediaViewerOpen();
@@ -60,12 +57,12 @@ export function OutputsTopBarMenu({
   // chord is scoped to the panel it acts on without needing to ask which one is
   // showing.
   useDeleteRejectedShortcut({
-    enabled: rejectedHere.length > 0,
+    enabled: rejectedCount > 0 && rejectedLoaded,
     onTrigger: handleDeleteRejectedClick,
   });
 
   const confirmDeleteRejected = async () => {
-    const result = await deleteRejectedOutputs([source]);
+    const result = await deleteRejectedOutputs();
     if (result.failed > 0) {
       window.alert(
         `Deleted ${result.deleted} of ${result.attempted} rejected outputs. ${result.failed} could not be deleted and remain marked.`,
@@ -167,10 +164,10 @@ export function OutputsTopBarMenu({
               },
               {
                 key: 'delete-rejected',
-                label: t('Delete rejected ({count})', { count: rejectedHere.length }),
+                label: t('Delete rejected ({count})', { count: rejectedCount }),
                 icon: <TrashIcon className="w-4 h-4" />,
                 onClick: handleDeleteRejectedClick,
-                hidden: rejectedHere.length === 0,
+                hidden: rejectedCount === 0 || !rejectedLoaded,
                 color: 'danger'
               }
             ]}
@@ -181,9 +178,7 @@ export function OutputsTopBarMenu({
         <Dialog
           onClose={() => setDeleteRejectedOpen(false)}
           title={t('Delete rejected?')}
-          description={rejectedHere.length === 1
-            ? t('This will permanently delete {count} rejected output from the server. This cannot be undone.', { count: rejectedHere.length })
-            : t('This will permanently delete {count} rejected outputs from the server. This cannot be undone.', { count: rejectedHere.length })}
+          description={describeRejectedDeletion(rejectedIds, t)}
           // Above the viewer whenever one is open — the chord is meant to
           // work from inside it, and a confirmation that mounts below the
           // viewer's overlay is invisible, unclickable, and already focused on

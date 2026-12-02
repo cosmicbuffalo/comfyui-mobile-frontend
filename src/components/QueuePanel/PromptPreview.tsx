@@ -1,6 +1,7 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import type { Workflow } from '@/api/types';
 import { useQueueStore } from '@/hooks/useQueue';
+import { useWorkflowStore } from '@/hooks/useWorkflow';
 import { Collapsible } from '@/components/Collapsible';
 import { FoldIcon } from '@/components/FoldIcon';
 import { useI18n } from '@/i18n';
@@ -125,13 +126,14 @@ export function PromptPreview({
 }: PromptPreviewProps) {
   const { t } = useI18n();
   const storedDiff = useQueueStore((s) => s.workflowDiffs[promptId]);
+  const nodeTypes = useWorkflowStore((s) => s.nodeTypes);
   const [sectionOpen, setSectionOpen] = useState(false);
 
   const diff = useMemo<QueueWorkflowDiff | null>(() => {
     if (storedDiff) return storedDiff;
-    if (workflow) return computeQueueWorkflowDiff(null, workflow);
+    if (workflow) return computeQueueWorkflowDiff(null, workflow, nodeTypes);
     return null;
-  }, [storedDiff, workflow]);
+  }, [storedDiff, workflow, nodeTypes]);
 
   // Recorded at enqueue time when this client queued the run; otherwise read
   // back out of the prompt the server kept, which is what makes the seeds
