@@ -66,6 +66,17 @@ function request<T>(result: T) {
   };
 }
 
+// Which object owns `setItem` depends on the runtime: jsdom keeps it on
+// Storage.prototype, where a spy on the instance never takes, while newer Node
+// versions hand the test a storage whose own method is the one called.
+function mockSetItem(implementation: (key: string, value: string) => void) {
+  const spies = [
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(implementation),
+    vi.spyOn(localStorage, 'setItem').mockImplementation(implementation),
+  ];
+  return { mockRestore: () => spies.forEach((spy) => spy.mockRestore()) };
+}
+
 function installIndexedDb() {
   const databases = new Map<string, Database>();
   const connections = new Map<string, number>();
@@ -258,7 +269,7 @@ describe('legacy IndexedDB migration', () => {
     const db = installIndexedDb();
     db.seed(legacyDb, [['saved', 'legacy'], ['shared', 'older']]);
     db.seed(targetDb, [['shared', 'fresh']]);
-    const setItem = vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+    const setItem = mockSetItem(() => {
       throw new DOMException('Full', 'QuotaExceededError');
     });
 
@@ -419,7 +430,7 @@ describe('legacy IndexedDB migration', () => {
     db.seed(legacyDb, [['saved', 'legacy'], ['shared', 'older']]);
     db.seed(targetDb, [['shared', 'fresh']]);
     const original = localStorage.setItem.bind(localStorage);
-    const setItem = vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+    const setItem = mockSetItem((key, value) => {
       if (key.startsWith('cueforge-idb-migrated:' + legacyDb)) {
         throw new DOMException('Full', 'QuotaExceededError');
       }
@@ -518,7 +529,7 @@ describe('legacy IndexedDB migration', () => {
   it('keeps the legacy database when the marker cannot be written after the copy', async () => {
     const db = installIndexedDb();
     db.seed(legacyDb, [['saved', 'legacy']], true);
-    const setItem = vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+    const setItem = mockSetItem(() => {
       throw new DOMException('Full', 'QuotaExceededError');
     });
     await (await boot()).legacyStorageMigrated;
