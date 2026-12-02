@@ -1,5 +1,103 @@
 # Changelog
 
+## 3.5.0 - 2026-12-02
+
+### Added
+
+- **Desktop extension panels.** A custom node whose pack draws its own UI
+  in desktop JavaScript, and that has no mobile controls, shows that pack's
+  panel in its node card, with a full-screen view for wide panels. Edits are
+  saved and queued like any other.
+- **ComfyUI 0.43's Branch node and MatchType sockets.**
+- **Colour widgets** (`COLOR`, `COLORCODE`) get a colour picker and hex field.
+- **More custom node packs.** Native controls and desktop-matching queueing
+  for nodes from mxToolkit and others, plus rgthree Fast Bypasser / Fast
+  Muter and Fast Groups switches.
+- **rgthree Bookmark shortcuts.** With a keyboard, pressing a Bookmark
+  node's shortcut key jumps to that node, inside a subgraph too.
+- **A Back pill** after a jump to a connected node returns to the node you
+  jumped from.
+
+### Changed
+
+- **Batch results on a node card** can be favorited and rejected.
+- API nodes are marked **API** on their node card, and a new one starts
+  yellow, as on desktop.
+- **Delete rejected** deletes the rejected files from every source, not only
+  the panel's own.
+- **Outputs tabs** are no longer capped at three.
+- **Some custom nodes** now show their pack's own desktop panel in the node
+  card, in place of the app's own approximation of it.
+- **A saved workflow that is already open** goes to its tab when it is
+  opened again, as stock does, instead of opening a second copy.
+- **Undo and redo keep the current seeds.** Seeds a run advanced stay as they
+  are when stepping through history, and a seed set by hand is its own undo
+  step.
+- **Editing a Primitive node** writes its value into the widgets it feeds, as
+  on desktop. Deleting or unplugging it leaves them that value.
+- **Deleting a node inside a subgraph** keeps the subgraph input it was the
+  only user of, as on desktop.
+- **Each browser tab now has its own connection to the server**, as in desktop
+  ComfyUI, and keeps it across a reload. A second tab, a duplicated tab or
+  the installed app next to a browser tab now gets live progress and results
+  too.
+- **The "before" control mode is honoured.** With ComfyUI's **Widget control
+  mode** set to *before*, seeds and other controlled values change before a
+  run is queued instead of after it, as on desktop. The first run of a
+  freshly loaded workflow sends the values as loaded.
+- **Browser storage moved to new names.** Open tabs, undo history, mask
+  history and device settings saved by 3.4.x are carried over the first time
+  3.5.0 loads. Going back to 3.4.x afterwards starts from empty state on that
+  browser.
+- **A custom node pack gets 120 seconds** to finish each of its own load and
+  queue hooks. After that the app stops waiting for it, and a run that was
+  waiting stops with an error, instead of hanging indefinitely.
+- **A run is hidden when it uses a hidden file**, decided from that file when it
+  is picked. Runs whose inputs only shared a folder name with a hidden file
+  are no longer hidden. Bulk process marks each run by the image it uses.
+
+### Fixed
+
+- Integer fields snap to their input's step, counted from its minimum, as
+  on desktop.
+- A seed set to increment or decrement moves by its input's step and stays
+  on that step's grid and within its range, as on desktop.
+- Number fields without declared limits use 0 to 2048, decimal fields
+  round to their step's precision and step by 0.5 when no step is declared,
+  and a seed without limits is randomized within 0 to 2048, all as on desktop.
+- The missing-nodes list leaves out muted and bypassed nodes, unused
+  subgraph definitions and nodes inside a bypassed subgraph, as on desktop.
+- New Autogrow inputs start with one more socket than their minimum, as
+  on desktop.
+- An image, video or audio input that points into an input subfolder is
+  no longer flagged **Missing on ComfyUI server**, as on desktop.
+- Reopening a mask saved by an older desktop in the input folder itself
+  restores its paint layer and clean image.
+- Widgets a node's definition marks as hidden are hidden, as on desktop.
+- A string widget after a seed is no longer mistaken for its "control after
+  generate".
+- A bypassed node feeding an "any"-typed input passes through the input
+  desktop picks, instead of passing nothing.
+- A subgraph input's value reaches inner inputs that have no widget, and
+  passes through bypassed inner nodes.
+- rgthree Fast Bypasser, Fast Muter, Fast Groups, Repeater and Relay switch a
+  subgraph's inner nodes too.
+- Loading older Queue history fetches only the next page.
+- A colour stored as a number, such as Empty Image's colour, has a colour
+  picker, as on desktop.
+- With latent previews off, or in low resource mode, a run now asks the
+  server for no previews, as desktop does, instead of getting the server's own
+  default. Re-queued jobs and bulk process runs follow the current setting too.
+- Moving files on Windows and macOS keeps `Photo.png` and `photo.png` apart
+  in a batch move, and a rename that only changes a name's case works.
+- Keep Both in a batch move no longer gives a file a name that another
+  file in the same move already has, which stopped the move halfway.
+- Jumping to a node, bookmark or queue card skips the scroll animation in
+  low resource mode, or when the device is set to reduce motion.
+- A mask editor save writes the image as `clipspace/<name>.png`, without
+  the ` [input]` suffix, as desktop does since frontend 1.61. Older saves
+  still load and reopen with their layers.
+
 ## 3.4.4 - 2026-11-11
 
 ### Fixed

@@ -45,6 +45,10 @@ The custom node serves the committed `dist/` build. After changing frontend
 source, run `npm run build` and include the resulting asset/manifest changes in
 the pull request. CI verifies that the committed distribution matches source.
 
+`THIRD_PARTY_NOTICES.md` is written by `npm run build`; commit it when the
+bundled packages change, and do not edit it by hand. CI rebuilds it and fails
+when the committed file differs.
+
 ## Supporting another pack's nodes
 
 Several custom-node packs put their behaviour entirely in desktop-frontend
@@ -57,6 +61,7 @@ So every such port records what it assumes, in `scripts/node-parity/manifests.mj
 
 ```bash
 npm run parity                 # clone each pack at its latest, re-verify
+npm run parity -- --pack rgthree-comfy            # one pack
 npm run parity -- --local /path/to/custom_nodes   # check installed copies
 npm run parity -- --json       # for a scheduled job
 ```
@@ -64,8 +69,8 @@ npm run parity -- --json       # for a scheduled job
 Exit status is 1 if an assumption no longer holds, and the failure names what we
 assume, which file of ours depends on it, and what upstream now says.
 
-Eight packs are covered: cg-use-everywhere, KJNodes, rgthree, VideoHelperSuite,
-Autocomplete-Plus, Custom-Scripts, Impact Pack and Lora Manager.
+The manifest covers ComfyUI core, the stock frontend and a set of custom node
+packs; the `pack:` entries in `scripts/node-parity/manifests.mjs` are the list.
 
 Two rules when adding one:
 
