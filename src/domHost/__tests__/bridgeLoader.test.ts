@@ -37,3 +37,22 @@ describe('listExtensions', () => {
     expect(await listExtensions()).toEqual(['/extensions/pack/a.js']);
   });
 });
+
+describe('resolveNodePacks', () => {
+  afterEach(() => { vi.unstubAllGlobals(); vi.resetModules(); });
+
+  it('does not carry one workflow\'s failed lookup over to a workflow with nothing to look up', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
+    const { discoveryReadFailed, resolveNodePacks } = await import('../loader');
+    const node = { id: 1, type: 'UnknownPackNode', pos: [0, 0], size: [1, 1], flags: {}, order: 0, mode: 0, inputs: [], outputs: [], properties: {}, widgets_values: [] };
+    // Any server definition at all: with none loaded, no type counts as unknown yet.
+    const nodeTypes = { ServerNode: {} } as never;
+    const workflow = (nodes: unknown[]) => ({ last_node_id: 1, last_link_id: 0, nodes, links: [], groups: [], config: {}, version: 0.4 }) as never;
+
+    await resolveNodePacks(workflow([node]), nodeTypes);
+    expect(discoveryReadFailed()).toBe(true);
+
+    await resolveNodePacks(workflow([]), nodeTypes);
+    expect(discoveryReadFailed()).toBe(false);
+  });
+});

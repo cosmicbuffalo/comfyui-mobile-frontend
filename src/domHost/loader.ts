@@ -67,6 +67,10 @@ export async function resolveNodePacks(workflow: Workflow, nodeTypes: NodeTypes)
         if (typeof pack === 'string' || pack === null) resolvedPacks[type] = pack;
       }
     } catch { packReadFailed = true; /* fall back to python_module */ }
+  } else {
+    // Nothing to ask for this workflow: an earlier workflow's failed read says
+    // nothing about it.
+    packReadFailed = false;
   }
   return resolvedPacks;
 }
