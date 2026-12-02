@@ -31,3 +31,11 @@ if (typeof globalWithCSS.CSS.escape !== 'function') {
 // React 19 act() environment hint for non-testing-library render tests.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+
+// jsdom has no element scrolling: `scrollTo` is missing from Element, though
+// every browser has it. Code that scrolls from a timer or animation frame then
+// throws after its test has finished, which fails the whole run with an
+// unhandled error even though every test passed.
+if (typeof Element !== 'undefined' && typeof Element.prototype.scrollTo !== 'function') {
+  Element.prototype.scrollTo = () => {};
+}
