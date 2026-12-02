@@ -12,7 +12,7 @@ export const LOCALE_LABELS: Record<Locale, string> = {
   ko: '한국어',
 };
 
-export const LOCALE_STORAGE_KEY = 'comfyui-mobile-locale';
+export const LOCALE_STORAGE_KEY = 'cueforge-locale';
 
 export function isLocale(value: unknown): value is Locale {
   return LOCALES.includes(value as Locale);

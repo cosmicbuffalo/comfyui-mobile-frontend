@@ -113,6 +113,12 @@ interface LocaleState {
    */
   dictionaryVersion: number;
   setLocale: (locale: Locale) => void;
+  /**
+   * Switch the visible language without saving it as this device's choice: an
+   * account's own language (multiuser), which lives with the account. The
+   * device's choice stays the fallback for accounts that haven't picked one.
+   */
+  showLocale: (locale: Locale) => void;
 }
 
 export const useLocaleStore = create<LocaleState>((set) => ({
@@ -125,6 +131,12 @@ export const useLocaleStore = create<LocaleState>((set) => ({
     } catch {
       // Ignore storage failures; the in-memory locale still switches.
     }
+    applyDocumentLocale(locale);
+    set({ locale });
+    void ensureLocaleLoaded(locale);
+  },
+  showLocale: (locale) => {
+    if (!isLocale(locale)) return;
     applyDocumentLocale(locale);
     set({ locale });
     void ensureLocaleLoaded(locale);
