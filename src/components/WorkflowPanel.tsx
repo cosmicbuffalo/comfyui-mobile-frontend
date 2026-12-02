@@ -66,7 +66,9 @@ import { useWorkflowPanelScrollMemory } from "./WorkflowPanel/useWorkflowPanelSc
 import { useIsDesktop } from "@/hooks/useIsDesktop";
 import { usePanelSearchShortcut } from "@/hooks/usePanelSearchShortcut";
 import { useWorkflowUndoShortcuts } from "@/hooks/useWorkflowUndoShortcuts";
+import { useRgthreeBookmarkShortcuts } from "@/hooks/useRgthreeBookmarkShortcuts";
 import { WorkflowUndoToast } from "./WorkflowPanel/WorkflowUndoToast";
+import { LinkBackPill } from "./WorkflowPanel/LinkBackPill";
 import { collectMoveIntoSubgraphTargets } from "@/utils/moveIntoSubgraphTargets";
 
 export const WorkflowPanel = memo(function WorkflowPanel({
@@ -99,7 +101,6 @@ export const WorkflowPanel = memo(function WorkflowPanel({
     (s) => s.setBookmarkRepositioningActive,
   );
   const setItemCollapsed = useWorkflowStore((s) => s.setItemCollapsed);
-  const scrollToNode = useWorkflowStore((s) => s.scrollToNode);
   const jumpToWorkflowItem = useWorkflowStore((s) => s.jumpToWorkflowItem);
   const revealNodeWithParents = useWorkflowStore(
     (s) => s.revealNodeWithParents,
@@ -238,6 +239,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
     inputRef: searchInputRef,
   });
   useWorkflowUndoShortcuts(visible);
+  useRgthreeBookmarkShortcuts(visible);
 
   // Bottom-of-list quick-add: add a node or an empty group at the bottom of the
   // current scope (root or the subgraph we're inside).
@@ -705,41 +707,6 @@ export const WorkflowPanel = memo(function WorkflowPanel({
 
   const errorBadgeByNodeId = useErrorBadges(filteredNodes, errorOrderByNodeId);
 
-  useEffect(() => {
-    const handleScrollToNode = (event: Event) => {
-      const detail = (event as CustomEvent).detail;
-      const nodeId = typeof detail === "number" ? detail : detail.nodeId;
-      const label = typeof detail === "object" ? detail.label : undefined;
-      if (typeof nodeId !== "number") return;
-      const resolvedNode = workflow?.nodes.find((entry) => entry.id === nodeId);
-      if (!resolvedNode) return;
-      const itemKey = requireHierarchicalKey(
-        resolvedNode.itemKey,
-        `node ${resolvedNode.id}`,
-      );
-      setItemCollapsed(itemKey, false);
-      // Use native scrollIntoView instead of virtualizer
-      const nodeElement =
-        (typeof itemKey === "string"
-          ? document.querySelector(`[data-item-key="${itemKey}"]`)
-          : null) ??
-        document.querySelector(`[data-reposition-item="node-${nodeId}"]`);
-      if (nodeElement) {
-        nodeElement.scrollIntoView({ behavior: "smooth", block: "start" });
-      }
-      requestAnimationFrame(() => scrollToNode(itemKey, label));
-    };
-
-    window.addEventListener(
-      "workflow-scroll-to-node",
-      handleScrollToNode as EventListener,
-    );
-    return () =>
-      window.removeEventListener(
-        "workflow-scroll-to-node",
-        handleScrollToNode as EventListener,
-      );
-  }, [setItemCollapsed, scrollToNode, workflow]);
 
   useEffect(() => {
     const handleScrollToTop = () => {
@@ -1439,6 +1406,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
       )}
       <WorkflowUndoToast />
       {content}
+      {workflow && <LinkBackPill />}
       <AddNodeModal
         isOpen={addNodeModalOpen}
         addInGroupId={addNodeGroupId}

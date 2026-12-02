@@ -3,6 +3,7 @@ import type { Workflow, WorkflowNode } from "@/api/types";
 import { useWorkflowStore } from "@/hooks/useWorkflow";
 import { usePinnedWidgetStore } from "@/hooks/usePinnedWidget";
 import { getWidgetValue } from "@/utils/workflowInputs";
+import { getActiveNodeInputDefinitions } from "@/utils/workflowInputs/dynamicComboRebuild";
 import type { LinkedWidgetRoute, ProxyWidgetRoute } from "@/utils/widgetDefinitions";
 import { WidgetControl } from "../InputControls/WidgetControl";
 
@@ -70,6 +71,9 @@ export function PinnedWidgetOverlayModal() {
   const setPinOverlayOpen = usePinnedWidgetStore((s) => s.setPinOverlayOpen);
   const updateNodeWidget = useWorkflowStore((s) => s.updateNodeWidget);
   const updateSubgraphInnerNodeWidget = useWorkflowStore((s) => s.updateSubgraphInnerNodeWidget);
+  const nodeTypes = useWorkflowStore((s) => s.nodeTypes);
+  const currentWorkflowKey = useWorkflowStore((s) => s.currentWorkflowKey);
+  const reconcilePinsForNode = usePinnedWidgetStore((s) => s.reconcilePinsForNode);
 
   // Proxy widgets promoted from inner subgraph nodes onto a placeholder card
   // carry a `__proxy` route in their options. Their value lives in the inner
@@ -92,6 +96,36 @@ export function PinnedWidgetOverlayModal() {
     },
     [linkedWidgetRoute, pinnedWidget, workflow],
   );
+
+  // The stored index goes stale whenever a DynamicCombo branch changes without
+  // passing through updateNodeWidget (undo, redo). The input's name is the
+  // identity: look its slot up again, and treat a name that is no longer on the
+  // active branch as an unpinned widget (null).
+  const pinnedIndex = useMemo(() => {
+    if (!pinnedWidget) return null;
+    if (proxyRoute || linkedWidgetRoute || !pinnedNode) return pinnedWidget.widgetIndex;
+    const typeDef = nodeTypes?.[pinnedNode.type];
+    if (!typeDef) return pinnedWidget.widgetIndex;
+    const definitions = getActiveNodeInputDefinitions(typeDef, pinnedNode);
+    const target = pinnedWidget.inputName ?? pinnedWidget.widgetName;
+    // A qualified match wins over a bare-name one from another branch.
+    const match = definitions.find((d) => d.qualifiedName === target)
+      ?? definitions.find((d) => d.name === target);
+    if (match) return match.widgetIndex ?? pinnedWidget.widgetIndex;
+    // A branch-qualified pin that is gone is unavailable even when the active
+    // branch has no inputs at all: its old slot now belongs to another widget.
+    // The input name differing from the display name is not enough: a
+    // synthesized control keeps a plain input name behind a translated label.
+    const qualifiedPin = target.includes('.');
+    return qualifiedPin || definitions.some((d) => d.qualifiedName !== d.name)
+      ? null
+      : pinnedWidget.widgetIndex;
+  }, [linkedWidgetRoute, nodeTypes, pinnedNode, pinnedWidget, proxyRoute]);
+
+  useEffect(() => {
+    if (!pinnedWidget || pinnedIndex === pinnedWidget.widgetIndex) return;
+    reconcilePinsForNode(pinnedWidget.nodeId, currentWorkflowKey, () => pinnedIndex);
+  }, [currentWorkflowKey, pinnedIndex, pinnedWidget, reconcilePinsForNode]);
 
   const pinnedWidgetValue = useMemo(() => {
     if (!pinnedWidget) return undefined;
@@ -121,13 +155,13 @@ export function PinnedWidgetOverlayModal() {
           : undefined
       );
     }
-    if (!pinnedNode) return undefined;
+    if (!pinnedNode || pinnedIndex === null) return undefined;
     return getWidgetValue(
       pinnedNode,
       pinnedWidget.widgetName,
-      pinnedWidget.widgetIndex,
+      pinnedIndex,
     );
-  }, [linkedWidgetRoute, pinnedWidget, pinnedNode, proxyRoute, workflow]);
+  }, [linkedWidgetRoute, pinnedIndex, pinnedWidget, pinnedNode, proxyRoute, workflow]);
 
   // Escape closes the pinned widget modal. When the image viewer is also open,
   // its own Escape handler bails while this overlay is open, so Escape only
@@ -141,7 +175,7 @@ export function PinnedWidgetOverlayModal() {
     return () => document.removeEventListener('keydown', handleKey);
   }, [pinOverlayOpen, setPinOverlayOpen]);
 
-  if (!pinOverlayOpen || !pinnedWidget) return null;
+  if (!pinOverlayOpen || !pinnedWidget || pinnedIndex === null) return null;
   const pinnedNodeHierarchicalKey = pinnedNode?.itemKey ?? null;
 
   const handleChange = (newValue: unknown) => {
@@ -180,7 +214,7 @@ export function PinnedWidgetOverlayModal() {
     if (pinnedNodeHierarchicalKey) {
       updateNodeWidget(
         pinnedNodeHierarchicalKey,
-        pinnedWidget.widgetIndex,
+        pinnedIndex,
         newValue,
         pinnedWidget.inputName ?? pinnedWidget.widgetName,
       );

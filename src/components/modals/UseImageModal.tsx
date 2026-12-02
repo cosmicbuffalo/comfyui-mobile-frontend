@@ -10,6 +10,7 @@ import { splitPathAnnotation } from '@/utils/annotatedPath';
 import { getDisplayName } from '@/components/AppMenu/userWorkflowHelpers';
 import { useWorkflowHiddenStore } from '@/hooks/useWorkflowHidden';
 import { isWorkflowHidden } from '@/utils/workflowHidden';
+import { hasDotHiddenPathSegment } from '@/utils/hiddenPath';
 import { useI18n } from '@/i18n';
 
 interface UseImageModalProps {
@@ -34,6 +35,7 @@ export function UseImageModal({
   const nodeTypes = useWorkflowStore((s) => s.nodeTypes);
   const addInputComboOption = useWorkflowStore((s) => s.addInputComboOption);
   const updateNodeWidget = useWorkflowStore((s) => s.updateNodeWidget);
+  const markConsumedHiddenInput = useWorkflowStore((s) => s.markConsumedHiddenInput);
   const clearNodeError = useWorkflowErrorsStore((s) => s.clearNodeError);
   const scrollToNode = useWorkflowStore((s) => s.scrollToNode);
   const setCurrentPanel = useNavigationStore((s) => s.setCurrentPanel);
@@ -99,7 +101,9 @@ export function UseImageModal({
       if (!widget) {
         throw new Error(t('Selected node does not accept image inputs.'));
       }
-      const inputPath = await resolveInputPathForFile(file, source);
+      const workflowHidden = isWorkflowHidden(workflowSource, currentFilename, hiddenWorkflowPaths);
+      const fileHidden = Boolean(file.hidden || file.hiddenSelf || hasDotHiddenPathSegment(file.path ?? file.name));
+      const inputPath = await resolveInputPathForFile(file, source, { hideCopiedInput: fileHidden });
       // The widget value may name its directory ("… [input]"); file state is
       // keyed by the path on disk, so strip it for those calls.
       const inputFilePath = splitPathAnnotation(inputPath).path;
@@ -111,10 +115,13 @@ export function UseImageModal({
       clearNodeError(widget.node.id, widget.node.itemKey);
       // Auto-hiding the input for a hidden workflow is best-effort declutter and
       // must not abort the assignment above, so fire-and-forget after it commits.
-      if (isWorkflowHidden(workflowSource, currentFilename, hiddenWorkflowPaths)) {
+      if (workflowHidden) {
         void setFileState('input', inputFilePath, 'hidden', true).catch((err) => {
           console.warn('Failed to hide input from hidden workflow:', err);
         });
+      } else if (fileHidden) {
+        // Taking a hidden file in hides this tab's runs, as the input picker does.
+        markConsumedHiddenInput();
       }
       setCurrentPanel('workflow');
       onLoaded?.();

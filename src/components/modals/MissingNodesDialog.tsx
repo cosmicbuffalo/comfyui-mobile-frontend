@@ -3,6 +3,7 @@ import { Dialog } from '@/components/modals/Dialog';
 import { WarningTriangleIcon } from '@/components/icons';
 import { useWorkflowStore } from '@/hooks/useWorkflow';
 import { useCustomNodesManager } from '@/hooks/useCustomNodesManager';
+import { useDomHostPending, useDomHostStore } from '@/domHost/store';
 import { collectMissingNodeTypes } from '@/utils/missingNodes';
 import { prefetchCustomNodesData } from '@/utils/customNodesManagerCache';
 import { useI18n } from '@/i18n';
@@ -26,9 +27,17 @@ export function MissingNodesDialog() {
   // and returning to it re-opens this blocking modal every single time.
   const [dismissedTokens, setDismissedTokens] = useState<number[]>([]);
 
+  // A type with no server definition may be one a pack's desktop script
+  // registers client-side (a note, a bypass switch). The extension host is
+  // what finds that out, so while it is still working on this load the list is
+  // not final: wait, or installed nodes are announced as missing.
+  const hostedTypes = useDomHostStore((s) => s.virtualTypes);
+  const hostPending = useDomHostPending(workflowLoadedAt);
   const missingTypes = useMemo(
-    () => collectMissingNodeTypes(workflow, nodeTypes),
-    [workflow, nodeTypes],
+    () => (hostPending ? [] : collectMissingNodeTypes(workflow, nodeTypes)),
+    // collectMissingNodeTypes reads the hosted types from their store.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [workflow, nodeTypes, hostedTypes, hostPending],
   );
 
   // Warm the (multi-MB) Custom Nodes Manager data in the background the moment we
@@ -83,7 +92,7 @@ export function MissingNodesDialog() {
           variant: 'primary',
           autoFocus: true,
           onClick: () => {
-            openManager('Missing');
+            openManager({ tab: 'workflow' });
             dismiss();
           },
         },

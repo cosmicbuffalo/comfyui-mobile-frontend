@@ -10,7 +10,7 @@ import { useImageViewerStore } from '@/hooks/useImageViewer';
 import { useIsDesktop } from '@/hooks/useIsDesktop';
 import { useOverallProgress } from '@/hooks/useOverallProgress';
 import type { Workflow } from '@/api/types';
-import { buildOutputPreferredViewerImages, buildViewerImages } from '@/utils/viewerImages';
+import { buildQueueViewerImages } from './QueuePanel/queueViewerImages';
 import type { ItemStatus, UnifiedItem, ViewerImage } from './QueuePanel/types';
 import { QueueImageMenu } from './QueuePanel/QueueImageMenu';
 import { QueueToast } from './QueuePanel/QueueToast';
@@ -33,6 +33,7 @@ import * as api from '@/api/client';
 import { buildReenqueueRequest } from './QueuePanel/queueReenqueue';
 import { useShowHiddenStore } from '@/hooks/useShowHidden';
 import { markProgrammaticScroll } from '@/utils/scrollInterrupt';
+import { flashQueueCard } from '@/components/QueuePanel/queueCardFlash';
 
 interface QueuePanelProps {
   visible: boolean;
@@ -45,35 +46,6 @@ const REVEAL_STALL_TIMEOUT_MS = 4000;
 
 const INITIAL_HISTORY_RETRY_MS = 500;
 const MAX_HISTORY_RETRY_MS = 8000;
-
-/**
- * How long a `behavior: smooth` scroll is assumed to keep reporting. The
- * browser gives no completion signal, and the animation is a few hundred
- * milliseconds; this outlasts it without holding a scroll-to-dismiss off for
- * anything a reader would notice.
- */
-const SMOOTH_SCROLL_SETTLE_MS = 600;
-
-// Same treatment as the workflow panel's connection-jump highlight (see
-// useWorkflow's `scrollToNode`): scroll the card into view, then ring-pulse
-// it via the shared `.highlight-pulse` keyframes so a notification landing on
-// the queue reads as one continuous jump instead of a silent scroll.
-function flashQueueCard(promptId: string) {
-  const card = document.querySelector<HTMLElement>(
-    `[data-scroll-anchor-id="${CSS.escape(promptId)}"]`,
-  );
-  if (!card) return;
-  // A smooth scroll reports for the length of its animation, so the window has
-  // to outlast it rather than cover only the first frame.
-  markProgrammaticScroll(SMOOTH_SCROLL_SETTLE_MS);
-  card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  document
-    .querySelectorAll('.highlight-pulse')
-    .forEach((el) => el.classList.remove('highlight-pulse'));
-  card.classList.add('highlight-pulse');
-  setTimeout(() => card.classList.remove('highlight-pulse'), 1200);
-  if (typeof navigator.vibrate === 'function') navigator.vibrate(10);
-}
 
 export const QueuePanel = memo(function QueuePanel({ visible, onImageClick }: QueuePanelProps) {
   const { t } = useI18n();
@@ -473,13 +445,10 @@ export const QueuePanel = memo(function QueuePanel({ visible, onImageClick }: Qu
 
   const viewerImages = useMemo(() => {
     const doneItems = unifiedList.filter((item) => item.status === 'done').map((item) => item.data);
-    return doneItems.flatMap((item) => {
-      const previewsVisible = item.prompt_id
-        ? previewVisibility[item.prompt_id] ?? previewVisibilityDefault
-        : previewVisibilityDefault;
-      return previewsVisible
-        ? buildViewerImages([item], { alt: t('Generation') })
-        : buildOutputPreferredViewerImages([item], { alt: t('Generation') });
+    return buildQueueViewerImages(doneItems, {
+      previewVisibility,
+      previewVisibilityDefault,
+      alt: t('Generation'),
     });
   }, [unifiedList, previewVisibility, previewVisibilityDefault, t]);
 

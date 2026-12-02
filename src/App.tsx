@@ -24,7 +24,12 @@ import { useTextareaFocus } from './hooks/useTextareaFocus';
 import { useBookmarksStore } from './hooks/useBookmarks';
 import * as api from './api/client';
 import { getCachedNodeTypes, setCachedNodeTypes } from './utils/nodeTypesCache';
-import { buildOutputPreferredViewerImages, type ViewerImage } from './utils/viewerImages';
+import { keyboardOwnedByOverlay } from './utils/keyboardOverlay';
+import { type ViewerImage } from './utils/viewerImages';
+import { buildQueueViewerImages } from './components/QueuePanel/queueViewerImages';
+import { useHiddenControlsEnabled } from './hooks/useHiddenControls';
+import { installDomHostBoot } from './domHost/boot';
+import { DesktopPanelFullViewHost } from './components/DesktopPanels/DesktopPanelSlot';
 import { useOutputsStore } from './hooks/useOutputs';
 import { useShowHiddenStore } from './hooks/useShowHidden';
 import { useShowHiddenShortcut } from './hooks/useShowHiddenShortcut';
@@ -142,6 +147,8 @@ function App() {
   const outputsCurrentFolder = useOutputsStore((s) => s.currentFolder);
   const outputsNavigateUp = useOutputsStore((s) => s.navigateUp);
   const toggleShowHidden = useShowHiddenStore((s) => s.toggleShowHidden);
+  const setShowHidden = useShowHiddenStore((s) => s.setShowHidden);
+  const hiddenControls = useHiddenControlsEnabled();
   const maskEditorOpen = useMaskEditorStore((s) => s.target !== null);
   const [activatedPanels, setActivatedPanels] = useState(() => ({
     outputs: currentPanel === 'outputs',
@@ -157,7 +164,16 @@ function App() {
     );
   }, [currentPanel]);
 
-  useShowHiddenShortcut({ enabled: true, onToggle: toggleShowHidden });
+  useShowHiddenShortcut({ enabled: hiddenControls, onToggle: toggleShowHidden });
+  // A restored visibility preference must not re-expose hidden content to a
+  // viewer who cannot manage it: the server withholds hidden files,
+  // workflows, and models from public-role holders regardless.
+  useEffect(() => {
+    if (!hiddenControls) setShowHidden(false);
+  }, [hiddenControls, setShowHidden]);
+
+  // Loads the desktop-extension host when a workflow has a node it can draw.
+  useEffect(() => { installDomHostBoot(); }, []);
   useShowHiddenAutoHide();
 
   useWebSocket();
@@ -332,6 +348,7 @@ function App() {
       if (viewerOpen || outputsViewerOpen) return;
       if (appMenuOpen || bookmarkRepositioningActive) return;
       if (currentPanel !== 'workflow' && currentPanel !== 'queue') return;
+      if (keyboardOwnedByOverlay()) return;
       event.preventDefault();
       openFollowQueueViewer();
     };
@@ -352,11 +369,12 @@ function App() {
     // pressing Follow Queue landed on the newest generation whether or not its
     // workflow was one the user had tucked away.
     const showHiddenNow = useShowHiddenStore.getState().showHidden;
-    const allImages = buildOutputPreferredViewerImages(
+    const { previewVisibility, previewVisibilityDefault } = useQueueStore.getState();
+    const allImages = buildQueueViewerImages(
       useHistoryStore.getState().history.filter(
         (item) => showHiddenNow || !item.hidden,
       ),
-      { alt: 'Generation' },
+      { previewVisibility, previewVisibilityDefault, alt: 'Generation' },
     );
 
     // Disable swipe navigation before opening viewer
@@ -451,6 +469,8 @@ function App() {
           <MaskEditorModal />
         </Suspense>
       )}
+
+      <DesktopPanelFullViewHost />
 
       {serverLogsOpen && (
         <Suspense fallback={null}>

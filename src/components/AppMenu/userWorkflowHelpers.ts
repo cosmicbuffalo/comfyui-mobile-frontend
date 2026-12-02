@@ -6,6 +6,21 @@ export function getRelativePath(file: UserDataFile): string {
   return file.path.replace(/^workflows\//, '');
 }
 
+/** A workflow published by someone else, merged into this viewer's tree. */
+export type MaybeSharedFile = UserDataFile & { shared?: { path: string } };
+
+/**
+ * The key a viewer's own marks — bookmarks, hidden — are stored under.
+ *
+ * Someone else's shared workflow merges in at a relative path that may be
+ * exactly one of ours, so the two need separate namespaces: marking their
+ * `poses/base.json` must not mark ours, and unmarking ours must not silently
+ * unmark theirs. Their server path is already unique, so it stands in.
+ */
+export function getEntryKey(file: MaybeSharedFile): string {
+  return file.shared ? `shared:${file.shared.path}` : getRelativePath(file);
+}
+
 /** Get direct children (files and folders) of a given folder path */
 export function getDirectChildren(allItems: UserDataFile[], folderPath: string): UserDataFile[] {
   return allItems.filter((item) => {
@@ -71,32 +86,44 @@ export function isManuallyHiddenWorkflowPath(
 
 /** Drop hidden entries — dotfiles plus anything manually marked hidden (or under
  *  a hidden folder) — unless showHidden is on. */
-export function filterHiddenWorkflows(
-  items: UserDataFile[],
+export function filterHiddenWorkflows<T extends MaybeSharedFile>(
+  items: T[],
   showHidden: boolean,
   hiddenPaths: Iterable<string> = [],
-): UserDataFile[] {
+): T[] {
   if (showHidden) return items;
   const hiddenList = Array.from(hiddenPaths);
   return items.filter((item) => {
+    // Dot-prefixed is a property of the file's own name; a manual mark is a
+    // property of this viewer's list, and so is looked up by entry key.
     const rel = getRelativePath(item);
-    return !isHiddenWorkflowPath(rel) && !isManuallyHiddenWorkflowPath(rel, hiddenList);
+    return !isHiddenWorkflowPath(rel)
+      && !isManuallyHiddenWorkflowPath(getEntryKey(item), hiddenList);
   });
 }
 
 /** Keep only favorited entries — and folders that contain a favorited
- *  descendant — so the favorites view still lets you drill into them. */
-export function filterFavoriteWorkflows(
-  items: UserDataFile[],
+ *  descendant — so the favorites view still lets you drill into them.
+ *
+ *  `allItems` is the whole tree the folders are judged against. A shared
+ *  workflow's bookmark is keyed by its server path rather than by where it
+ *  sits in this tree, so its folder can only be found from the item itself. */
+export function filterFavoriteWorkflows<T extends MaybeSharedFile>(
+  items: T[],
   favorites: string[],
-): UserDataFile[] {
+  allItems: readonly MaybeSharedFile[] = items,
+): T[] {
   const favoriteSet = new Set(favorites);
+  const bookmarkedPlaces = allItems
+    .filter((item) => item.shared && favoriteSet.has(getEntryKey(item)))
+    .map(getRelativePath);
   return items.filter((item) => {
     const relativePath = getRelativePath(item);
-    if (favoriteSet.has(relativePath)) return true;
+    if (favoriteSet.has(getEntryKey(item))) return true;
     if (item.type === 'directory') {
       const prefix = relativePath + '/';
-      return favorites.some((favorite) => favorite.startsWith(prefix));
+      return favorites.some((favorite) => favorite.startsWith(prefix))
+        || bookmarkedPlaces.some((place) => place.startsWith(prefix));
     }
     return false;
   });

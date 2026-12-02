@@ -110,6 +110,8 @@ vi.mock('@/hooks/useWebSocket', () => ({
   useWebSocket: () => {},
 }));
 
+vi.mock('@/domHost/boot', () => ({ installDomHostBoot: () => {} }));
+
 vi.mock('@/api/client', () => ({
   getNodeTypes: vi.fn(async () => ({})),
 }));

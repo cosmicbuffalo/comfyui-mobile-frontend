@@ -20,6 +20,8 @@ import { useWorkflowHiddenStore } from '@/hooks/useWorkflowHidden';
 import { HIDDEN_WORKFLOW_EXTRA_DATA_KEY, isWorkflowHidden } from '@/utils/workflowHidden';
 import { useShowHiddenStore } from '@/hooks/useShowHidden';
 import { useI18n } from '@/i18n';
+import { visibleRunCount } from './TopBar/queueCounts';
+import { jumpScrollBehavior } from '@/hooks/useGenerationSettings';
 
 interface TopBarProps {
   mode?: PanelMode;
@@ -79,7 +81,7 @@ export function TopBar({ mode = 'workflow' }: TopBarProps) {
           // Check if parent container is visible (not hidden with pointer-events-none)
           const parent = scrollContainer.closest('.pointer-events-none');
           if (!parent) {
-            scrollContainer.scrollTo({ top: 0, behavior: 'smooth' });
+            scrollContainer.scrollTo({ top: 0, behavior: jumpScrollBehavior() });
             // Haptic feedback
             if ('vibrate' in navigator) {
               navigator.vibrate(10);
@@ -108,11 +110,10 @@ export function TopBar({ mode = 'workflow' }: TopBarProps) {
   const isHiddenWorkflow = isWorkflowHidden(workflowSource, currentFilename, hiddenWorkflowPaths);
 
   // Match the queue panel: runs from hidden workflows only count while shown.
-  const historyLength = useMemo(() => {
-    if (showHidden) return historyTotal ?? history.length;
-    if (historyTotal != null) return Math.max(0, historyTotal - historyHiddenTotal);
-    return history.filter((entry) => !entry.hidden).length;
-  }, [showHidden, historyTotal, historyHiddenTotal, history]);
+  const historyLength = useMemo(
+    () => visibleRunCount({ showHidden, history, historyTotal, historyHiddenTotal }),
+    [showHidden, history, historyTotal, historyHiddenTotal],
+  );
   const pendingLength = useMemo(
     () => showHidden
       ? pending.length

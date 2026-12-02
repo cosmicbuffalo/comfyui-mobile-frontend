@@ -2,7 +2,8 @@ import type { IconProps } from "./types";
 import { themeColors } from "@/theme/colors";
 
 export interface NodeConnectionsIconProps extends IconProps {
-  nodeId: number;
+  /** Names the clip paths, so it must be unique among the icons on screen. */
+  nodeId: number | string;
   connectionHighlightMode: "off" | "inputs" | "outputs" | "both";
   leftLineCount: number;
   rightLineCount: number;
