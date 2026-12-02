@@ -165,30 +165,6 @@ export function getGroupKey(groupId: number, subgraphId: string | null): string 
   return makeLocationPointer({ type: 'group', groupId, subgraphId });
 }
 
-function extractLayoutGroupMembership(
-  layout: MobileLayout,
-  subgraphsOnly: boolean,
-): Map<number, string> {
-  const membership = collectScopedMembership(layout);
-  const result = new Map<number, string>();
-  for (const [key, member] of membership.entries()) {
-    if ((member.subgraphId !== null) !== subgraphsOnly) continue;
-    if (!member.groupKey) continue;
-    const nodeId = Number(key.split(':').pop() ?? NaN);
-    if (!Number.isFinite(nodeId)) continue;
-    result.set(nodeId, member.groupKey);
-  }
-  return result;
-}
-
-export function extractLayoutNodeMembership(layout: MobileLayout): Map<number, string> {
-  return extractLayoutGroupMembership(layout, false);
-}
-
-export function extractLayoutSubgraphNodeMembership(layout: MobileLayout): Map<number, string> {
-  return extractLayoutGroupMembership(layout, true);
-}
-
 // --- Helpers ---
 
 function itemRefEquals(a: ItemRef, b: ItemRef): boolean {

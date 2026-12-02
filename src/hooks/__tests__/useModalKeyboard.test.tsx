@@ -85,4 +85,23 @@ describe('useModalKeyboard', () => {
     // Re-create so afterEach's unmount/remove is safe.
     root = createRoot(container);
   });
+
+  it('leaves Tab to a dialog portalled over the modal', () => {
+    act(() => root.render(createElement(Harness, { isOpen: true, onClose: vi.fn() })));
+    const dialog = document.createElement('div');
+    dialog.setAttribute('data-dialog-root', 'true');
+    const confirm = document.createElement('button');
+    const cancel = document.createElement('button');
+    dialog.append(confirm, cancel);
+    document.body.appendChild(dialog);
+    try {
+      confirm.focus();
+      const event = new KeyboardEvent('keydown', { key: 'Tab', cancelable: true, bubbles: true });
+      act(() => { confirm.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(false);
+      expect(document.activeElement).toBe(confirm);
+    } finally {
+      dialog.remove();
+    }
+  });
 });

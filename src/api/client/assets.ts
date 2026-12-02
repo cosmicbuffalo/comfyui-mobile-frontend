@@ -1,5 +1,7 @@
+import { responseErrorMessage } from './errorMessage';
 import type { Workflow } from '../types';
 import { getImageUrl, getMediaThumbnailUrl } from './base';
+import { uploadRefusal } from './uploadRefusal';
 
 export async function uploadImageFile(
   file: File,
@@ -23,7 +25,7 @@ export async function uploadImageFile(
   });
 
   if (!response.ok) {
-    throw new Error('Failed to upload image');
+    throw (await uploadRefusal(response)) ?? new Error('Failed to upload image');
   }
 
   return response.json();
@@ -78,6 +80,8 @@ async function uploadClipspaceLayer(
 
   const response = await fetch(endpoint, { method: 'POST', body: form });
   if (!response.ok) {
+    const refusal = await uploadRefusal(response);
+    if (refusal) throw refusal;
     let detail = response.statusText || `HTTP ${response.status}`;
     try {
       const text = await response.text();
@@ -116,12 +120,12 @@ export async function copyFileToInput(
   });
 
   if (!response.ok) {
+    const refusal = await uploadRefusal(response);
+    if (refusal) throw refusal;
     let detail = response.statusText || `HTTP ${response.status}`;
     try {
       const data = await response.clone().json();
-      if (typeof data?.error === 'string' && data.error.trim()) {
-        detail = data.error;
-      }
+      detail = responseErrorMessage(data) ?? detail;
     } catch {
       try {
         const text = await response.text();
@@ -145,7 +149,7 @@ export async function createInputAliases(paths: string[]): Promise<Record<string
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new Error(error.error || 'Failed to create input aliases');
+    throw new Error(responseErrorMessage(error) ?? 'Failed to create input aliases');
   }
   const data = await response.json() as { aliases?: Record<string, string> };
   return data.aliases ?? {};
@@ -160,7 +164,7 @@ export async function resolveInputAliases(aliases: string[]): Promise<Record<str
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new Error(error.error || 'Failed to resolve input aliases');
+    throw new Error(responseErrorMessage(error) ?? 'Failed to resolve input aliases');
   }
   const data = await response.json() as { resolved?: Record<string, string> };
   return data.resolved ?? {};
@@ -175,7 +179,7 @@ export async function createFilePrefixAliases(prefixes: string[]): Promise<Recor
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new Error(error.error || 'Failed to create filename prefix aliases');
+    throw new Error(responseErrorMessage(error) ?? 'Failed to create filename prefix aliases');
   }
   const data = await response.json() as { aliases?: Record<string, string> };
   return data.aliases ?? {};
@@ -190,12 +194,20 @@ export async function resolveFilePrefixAliases(aliases: string[]): Promise<Recor
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new Error(error.error || 'Failed to resolve filename prefix aliases');
+    throw new Error(responseErrorMessage(error) ?? 'Failed to resolve filename prefix aliases');
   }
   const data = await response.json() as { resolved?: Record<string, string> };
   return data.resolved ?? {};
 }
 
+
+/** Ownership badge shipped by the server: globe = published, owned picks
+ * green vs grey, avatarUserId is the attribution mark. Absent = auth off. */
+export interface OwnershipBadge {
+  globe: boolean;
+  owned: boolean;
+  avatarUserId: string | null;
+}
 
 export interface FileItem {
   id: string;
@@ -226,6 +238,8 @@ export interface FileItem {
   // count of all descendant files (computed server-side). Drives the folder
   // subtitle and the top-bar item total for the focused location.
   count?: number;
+  imageCount?: number;
+  videoCount?: number;
   // True when this item is effectively hidden (its own state OR inherited from a
   // hidden ancestor folder). Drives the dimmed/vignette + italic display.
   hidden?: boolean;
@@ -236,6 +250,9 @@ export interface FileItem {
   // True when this exact item is in the reject set. File-only, exact-match (no
   // folder inheritance) — mirrors favorite in that respect, unlike hidden.
   rejected?: boolean;
+  // Relative path within the source, used by the publish action.
+  path?: string;
+  ownership?: OwnershipBadge;
 }
 
 export type AssetSource = 'output' | 'input' | 'temp';
@@ -260,11 +277,14 @@ interface MobileFileItem {
   modifiedDate?: number;
   cacheToken?: string;
   folder?: string;
+  imageCount?: number;
+  videoCount?: number;
   count?: number; // for directories
   hidden?: boolean; // effectively hidden (self or inherited); only present when showHidden
   hiddenSelf?: boolean; // this exact item is in the hidden set
   favorite?: boolean;
   rejected?: boolean; // this exact item is in the reject set (file-only, exact-match)
+  ownership?: OwnershipBadge;
 }
 
 interface MobileFilesResponse {
@@ -295,7 +315,7 @@ async function fetchMobileFiles(
   recursive: boolean = false,
   source: AssetSource = 'output',
   showHidden?: boolean,
-  options: { search?: string; prompt?: string; q?: string; dirsOnly?: boolean } = {},
+  options: { search?: string; prompt?: string; q?: string; dirsOnly?: boolean; signal?: AbortSignal } = {},
 ): Promise<MobileFilesResponse> {
   const params = new URLSearchParams();
   if (path) params.set('path', path);
@@ -307,7 +327,8 @@ async function fetchMobileFiles(
   if (options.q) params.set('q', options.q);
   if (options.dirsOnly) params.set('dirsOnly', 'true');
 
-  const response = await fetch(`/mobile/api/files?${params}`);
+  const url = `/mobile/api/files?${params}`;
+  const response = await (options.signal ? fetch(url, { signal: options.signal }) : fetch(url));
   if (!response.ok) throw new Error('Failed to fetch files');
   return response.json();
 }
@@ -366,6 +387,8 @@ export async function searchUserImagesByPrompt(
       hiddenSelf: f.hiddenSelf,
       favorite: f.favorite,
       rejected: f.rejected,
+      path: f.path,
+      ownership: f.ownership,
     };
   });
 }
@@ -381,9 +404,10 @@ export async function getUserImages(
   _sort: SortMode = 'created',
   includeSubfolders = false,
   subfolder: string | null = null,
-  showHidden?: boolean
+  showHidden?: boolean,
+  signal?: AbortSignal,
 ): Promise<FileItem[]> {
-  const result = await fetchMobileFiles(subfolder || '', includeSubfolders, mode, showHidden);
+  const result = await fetchMobileFiles(subfolder || '', includeSubfolders, mode, showHidden, { signal });
 
   // Convert mobile API response to FileItem array
   return result.files.map(f => {
@@ -397,6 +421,8 @@ export async function getUserImages(
         modifiedDate: f.modifiedDate ?? f.date,
         size: f.size,
         count: f.count,
+        imageCount: f.imageCount,
+        videoCount: f.videoCount,
         hidden: f.hidden,
         hiddenSelf: f.hiddenSelf,
         favorite: f.favorite,
@@ -418,6 +444,8 @@ export async function getUserImages(
       hiddenSelf: f.hiddenSelf,
       favorite: f.favorite,
       rejected: f.rejected,
+      path: f.path,
+      ownership: f.ownership,
     };
   });
 }
@@ -439,14 +467,16 @@ export async function loadFileState(source: AssetSource = 'output'): Promise<Fil
   const response = await fetch(`/mobile/api/files/state?${params.toString()}`);
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new Error(error.error || 'Failed to load file state');
+    throw new Error(responseErrorMessage(error) ?? 'Failed to load file state');
   }
-  const data = await response.json() as Partial<FileStateLists>;
-  return {
-    favorite: Array.isArray(data.favorite) ? data.favorite : [],
-    reject: Array.isArray(data.reject) ? data.reject : [],
-    hidden: Array.isArray(data.hidden) ? data.hidden : [],
-  };
+  const data = await response.json() as Partial<FileStateLists> | null;
+  const isPathList = (value: unknown): value is string[] =>
+    Array.isArray(value) && value.every((path) => typeof path === 'string');
+  if (!isPathList(data?.favorite) || !isPathList(data?.reject)
+      || (data.hidden !== undefined && !isPathList(data.hidden))) {
+    throw new Error('Invalid file state response');
+  }
+  return { favorite: data.favorite, reject: data.reject, hidden: data.hidden ?? [] };
 }
 
 /**
@@ -531,16 +561,17 @@ export async function setFileState(
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new FileStateError(error.error || 'Failed to update file state', response.status);
+    throw new FileStateError(responseErrorMessage(error) ?? 'Failed to update file state', response.status);
   }
 }
 
 /**
  * A file-state write that the server answered.
  *
- * `status` matters because 409 is terminal, not transient: the server refuses a
- * path with nothing on disk, so retrying can only fail the same way. A network
- * error carries no status and is worth retrying.
+ * `status` matters because 404 is terminal: the server found nothing on disk at
+ * the path, so retrying can only fail the same way unless the file is still
+ * being written. 409 is a file that changed while it was read, and a network
+ * error carries no status; both are worth retrying.
  */
 export class FileStateError extends Error {
   status: number;
@@ -569,12 +600,23 @@ export async function deleteFile(path: string, source: AssetSource = 'output'): 
   const alreadyGone =
     response.status === 404 && /not found/i.test(String(error.error ?? ''));
   if (alreadyGone) return;
-  throw new Error(error.error || 'Failed to delete file');
+  throw new Error(responseErrorMessage(error) ?? 'Failed to delete file');
 }
 
 export interface FileWorkflowMetadata {
   workflow: Workflow;
   prompt?: unknown;
+}
+
+/**
+ * The message for a refused file read. comfyui-multiuser answers a read of a
+ * file the viewer may not see exactly like a missing one, `404 {"error":
+ * "not_found"}`, so it reads as the mobile route's own missing-file answer
+ * rather than the bare code.
+ */
+function fileReadErrorMessage(error: { error?: unknown } | null, fallback: string): string {
+  if (error?.error === 'not_found') return 'File not found';
+  return responseErrorMessage(error) ?? fallback;
 }
 
 export async function getFileWorkflowMetadata(
@@ -588,7 +630,7 @@ export async function getFileWorkflowMetadata(
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new Error(error.error || 'Failed to load file metadata');
+    throw new Error(fileReadErrorMessage(error, 'Failed to load file metadata'));
   }
   const data = await response.json();
   if (!data.workflow) {
@@ -611,7 +653,7 @@ export async function getFileWorkflowAvailability(
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new Error(error.error || 'Failed to load workflow availability');
+    throw new Error(fileReadErrorMessage(error, 'Failed to load workflow availability'));
   }
   const data = await response.json();
   return Boolean(data.available);
@@ -625,7 +667,7 @@ export async function getImageMetadata(
   const response = await fetch(`/mobile/api/image-metadata?${params.toString()}`);
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new Error(error.error || 'Failed to load image metadata');
+    throw new Error(fileReadErrorMessage(error, 'Failed to load image metadata'));
   }
   return response.json();
 }
@@ -635,6 +677,9 @@ export interface MoveFileConflict {
   // used as the key when resubmitting per-file resolutions.
   source: string;
   name: string;
+  // False when the file in the destination can't be replaced (a folder on
+  // either side): only "keep both" is offered. Absent from an older server: offered as before.
+  canOverwrite?: boolean;
 }
 
 // Thrown instead of a plain Error when the destination already has a file
@@ -670,7 +715,7 @@ export async function moveFiles(
     if (response.status === 409 && error.error === 'conflict' && Array.isArray(error.conflicts)) {
       throw new MoveConflictError(error.conflicts);
     }
-    throw new Error(error.error || 'Failed to move files');
+    throw new Error(responseErrorMessage(error) ?? 'Failed to move files');
   }
 }
 
@@ -682,7 +727,7 @@ export async function createFolder(path: string, source: AssetSource = 'output')
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new Error(error.error || 'Failed to create folder');
+    throw new Error(responseErrorMessage(error) ?? 'Failed to create folder');
   }
 }
 
@@ -698,6 +743,6 @@ export async function renameFile(
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new Error(error.error || 'Failed to rename file');
+    throw new Error(responseErrorMessage(error) ?? 'Failed to rename file');
   }
 }

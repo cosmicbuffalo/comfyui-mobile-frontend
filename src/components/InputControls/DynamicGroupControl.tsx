@@ -1,5 +1,6 @@
 import { WidgetControl } from './WidgetControl';
 import { getDefaultWidgetValue, getComboOptions, isComboType } from '@/utils/workflowInputs';
+import { stockNumberWidgetOptions } from '@/utils/workflowInputs/numberWidgetOptions';
 import { groupFields, groupLimits, type GroupRow, type DynamicGroupEdit } from '@/utils/workflowInputs/dynamicGroups';
 import {
   controlGhostButtonClassName,
@@ -45,14 +46,21 @@ export function DynamicGroupControl({ name, value, options, onChange, disabled }
     [order[index], order[index + offset]] = [order[index + offset], order[index]];
     commit(next, order);
   };
-  const addRow = () => commit([
-    ...rows, Object.fromEntries(Object.entries(fields).map(([field, [type, fieldOptions]]) => [field, getDefaultWidgetValue(type, fieldOptions)])),
-  ], [...rows.map((_, i) => i), -1]);
+  const addRow = () => {
+    if (disabled || rows.length >= limits.max) return;
+    commit([
+      ...rows, Object.fromEntries(Object.entries(fields).map(([field, [type, fieldOptions]]) => [field, getDefaultWidgetValue(type, fieldOptions)])),
+    ], [...rows.map((_, i) => i), -1]);
+  };
   const locked = (index: number, field: string) => connected.includes(`${name}.${index}.${field}`);
   const fieldName = (index: number, field: string) => `${name}.${index}.${field}`;
+  const overLimit = rows.length > limits.max && <p role="alert" className="dynamic-group-over-limit">
+    {t('Saved group has {count} rows; maximum is {max}. Remove rows to fit the limit.', { count: rows.length, max: limits.max })}
+  </p>;
   if (isLoraGroup) {
     const [loraType, loraOptions] = fields.lora_name;
     return <div className="space-y-3" data-dynamic-group={name}>
+      {overLimit}
       {rows.length > 0 && <LoraToggleAll checked={allEnabled} disabled={disabled || editableEnabledRows.length === 0}
         onChange={next => commit(rows.map((row, index) => editableEnabledRows.includes(index) ? { ...row, enabled: next } : row))} />}
       {rows.map((row, index) => <LoraRow key={index} index={index} disabled={disabled}
@@ -74,6 +82,7 @@ export function DynamicGroupControl({ name, value, options, onChange, disabled }
     </div>;
   }
   return <div className="space-y-3" data-dynamic-group={name}>
+    {overLimit}
     {rows.map((row, index) => <div key={index}
       role="group" aria-label={`${String(options.group_name ?? name)} ${index + 1}`}
       className={`p-3 space-y-2 ${controlNestedSurfaceClassName}`}
@@ -98,7 +107,7 @@ export function DynamicGroupControl({ name, value, options, onChange, disabled }
         modelKind={modelWidgetKind(field)}
         type={isComboType(type) ? 'COMBO' : String(type)}
         value={row[field] ?? getDefaultWidgetValue(type, fieldOptions)}
-        options={isComboType(type) ? { ...fieldOptions, options: getComboOptions(type, fieldOptions) } : fieldOptions}
+        options={isComboType(type) ? { ...fieldOptions, options: getComboOptions(type, fieldOptions) } : stockNumberWidgetOptions(type, fieldOptions)}
         disabled={disabled || locked(index, field)}
         hasError={errors.includes(fieldName(index, field))}
         onChange={next => changeField(index, field, next)}

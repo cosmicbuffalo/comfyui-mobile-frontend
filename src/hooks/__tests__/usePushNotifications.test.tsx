@@ -4,10 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   getPushConfig,
   PushEndpointNotAllowedError,
+  removeSubscription,
   sendSubscription,
   sendTestPush,
 } from '@/api/client/push';
-import { usePushNotifications } from '../usePushNotifications';
+import { teardownPushSubscription, usePushNotifications } from '../usePushNotifications';
 
 // A real VAPID key is a base64url-encoded 65-byte EC point; the hook atob()s it,
 // so a placeholder that isn't valid base64 throws before it ever subscribes.
@@ -206,5 +207,74 @@ describe('usePushNotifications', () => {
 
     expect(unsubscribeSpy).toHaveBeenCalled();
     expect(hook.current!.subscribed).toBe(false);
+  });
+});
+
+/**
+ * The sign-out half of the machinery. A push registration is presence-grade
+ * state on a shared device, so `signOut` tears it down — best-effort, before
+ * the session cookie dies. These pin the contract the auth store relies on:
+ * the server delete comes first (it needs the cookie), the browser
+ * subscription goes second, and no failure anywhere may reject.
+ */
+describe('teardownPushSubscription', () => {
+  const removeMock = vi.mocked(removeSubscription);
+
+  beforeEach(() => {
+    removeMock.mockReset();
+    removeMock.mockResolvedValue(undefined as never);
+  });
+
+  afterEach(() => {
+    delete (globalThis.navigator as { serviceWorker?: unknown }).serviceWorker;
+  });
+
+  function stubRegistration(sub: unknown) {
+    Object.defineProperty(globalThis.navigator, 'serviceWorker', {
+      configurable: true,
+      value: { getRegistration: vi.fn(async () => ({
+        pushManager: { getSubscription: async () => sub },
+      })) },
+    });
+  }
+
+  it('deletes the server registration, then the browser subscription', async () => {
+    const order: string[] = [];
+    removeMock.mockImplementation(async () => { order.push('server'); });
+    stubRegistration({
+      endpoint: 'https://push.example/abc',
+      unsubscribe: vi.fn(async () => { order.push('browser'); return true; }),
+    });
+
+    await teardownPushSubscription();
+
+    expect(removeMock).toHaveBeenCalledWith('https://push.example/abc');
+    expect(order).toEqual(['server', 'browser']);
+  });
+
+  it('still unsubscribes the browser when the server delete rejects', async () => {
+    removeMock.mockRejectedValue(new Error('session already dead'));
+    const unsubscribe = vi.fn(async () => true);
+    stubRegistration({ endpoint: 'https://push.example/abc', unsubscribe });
+
+    await expect(teardownPushSubscription()).resolves.toBeUndefined();
+    expect(unsubscribe).toHaveBeenCalled();
+  });
+
+  it('resolves quietly with no service worker and with no subscription', async () => {
+    await expect(teardownPushSubscription()).resolves.toBeUndefined();
+
+    stubRegistration(null);
+    await expect(teardownPushSubscription()).resolves.toBeUndefined();
+    expect(removeMock).not.toHaveBeenCalled();
+  });
+
+  it('never rejects, even when the whole registration lookup throws', async () => {
+    Object.defineProperty(globalThis.navigator, 'serviceWorker', {
+      configurable: true,
+      value: { getRegistration: vi.fn(async () => { throw new Error('gone'); }) },
+    });
+
+    await expect(teardownPushSubscription()).resolves.toBeUndefined();
   });
 });

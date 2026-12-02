@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { saveUserWorkflow, loadTemplateWorkflow, loadUserWorkflow, getFileWorkflowMetadata } from '@/api/client';
+import { flushDomHosts } from '@/domHost/bridge';
 import { isWorkflowModified, useWorkflowStore } from '@/hooks/useWorkflow';
 import { getWorkflowForPersistence } from '@/utils/workflowPersistence';
 import { useWorkflowLineageStore } from '@/hooks/useWorkflowLineage';
@@ -121,6 +122,8 @@ export function WorkflowTopBarControls() {
   };
 
   const performSave = useCallback(async (filename: string) => {
+    flushDomHosts();
+    const workflow = useWorkflowStore.getState().workflow;
     if (!workflow) return;
     const finalFilename = filename.endsWith('.json') ? filename : `${filename}.json`;
     const store = useWorkflowStore.getState();
@@ -147,7 +150,7 @@ export function WorkflowTopBarControls() {
         workflowForPersistence = await obfuscateWorkflowInputPaths(workflowForPersistence, nodeTypes);
       }
       await saveUserWorkflow(finalFilename, workflowForPersistence);
-      setSavedWorkflow(workflowToSave, finalFilename);
+      setSavedWorkflow(workflowToSave, finalFilename, savingId, workflow);
       setError(null);
       setSaveAsOpen(false);
       setActionsOpen(false);
@@ -161,7 +164,7 @@ export function WorkflowTopBarControls() {
         useWorkflowStore.getState().setSavingSessionId(null);
       }
     }
-  }, [setSavedWorkflow, workflow]);
+  }, [setSavedWorkflow]);
 
   useEffect(() => {
     const handleSaveShortcut = (event: KeyboardEvent) => {
@@ -181,13 +184,16 @@ export function WorkflowTopBarControls() {
         return;
       }
 
-      // Match the enabled state of the Save action in the workflow menu.
-      if (currentFilename && isDirty) void performSave(currentFilename);
+      // Match the enabled state of the Save action in the workflow menu, once
+      // panel edits still in their debounce are in the store.
+      flushDomHosts();
+      const state = useWorkflowStore.getState();
+      if (currentFilename && isWorkflowModified(state.workflow, state.originalWorkflow)) void performSave(currentFilename);
     };
 
     document.addEventListener('keydown', handleSaveShortcut);
     return () => document.removeEventListener('keydown', handleSaveShortcut);
-  }, [currentFilename, isDesktop, isDirty, loading, needsFilename, openSaveAs, performSave, workflow]);
+  }, [currentFilename, isDesktop, loading, needsFilename, openSaveAs, performSave, workflow]);
 
   const reloadFromSource = async () => {
     // Reload must replace the CURRENT tab's workflow, not open a new tab —
@@ -259,7 +265,9 @@ export function WorkflowTopBarControls() {
   };
 
   const handleDirtyAction = (action: DirtyAction) => {
-    if (isDirty) {
+    flushDomHosts();
+    const state = useWorkflowStore.getState();
+    if (isWorkflowModified(state.workflow, state.originalWorkflow)) {
       setDirtyConfirmAction(action);
       return;
     }
@@ -342,7 +350,7 @@ export function WorkflowTopBarControls() {
         open={menuOpen}
         buttonRef={buttonRef}
         menuRef={menuRef}
-        onToggle={() => setMenuOpenAt(menuOpen ? null : workflowLoadedAt)}
+        onToggle={() => { if (!menuOpen) flushDomHosts(); setMenuOpenAt(menuOpen ? null : workflowLoadedAt); }}
         onClose={() => setMenuOpenAt(null)}
         onGoToQueue={() => setCurrentPanel('queue')}
         onGoToOutputs={() => setCurrentPanel('outputs')}

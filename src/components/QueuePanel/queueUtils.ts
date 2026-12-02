@@ -2,7 +2,8 @@ import { getImageUrl } from '@/api/client';
 import type { HistoryOutputImage } from '@/api/types';
 import { isHistoryEntryData, type QueueItemData, type UnifiedItem } from './types';
 import { isVideoFilename } from '@/utils/media';
-import { HIDDEN_WORKFLOW_EXTRA_DATA_KEY } from '@/utils/workflowHidden';
+import { isHiddenPromptExtraData } from '@/utils/workflowHidden';
+import { REMOTE_WIDGET_PLACEHOLDER } from '@/utils/workflowInputs/comboValues';
 
 interface QueueOutputDisplayOptions {
   includeInputImages?: boolean;
@@ -39,7 +40,7 @@ export function compareUnifiedQueueItems(a: UnifiedItem, b: UnifiedItem): number
 
 export function isQueueItemHidden(item: UnifiedItem): boolean {
   if (isHistoryEntryData(item.data)) return Boolean(item.data.hidden);
-  return item.data.extra?.[HIDDEN_WORKFLOW_EXTRA_DATA_KEY] === true;
+  return isHiddenPromptExtraData(item.data.extra);
 }
 
 // Above this many queued jobs the Pending block is taller than the screen on a
@@ -183,6 +184,7 @@ function isLoadImagePromptNode(node: Record<string, unknown>): boolean {
 }
 
 function parsePromptInputImage(value: unknown): HistoryOutputImage | null {
+  if (value === REMOTE_WIDGET_PLACEHOLDER) return null;
   if (typeof value === 'string' && value.trim()) {
     const { filename, subfolder } = splitSubfolder(value.trim());
     return { filename, subfolder, type: 'input' };

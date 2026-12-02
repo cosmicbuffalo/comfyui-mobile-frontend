@@ -29,6 +29,11 @@ except Exception:  # pragma: no cover - unavailable only outside the node
     _mobile_app_push = None
 
 try:
+    import mobile_push_prefs as _mobile_push_prefs
+except Exception:  # pragma: no cover - unavailable only outside the node
+    _mobile_push_prefs = None
+
+try:
     import mobile_queue_metadata as _mobile_queue_metadata
 except Exception:  # pragma: no cover - labels are optional
     _mobile_queue_metadata = None
@@ -62,16 +67,22 @@ _IDLE_SNAPSHOT = {
 _clients = {}
 _watch_task = None
 _relay_task = None
-_relay_pending = None
+# Newest routine (replaceable) frame per recipient, {owner: (payload, t)}:
+# one owner's sampler tick must never overwrite another owner's frame.
+_relay_pending = {}
 _relay_keyframes = deque()
 _relay_last_sent_at = 0.0
-_relay_last_routine_sent_at = 0.0
+_relay_last_routine_sent_at = {}
 _relay_was_active = False
 _relay_last_prompt_id = None
 _relay_active_prompt_id = None
 _relay_active_prompt_was_running = False
 _relay_last_payload = None
 _relay_finished_phases = {}
+# Per-owner activity lifecycles on a server with accounts ({owner: lane}).
+# The module-level _relay_* lifecycle above is the shared lane: the whole
+# queue when there are no accounts.
+_relay_owner_lanes = {}
 _workflow_cache = {}
 _TICK_SECONDS = 0.1
 
@@ -134,7 +145,7 @@ class _ClientState:
     """Pacing state for one connected foreground socket."""
 
     __slots__ = ("interval", "negotiated", "forced", "last_sent",
-                 "last_prompt_id", "pending", "slow_sends", "lock", "viewer")
+                 "last_prompt_id", "pending", "slow_sends", "lock", "viewer", "resolve_user")
 
     def __init__(self):
         # Zero, not one tick: an un-negotiated client must be bit-for-bit
@@ -158,6 +169,7 @@ class _ClientState:
         # first snapshot must count as an edge either way.
         self.last_prompt_id = _UNSET
         self.pending = None
+        self.resolve_user = None
         self.slow_sends = 0
         # aiohttp does not serialise writers. Pongs are answered on the read
         # task while the watch loop may be mid-send on the same socket, and
@@ -183,12 +195,23 @@ def _clamp_interval(value):
     return min(max(ms / 1000.0, _MIN_CLIENT_INTERVAL_S), _MAX_CLIENT_INTERVAL_S)
 
 
+_RELAY_STATE_FILE = "live_activity_relay_state.json"
+
+
+def _legacy_relay_state_path():
+    """Where a build without the push directory kept the state."""
+    return os.path.join(_mobile_common.CACHE_DIR, _RELAY_STATE_FILE)
+
+
 def _relay_state_path():
-    if _mobile_app_push is not None:
-        push_dir = getattr(_mobile_app_push, "_push_dir", None)
-        if callable(push_dir):
-            return os.path.join(push_dir(), "live_activity_relay_state.json")
-    return os.path.join(_mobile_common.CACHE_DIR, "live_activity_relay_state.json")
+    # The user's push directory, where 3.4.x kept it: the extension's own
+    # cache is not promised to be writable and is wiped by reinstalls.
+    if _mobile_push_prefs is not None:
+        try:
+            return os.path.join(_mobile_push_prefs._push_dir(), _RELAY_STATE_FILE)
+        except Exception:
+            pass
+    return _legacy_relay_state_path()
 
 
 def _save_relay_state():
@@ -201,6 +224,11 @@ def _save_relay_state():
         "active_prompt_was_running": _relay_active_prompt_was_running,
         "last_payload": _relay_last_payload,
         "finished_phases": dict(_relay_finished_phases),
+        # [owner, lane] pairs rather than a dict: an owner id is not promised
+        # to be a string, and a JSON object key would have to be one.
+        "owner_lanes": [
+            [owner, dict(lane)] for owner, lane in _relay_owner_lanes.items()
+        ],
         # Monotonic retry deadlines cannot survive a reboot. Only payloads are
         # durable; restored entries become immediately eligible for delivery.
         "keyframes": [payload for payload, _ in _relay_keyframes],
@@ -217,8 +245,17 @@ def _restore_relay_state():
     global _relay_last_payload, _relay_finished_phases
     path = _relay_state_path()
     try:
-        with open(path, "r", encoding="utf-8") as handle:
-            state = json.load(handle)
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                state = json.load(handle)
+        except FileNotFoundError:
+            # A build that fell back to the extension cache left its outbox
+            # there; it is only read when the real location has none.
+            legacy = _legacy_relay_state_path()
+            if legacy == path:
+                return
+            with open(legacy, "r", encoding="utf-8") as handle:
+                state = json.load(handle)
     except FileNotFoundError:
         return
     except Exception as exc:
@@ -246,6 +283,23 @@ def _restore_relay_state():
         for key, value in (phases.items() if isinstance(phases, dict) else [])
         if isinstance(key, str) and value in ("done", "error")
     }
+    _relay_owner_lanes.clear()
+    lanes = state.get("owner_lanes")
+    for item in lanes if isinstance(lanes, list) else []:
+        if not (isinstance(item, list) and len(item) == 2 and isinstance(item[1], dict)):
+            continue
+        owner, stored = item
+        if owner is None or stored.get("was_active") is not True:
+            continue
+        lane = _new_relay_lane()
+        lane["was_active"] = True
+        for key in ("last_prompt_id", "active_prompt_id"):
+            if isinstance(stored.get(key), str):
+                lane[key] = stored[key]
+        lane["active_prompt_was_running"] = stored.get("active_prompt_was_running") is True
+        if isinstance(stored.get("last_payload"), dict):
+            lane["last_payload"] = dict(stored["last_payload"])
+        _relay_owner_lanes[owner] = lane
     _relay_keyframes.clear()
     for payload in state.get("keyframes", []):
         if isinstance(payload, dict) and payload.get("delivery") == "keyframe":
@@ -431,11 +485,20 @@ def _current_queue_entries():
         running, pending = current
         if not isinstance(running, (tuple, list)) or not isinstance(pending, (tuple, list)):
             return None
-        return list(running), list(pending)
+        # Stock returns its heap backing array. After owner filtering, a
+        # subsequence of that array need not start with the next job.
+        ordered = sorted(pending, key=_pending_order)
+        return list(running), ordered
     except Exception as exc:
         logger.debug("[Mobile Progress WS] queue read failed: %s", exc)
         return None
 
+
+
+def _pending_order(entry):
+    if isinstance(entry, (tuple, list)) and entry and isinstance(entry[0], (int, float)):
+        return entry[0], _entry_prompt_id(entry) or ""
+    return float("inf"), ""
 
 def _entry_prompt_id(entry):
     # Core PromptQueue entries are (number, prompt_id, prompt, extra_data,
@@ -547,12 +610,14 @@ def _relay_start_payload(payload):
     return _relay_controlled(started, delivery="keyframe")
 
 
-def _relay_completion_payload(prompt_id, phase, queue_position):
+def _relay_completion_payload(prompt_id, phase, queue_position, last_payload=_UNSET):
     """A per-prompt 100% frame that updates, but does not end, the activity."""
+    if last_payload is _UNSET:
+        last_payload = _relay_last_payload
     previous = (
-        _relay_last_payload
-        if isinstance(_relay_last_payload, dict)
-        and _relay_last_payload.get("prompt_id") == prompt_id
+        last_payload
+        if isinstance(last_payload, dict)
+        and last_payload.get("prompt_id") == prompt_id
         else {}
     )
     return _relay_controlled({
@@ -568,20 +633,88 @@ def _relay_completion_payload(prompt_id, phase, queue_position):
     }, delivery="keyframe")
 
 
-def _relay_snapshot(snapshot):
-    """Return ordered relay events for one authoritative queue observation.
+def _new_relay_lane():
+    return {
+        "was_active": False,
+        "last_prompt_id": None,
+        "active_prompt_id": None,
+        "active_prompt_was_running": False,
+        "last_payload": None,
+    }
 
-    Routine progress is a single latest-value stream. Prompt boundaries are a
-    pair of keyframes — 100% for the old prompt, then 0% for the new prompt —
-    and queue-empty adds a final ActivityKit `end` after the completion frame.
-    """
+
+def _default_lane():
+    """The shared lane's state, read out of the module globals."""
+    return {
+        "was_active": _relay_was_active,
+        "last_prompt_id": _relay_last_prompt_id,
+        "active_prompt_id": _relay_active_prompt_id,
+        "active_prompt_was_running": _relay_active_prompt_was_running,
+        "last_payload": _relay_last_payload,
+    }
+
+
+def _store_default_lane(lane):
     global _relay_was_active, _relay_last_prompt_id
     global _relay_active_prompt_id, _relay_active_prompt_was_running
     global _relay_last_payload
-    queue = _current_queue_entries()
-    if queue is None:
-        return []
-    running, pending = queue
+    _relay_was_active = lane["was_active"]
+    _relay_last_prompt_id = lane["last_prompt_id"]
+    _relay_active_prompt_id = lane["active_prompt_id"]
+    _relay_active_prompt_was_running = lane["active_prompt_was_running"]
+    _relay_last_payload = lane["last_payload"]
+
+
+def _entry_owner(entry):
+    """Whose job one queue entry is: an owner, None (nobody's), or _UNSET.
+
+    _UNSET means the auth node is gating but could not answer, which is not
+    the same as "nobody's": the caller must not treat that entry as gone.
+    """
+    lookup = getattr(_mobile_auth, "prompt_owner_or_unknown", None)
+    if callable(lookup) and isinstance(entry, (tuple, list)):
+        try:
+            owner = lookup(entry)
+        except Exception:
+            return _UNSET
+        if owner is getattr(_mobile_auth, "OWNER_UNKNOWN", _UNSET):
+            return _UNSET
+        return owner
+    try:
+        return _owner_of(_entry_prompt_id(entry))
+    except Exception:
+        return _UNSET
+
+
+def _relay_resolve_phase(prompt_id):
+    """The terminal phase for a prompt that left the queue.
+
+    The queue is watched faster than mobile_push polls history, so a failed
+    run can leave the queue before its error has been announced; reporting
+    "done" then would close the activity as a success the relay never
+    corrects. ComfyUI writes the history entry in the same locked step that
+    takes the prompt out of the running list, so history already has it;
+    a prompt it lacks was cleared, and there is nothing to wait for.
+    """
+    recorded = _relay_finished_phases.pop(prompt_id, None)
+    if recorded is not None:
+        return recorded
+    try:
+        import server
+        entry = server.PromptServer.instance.prompt_queue.history.get(prompt_id)
+        status = entry.get("status")
+        return "error" if status.get("status_str") == "error" else "done"
+    except Exception:
+        return "done"
+
+
+def _relay_lane_step(lane, snapshot, running, pending):
+    """Advance one activity's lifecycle by one queue observation.
+
+    `running`/`pending` are the entries this lane's activity is about: the
+    whole queue on a server without accounts, the owner's own entries with
+    them. Mutates `lane` and returns its ordered relay events.
+    """
     if running or pending:
         payload = _live_activity_payload(snapshot, running, pending)
         if payload is None:
@@ -589,49 +722,54 @@ def _relay_snapshot(snapshot):
         prompt_id = payload.get("prompt_id")
         is_running = bool(running) and _entry_prompt_id(running[0]) == prompt_id
         events = []
-        if prompt_id != _relay_active_prompt_id:
-            if _relay_active_prompt_id and _relay_active_prompt_was_running:
-                phase = _relay_finished_phases.pop(_relay_active_prompt_id, "done")
+        if prompt_id != lane["active_prompt_id"]:
+            if lane["active_prompt_id"] and lane["active_prompt_was_running"]:
+                phase = _relay_resolve_phase(lane["active_prompt_id"])
                 events.append(_relay_completion_payload(
-                    _relay_active_prompt_id,
+                    lane["active_prompt_id"],
                     phase,
                     len(running) + len(pending),
+                    lane["last_payload"],
                 ))
-            _relay_active_prompt_id = prompt_id
-            _relay_active_prompt_was_running = is_running
-            _relay_last_payload = payload
+            lane["active_prompt_id"] = prompt_id
+            lane["active_prompt_was_running"] = is_running
+            lane["last_payload"] = payload
             if is_running:
                 events.append(_relay_start_payload(payload))
             else:
                 events.append(_relay_controlled(payload))
-        elif is_running and not _relay_active_prompt_was_running:
-            _relay_active_prompt_was_running = True
-            _relay_last_payload = payload
+        elif is_running and not lane["active_prompt_was_running"]:
+            lane["active_prompt_was_running"] = True
+            lane["last_payload"] = payload
             events.append(_relay_start_payload(payload))
         else:
-            _relay_last_payload = payload
+            lane["last_payload"] = payload
             events.append(_relay_controlled(payload))
-        _relay_was_active = True
+        lane["was_active"] = True
         if prompt_id:
-            _relay_last_prompt_id = prompt_id
+            lane["last_prompt_id"] = prompt_id
         return events
-    if not _relay_was_active:
+    if not lane["was_active"]:
         # Do not fire an idle `end` merely because the server/app paired while
         # no generation existed. We need a real active -> empty transition.
         return []
-    prompt_id = _relay_active_prompt_id or _relay_last_prompt_id
-    recorded_phase = _relay_finished_phases.pop(prompt_id, None)
+    prompt_id = lane["active_prompt_id"] or lane["last_prompt_id"]
+    never_started = bool(lane["active_prompt_id"]) and not lane["active_prompt_was_running"]
+    recorded_phase = None
+    if not never_started:
+        recorded_phase = _relay_resolve_phase(prompt_id)
+    else:
+        recorded_phase = _relay_finished_phases.pop(prompt_id, None)
     # A prompt that was only ever queued — cancelled or cleared before
     # execution reached it — has no completion to report. The prompt-change
     # branch above already gates its completion frame on
-    # `_relay_active_prompt_was_running`; the queue-drain path has to make the
+    # `active_prompt_was_running`; the queue-drain path has to make the
     # same distinction, or a cancelled prompt tells the Live Activity that a
     # generation finished at 100% when it never ran a single node.
-    never_started = bool(_relay_active_prompt_id) and not _relay_active_prompt_was_running
     events = []
     if recorded_phase is not None or not never_started:
         ending_base = _relay_completion_payload(
-            prompt_id, recorded_phase or "done", 0
+            prompt_id, recorded_phase or "done", 0, lane["last_payload"]
         )
         events.append(ending_base)
     else:
@@ -639,14 +777,66 @@ def _relay_snapshot(snapshot):
         # inventing either a completion or a new phase the app would have to
         # learn. The activity still closes; it just doesn't claim success.
         ending_base = _relay_controlled(
-            {**(_relay_last_payload or {"prompt_id": prompt_id}), "queue_position": 0},
+            {**(lane["last_payload"] or {"prompt_id": prompt_id}), "queue_position": 0},
             delivery="keyframe",
         )
     events.append({**ending_base, "activity_event": "end"})
-    _relay_was_active = False
-    _relay_active_prompt_id = None
-    _relay_active_prompt_was_running = False
-    _relay_last_payload = None
+    lane.update(_new_relay_lane())
+    return events
+
+
+def _relay_snapshot(snapshot):
+    """Return ordered relay events for one authoritative queue observation.
+
+    Routine progress is a single latest-value stream per activity. Prompt
+    boundaries are a pair of keyframes — 100% for the old prompt, then 0% for
+    the new prompt — and queue-empty adds a final ActivityKit `end` after the
+    completion frame.
+
+    On a server with accounts each owner has an activity of their own, driven
+    by their own entries only: another account's job starting is the END of
+    this owner's activity when they have nothing left, never a silent hand-off
+    that leaves their phone showing a stale frame. Owner lanes' events carry
+    `_owner` already, so they are routed to that owner and nobody else.
+    """
+    queue = _current_queue_entries()
+    if queue is None:
+        return []
+    running, pending = queue
+    by_owner = {}
+    if _accounts_enabled():
+        for bucket, entries in ((0, running), (1, pending)):
+            for entry in entries:
+                owner = _entry_owner(entry)
+                if owner is _UNSET:
+                    # Cannot say whose: this observation is no more
+                    # authoritative than an unreadable queue. Ending an
+                    # activity on it could close one whose job is still there.
+                    return []
+                if owner is None:
+                    # Nobody's job, on a server where every frame needs an
+                    # owner to go to: it has no activity at all.
+                    continue
+                by_owner.setdefault(owner, ([], []))[bucket].append(entry)
+        shared = ([], [])
+    else:
+        shared = (running, pending)
+
+    events = []
+    lane = _default_lane()
+    events.extend(_relay_lane_step(lane, snapshot, *shared))
+    _store_default_lane(lane)
+    # Lanes that are ending first, so an owner's `end` is never queued behind
+    # the next owner's start.
+    owners = list(_relay_owner_lanes) + [o for o in by_owner if o not in _relay_owner_lanes]
+    owners.sort(key=lambda o: o in by_owner)
+    for owner in owners:
+        lane = _relay_owner_lanes.setdefault(owner, _new_relay_lane())
+        for event in _relay_lane_step(lane, snapshot, *by_owner.get(owner, ([], []))):
+            event["_owner"] = owner
+            events.append(event)
+        if not lane["was_active"]:
+            _relay_owner_lanes.pop(owner, None)
     return events
 
 
@@ -661,9 +851,42 @@ def _relay_available():
         return False
 
 
+def _accounts_enabled() -> bool:
+    """Whether jobs on this server belong to accounts.
+
+    No auth module, or one without a gate, means no accounts. A gate whose
+    state cannot be read counts as on: the caller is deciding whether a frame
+    may go to every paired device, and "unknown" must not mean "everyone".
+    """
+    is_enabled = getattr(_mobile_auth, "is_enabled", None)
+    if is_enabled is None:
+        return False
+    try:
+        return bool(is_enabled())
+    except Exception:
+        return True
+
+
+def _late_owner(payload):
+    """One more owner lookup, at send time, for a frame stamped with None.
+
+    The stamp is taken when the frame is queued, and a lookup can miss then
+    for a reason that has passed by the time the frame is sent (the instant
+    between the queue popping a prompt and the history write). A found owner
+    is written back so a retry, and the persisted keyframe, keep it.
+    """
+    try:
+        owner = _owner_of(payload.get("prompt_id"))
+    except Exception:
+        return None
+    if owner is not None:
+        payload["_owner"] = owner
+    return owner
+
+
 def _queue_relay(payload):
     """Queue keyframes losslessly while retaining only the newest routine state."""
-    global _relay_pending, _relay_task
+    global _relay_task
     stamped = dict(payload)
     # Resolve the owner here, while the prompt is still in the queue or fresh
     # in history, and carry it with the item: keyframes persist across
@@ -675,31 +898,39 @@ def _queue_relay(payload):
     if payload.get("delivery") == "keyframe":
         # A routine snapshot from before this semantic transition must never
         # arrive afterward and make the Live Activity move backwards.
-        _relay_pending = None
+        _relay_pending.pop(stamped.get("_owner"), None)
         _relay_keyframes.append(item)
         _save_relay_state()
     else:
-        _relay_pending = item
+        _relay_pending[stamped.get("_owner")] = item
     if _relay_task is None or _relay_task.done():
         _relay_task = asyncio.ensure_future(_relay_send_loop())
 
 
 async def _relay_send_loop():
-    global _relay_pending, _relay_task, _relay_last_sent_at
-    global _relay_last_routine_sent_at
+    global _relay_task, _relay_last_sent_at
     this_task = asyncio.current_task()
     try:
-        while _relay_keyframes or _relay_pending is not None:
-            is_keyframe = bool(_relay_keyframes)
-            if is_keyframe:
-                payload, not_before = _relay_keyframes[0]
-            else:
-                payload, not_before = _relay_pending
+        while _relay_keyframes or _relay_pending:
             loop = asyncio.get_running_loop()
             now = loop.time()
-            due = max(not_before, _relay_last_sent_at + _RELAY_MIN_SEND_GAP_SECONDS)
-            if not is_keyframe:
-                due = max(due, _relay_last_routine_sent_at + _RELAY_COALESCE_SECONDS)
+            gap_due = _relay_last_sent_at + _RELAY_MIN_SEND_GAP_SECONDS
+            keyframe_lanes = set()
+            candidates = []
+            for index, (payload, not_before) in enumerate(_relay_keyframes):
+                lane = payload.get("_owner")
+                if lane not in keyframe_lanes:
+                    keyframe_lanes.add(lane)
+                    candidates.append((max(not_before, gap_due), index, lane, payload))
+            for lane, (payload, not_before) in _relay_pending.items():
+                if lane not in keyframe_lanes:
+                    due = max(
+                        not_before, gap_due,
+                        _relay_last_routine_sent_at.get(lane, 0.0) + _RELAY_COALESCE_SECONDS,
+                    )
+                    candidates.append((due, None, lane, payload))
+            due, index, lane, payload = min(candidates, key=lambda candidate: candidate[0])
+            is_keyframe = index is not None
             if now < due:
                 await asyncio.sleep(min(due - now, _RELAY_PUMP_TICK_SECONDS))
                 continue
@@ -707,19 +938,39 @@ async def _relay_send_loop():
             if not is_keyframe:
                 # Clear only the routine sample being sent. A fresher snapshot
                 # arriving during the executor call remains pending.
-                _relay_pending = None
+                _relay_pending.pop(lane, None)
             owner = payload.get("_owner")
+            withheld = False
+            if owner is None and _accounts_enabled():
+                # "Unowned" and "owner could not be determined" both arrive
+                # as None (see _may_see), and only the first may go to every
+                # paired device. With accounts on, ask once more; a frame
+                # whose owner is still unknown goes to nobody.
+                owner = _late_owner(payload)
+                withheld = owner is None
             wire_payload = {k: v for k, v in payload.items() if k != "_owner"}
-            try:
-                result = await loop.run_in_executor(
-                    None, _mobile_app_push.send_live_activity, wire_payload, owner
+            if withheld:
+                (logger.warning if is_keyframe else logger.debug)(
+                    "[Mobile Live Activity] withholding %s frame for prompt %s: "
+                    "its owner could not be determined",
+                    payload.get("phase"), payload.get("prompt_id"),
                 )
-            except Exception as exc:
-                logger.warning("[Mobile Live Activity] relay dispatch failed: %s", exc)
-                result = {"sent": 0, "pruned": 0, "total": 1}
+                # Nothing a retry could help: a keyframe is dropped rather
+                # than left to wedge the FIFO.
+                result = {"sent": 0, "pruned": 0, "total": 0, "retryable": 0}
+            else:
+                try:
+                    result = await loop.run_in_executor(
+                        None, _mobile_app_push.send_live_activity, wire_payload, owner
+                    )
+                except Exception as exc:
+                    logger.warning("[Mobile Live Activity] relay dispatch failed: %s", exc)
+                    result = {"sent": 0, "pruned": 0, "total": 1}
             _relay_last_sent_at = loop.time()
             if not is_keyframe:
-                _relay_last_routine_sent_at = _relay_last_sent_at
+                _relay_last_routine_sent_at[lane] = _relay_last_sent_at
+                if len(_relay_last_routine_sent_at) > 64:
+                    _relay_last_routine_sent_at.pop(next(iter(_relay_last_routine_sent_at)))
 
             sent = result.get("sent", 0) if isinstance(result, dict) else 0
             pruned = result.get("pruned", 0) if isinstance(result, dict) else 0
@@ -741,12 +992,12 @@ async def _relay_send_loop():
                             "%d of %d target(s) rejected it non-retryably",
                             payload.get("phase"), payload.get("prompt_id"), failed, total,
                         )
-                    _relay_keyframes.popleft()
+                    del _relay_keyframes[index]
                 else:
                     # Start, per-prompt completion, and final-end events are
-                    # semantic state. Keep the same durable FIFO head until it
-                    # is accepted; a later start can never overtake it.
-                    _relay_keyframes[0] = (
+                    # semantic state. Keep this lane's head until accepted
+                    # so a later frame for the same owner cannot overtake it.
+                    _relay_keyframes[index] = (
                         payload, loop.time() + _RELAY_RETRY_SECONDS
                     )
                 _save_relay_state()
@@ -754,7 +1005,7 @@ async def _relay_send_loop():
         if _relay_task is this_task:
             _relay_task = None
         # Cover a sample queued in the narrow cancellation/exit window.
-        if (_relay_keyframes or _relay_pending is not None) and _relay_task is None:
+        if (_relay_keyframes or _relay_pending) and _relay_task is None:
             _relay_task = asyncio.ensure_future(_relay_send_loop())
 
 
@@ -808,18 +1059,8 @@ async def _close_quietly(ws):
         pass
 
 
-def _viewer_of(request):
-    """Who opened this socket. Anonymous when there are no accounts here.
-
-    Resolved at handshake, inside the request, because that is where the auth
-    node's per-request context still exists — the socket then outlives it.
-    """
-    if _mobile_auth is None:
-        return dict(ANONYMOUS_VIEWER)
-    try:
-        user = _mobile_auth.current_user()
-    except Exception:
-        user = None
+def _viewer_of(user):
+    """Summarize the permissions relevant to progress delivery."""
     if not user:
         return dict(ANONYMOUS_VIEWER)
     # The one admin predicate this node has (user dicts carry roles, not an
@@ -927,6 +1168,11 @@ async def _flush(immediate=False):
         edge = snapshot.get("prompt_id") != state.last_prompt_id
         if not (immediate or edge or now - state.last_sent >= state.interval):
             continue
+        if state.resolve_user is not None:
+            user = state.resolve_user()
+            if not user or _viewer_of(user) != state.viewer:
+                _drop(ws)
+                continue
         state.pending = None
         state.last_sent = now
         state.last_prompt_id = snapshot.get("prompt_id")
@@ -991,8 +1237,9 @@ def _drop(ws):
 async def _watch_loop():
     _install_execution_cached_hook()
     last_socket_snapshot = None
-    last_relay_snapshot = None
-    last_relay_enqueued_at = 0.0
+    # Per recipient ("_owner" on an owner lane's frame, None otherwise).
+    last_relay_snapshot = {}
+    last_relay_enqueued_at = {}
     while True:
         await asyncio.sleep(_TICK_SECONDS)
         # Deliver whatever a slowed-down client is still holding, including on
@@ -1019,12 +1266,17 @@ async def _watch_loop():
                     _queue_relay(payload)
                     continue
                 now = asyncio.get_running_loop().time()
+                lane = payload.get("_owner")
                 heartbeat_due = (
-                    now - last_relay_enqueued_at >= _RELAY_HEARTBEAT_SECONDS
+                    now - last_relay_enqueued_at.get(lane, 0.0)
+                    >= _RELAY_HEARTBEAT_SECONDS
                 )
-                if payload != last_relay_snapshot or heartbeat_due:
-                    last_relay_snapshot = payload
-                    last_relay_enqueued_at = now
+                if payload != last_relay_snapshot.get(lane) or heartbeat_due:
+                    if lane not in last_relay_snapshot and len(last_relay_snapshot) > 64:
+                        last_relay_snapshot.clear()
+                        last_relay_enqueued_at.clear()
+                    last_relay_snapshot[lane] = payload
+                    last_relay_enqueued_at[lane] = now
                     _queue_relay(payload)
 
 
@@ -1079,10 +1331,18 @@ async def _handle_control(ws, state, data):
 
 
 async def api_progress_ws(request):
+    state = _ClientState()
+    if _mobile_auth is not None and _mobile_auth.is_enabled():
+        state.resolve_user = _mobile_auth.capture_session_viewer()
+        if state.resolve_user is None or state.resolve_user() is None:
+            return web.json_response({"error": "auth_required"}, status=401)
     ws = web.WebSocketResponse(heartbeat=20)
     await ws.prepare(request)
-    state = _ClientState()
-    state.viewer = _viewer_of(request)
+    user = state.resolve_user() if state.resolve_user is not None else None
+    if state.resolve_user is not None and user is None:
+        await _close_quietly(ws)
+        return ws
+    state.viewer = _viewer_of(user)
     # Send the current state right away — the watch loop only broadcasts on
     # change, which would otherwise leave a client that connects mid-run
     # blank until the next tick. Subject to the same routing rule: connecting
@@ -1179,7 +1439,7 @@ async def on_startup(app):
 
 
 async def on_cleanup(app):
-    global _watch_task, _relay_task, _relay_pending
+    global _watch_task, _relay_task
     if _watch_task is not None:
         _watch_task.cancel()
         try:
@@ -1188,7 +1448,7 @@ async def on_cleanup(app):
             pass
         _watch_task = None
     # Do not restart the relay pump from its finally block during shutdown.
-    _relay_pending = None
+    _relay_pending.clear()
     _relay_keyframes.clear()
     if _relay_task is not None:
         _relay_task.cancel()

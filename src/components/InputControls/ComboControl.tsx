@@ -33,6 +33,7 @@ import {
 } from "./inlineComboDismissal";
 
 import { isMultiSelectCombo, resolveComboOption } from "@/utils/workflowInputs";
+import { isSelfValidatedInput } from '@/utils/selfValidatedInputs';
 import type { ModelLookup } from "@/api/loraManagerClient";
 import {
   ModelOption,
@@ -55,7 +56,7 @@ import {
 } from "@/components/chromeStyles";
 import { comboSelectionToValue } from "./comboSelection";
 import { useI18n } from "@/i18n";
-import { annotateInputPath, isAnnotatedPath, splitPathAnnotation } from "@/utils/annotatedPath";
+import { annotateInputPath, isServerResolvedPath, splitPathAnnotation } from "@/utils/annotatedPath";
 import { useShowHiddenStore } from "@/hooks/useShowHidden";
 import { hasDotHiddenPathSegment } from "@/utils/hiddenPath";
 import { isInNativeApp } from "@/utils/nativeApp";
@@ -161,6 +162,7 @@ export function ComboControl({
   const currentFilename = useWorkflowStore((s) => s.currentFilename);
   const hiddenWorkflowPaths = useWorkflowHiddenStore((s) => s.hidden);
   const hiddenWorkflow = isWorkflowHidden(workflowSource, currentFilename, hiddenWorkflowPaths);
+  const markConsumedHiddenInput = useWorkflowStore((s) => s.markConsumedHiddenInput);
   const setError = useWorkflowErrorsStore((s) => s.setError);
   const showHidden = useShowHiddenStore((s) => s.showHidden);
   const toggleShowHidden = useShowHiddenStore((s) => s.toggleShowHidden);
@@ -189,6 +191,11 @@ export function ComboControl({
   const showModal = forceModalOpen || internalModalOpen;
   const isCoarsePointer = useCoarsePointer();
   const hasVisiblePin = hasPin && isPinned && Boolean(onTogglePin);
+  // With a pin beside it the chevron sits tight in its slot; alone, it keeps
+  // the same distance from the edge as an ordinary dropdown's.
+  const compactChevronClassName = hasVisiblePin
+    ? "flex w-9 items-center justify-center"
+    : "flex w-10 items-center justify-start";
 
   const getOption = (key: string): unknown => {
     if (Array.isArray(options)) return undefined;
@@ -241,10 +248,11 @@ export function ComboControl({
   // it CANNOT offer it, since it only enumerates top-level input files. Treat it
   // as one of the choices so it resolves, renders under its own name, and shows
   // up in the picker as the current selection instead of as a missing value.
+  const comboInputOptions = Array.isArray(options) ? undefined : options;
   const serverResolvedChoices = useMemo(
     () => (Array.isArray(value) ? value : value == null ? [] : [value])
-      .filter((entry): entry is string => typeof entry === "string" && isAnnotatedPath(entry)),
-    [value],
+      .filter((entry): entry is string => typeof entry === "string" && isServerResolvedPath(entry, comboInputOptions)),
+    [value, comboInputOptions],
   );
   const mergedChoices = useMemo(
     () => Array.from(new Set([...choices, ...uploadedChoices, ...serverResolvedChoices])),
@@ -270,16 +278,16 @@ export function ComboControl({
   const resolvedValue = resolveComboOption(value, matchChoices);
   const resolvedValueString =
     resolvedValue === undefined ? null : String(resolvedValue);
-  // A value carrying a `[input]`/`[output]`/`[temp]` annotation is resolved by
-  // PATH on the server, not by combo membership, so it is valid even though it
-  // is not in the option list -- and it never could be, since object_info only
-  // enumerates top-level input files. This is the shape the mask editor writes
-  // (`clipspace/...png [input]`), so treating it as unmatched would report a
-  // file that is right there as missing from the server.
-  const isServerResolvedPath = isAnnotatedPath(rawValueString);
+  // An annotated value, or an input subfolder path on a media combo, is
+  // resolved by PATH on the server, not by combo membership, so it is valid
+  // even though it is not in the option list -- and it never could be, since
+  // object_info only enumerates top-level input files. This is the shape the
+  // mask editor writes (`clipspace/...png`), so treating it as unmatched would
+  // report a file that is right there as missing from the server.
+  const isServerResolvedValue = isServerResolvedPath(rawValueString, comboInputOptions);
   const hasValueMatch =
     resolvedValueString !== null ||
-    isServerResolvedPath ||
+    isServerResolvedValue ||
     (typeof value === "string" && matchChoices.some((choice) => choice === rawValueString || choice === rawBase));
   const selectedRawValues = useMemo(
     () => isMultiSelect
@@ -294,9 +302,19 @@ export function ComboControl({
     }),
     [matchChoices, selectedRawValues],
   );
-  const isMissingValue = isMultiSelect
-    ? missingValues.length > 0
-    : !hasValueMatch && !isServerResolvedPath && missingValues.length > 0;
+  // An input the node checks in its own VALIDATE_INPUTS is not held to the
+  // option list on the server (ComfyUI skips its combo check for it), so a
+  // value outside the list is the node's call, not a missing file.
+  const isSelfValidated = isSelfValidatedInput(options);
+  const hasMissingSelection = missingValues.length > 0;
+  const singleValueIsMissing = hasMissingSelection && !hasValueMatch && !isServerResolvedValue;
+  const isMissingValue = !isSelfValidated
+    && (isMultiSelect ? hasMissingSelection : singleValueIsMissing);
+  // A value the server doesn't offer is sent as saved, and the server rejects
+  // it as it does stock's, so the card says so rather than naming a substitute.
+  const missingNote = isMissingValue
+    ? <div className="combo-control-missing mt-1 pl-1 text-xs text-red-400">{t('Missing on ComfyUI server')}</div>
+    : null;
   const valueString = hasValueMatch
     ? resolvedValueString ??
       (mergedChoices.includes(rawValueString) ? rawValueString : rawBase)
@@ -329,7 +347,8 @@ export function ComboControl({
         value: missingString,
         rawValue: missingValue,
         label: getDisplayLabel(missingString),
-        isMissing: true,
+        // The node's own check accepts it: list it as a plain choice.
+        isMissing: !isSelfValidated,
       });
     }
     opts.push(...mergedChoices.map((optionValue) => {
@@ -337,7 +356,7 @@ export function ComboControl({
       return buildOption(optionValue, rawValue);
     }));
     return opts;
-  }, [mergedChoices, isModelMode, modelLookup, stripSafetensorsSuffix, value, hasNullChoice, missingValues, rawChoiceByString, t]);
+  }, [mergedChoices, isModelMode, modelLookup, stripSafetensorsSuffix, value, hasNullChoice, missingValues, isSelfValidated, rawChoiceByString, t]);
   const selectedOption =
     selectOptions.find((opt) => opt.value === valueString) ?? null;
   const selectedOptions = isMultiSelect
@@ -402,9 +421,11 @@ export function ComboControl({
   const simpleChoiceCount = isModelPicker
     ? visibleSelectOptions.filter((option) => option.value !== NULL_OPTION_VALUE).length
     : rawChoices.filter((option) => option !== null).length;
+  // A model picker with a base model filter to offer opens in full on a
+  // mouse too: the inline dropdown has no room for the filter.
   const useModalFlow = forceModalOpen
     ? true
-    : isCoarsePointer && !(simpleChoiceCount > 0 && simpleChoiceCount < 5);
+    : (isCoarsePointer || showBaseModelFilter) && !(simpleChoiceCount > 0 && simpleChoiceCount < 5);
   const showImageThumbnails = supportsImageUpload && imageFolder === "input";
   const useInputBrowser = showImageThumbnails;
 
@@ -712,9 +733,22 @@ export function ComboControl({
   // the file was copied in from the outputs folder (see InputFilePicker), in
   // which case a fresh input file now exists and node types need a refresh so it
   // appears as a combo choice.
-  const handlePickFile = async (nextValue: string, pickedSource: AssetSource) => {
+  const handlePickFile = async (
+    nextValue: string,
+    pickedSource: AssetSource,
+    pickedWasHidden?: boolean,
+  ) => {
     setIsUploading(true);
     try {
+      // The converse of the branch below: taking a hidden file INTO a workflow
+      // marks the workflow, so its runs are hidden and saving it hides the
+      // saved file. Recorded here because this is the only moment the picked
+      // file's identity is known exactly; afterwards the widget holds a bare
+      // relative path, and an output pick has been copied to a new input file
+      // that carries no mark of its own.
+      if (pickedWasHidden && !hiddenWorkflow) {
+        markConsumedHiddenInput();
+      }
       if (hiddenWorkflow) {
         void setFileState("input", splitPathAnnotation(nextValue).path, "hidden", true)
           .catch((err) => {
@@ -834,7 +868,7 @@ export function ComboControl({
             )}
           </span>
         </div>
-        {isMissingValue && <div className="mt-1 pl-1 text-xs text-red-400">{t('Missing on ComfyUI server')}</div>}
+        {missingNote}
         <div className="combo-control-upload mt-2">
           <div className="flex flex-col gap-2">{deviceUploadButton}</div>
           <input
@@ -886,7 +920,7 @@ export function ComboControl({
             <div
               className={`min-w-0 flex-1 text-slate-100 ${
                 compactTrailingControls
-                  ? hasVisiblePin ? "pr-13" : "pr-6"
+                  ? hasVisiblePin ? "pr-13" : "pr-7"
                   : hasVisiblePin ? "pr-16" : "pr-10"
               }`}
             >
@@ -896,7 +930,7 @@ export function ComboControl({
             <span
               className={`combo-control-trigger-label truncate min-w-0 flex-1 ${!hasSelection ? "text-slate-500" : "text-slate-100"} ${
                 compactTrailingControls
-                  ? hasVisiblePin ? "pr-13" : "pr-6"
+                  ? hasVisiblePin ? "pr-13" : "pr-7"
                   : hasVisiblePin ? "pr-16" : "pr-6"
               }`}
               style={
@@ -910,7 +944,7 @@ export function ComboControl({
           <div className="combo-control-trigger-icons flex items-center absolute right-0 top-0 bottom-0 pointer-events-none">
             <div className={`combo-control-chevron text-slate-400 ${
               compactTrailingControls
-                ? "flex w-9 items-center justify-center"
+                ? compactChevronClassName
                 : "px-2"
             }`}>
               <ChevronDownIcon className="h-5 w-5" />
@@ -928,11 +962,7 @@ export function ComboControl({
           </div>
         </div>
 
-        {isMissingValue && (
-          <div className="mt-1 pl-1 text-xs text-red-400">
-            {t('Missing on ComfyUI server')}
-          </div>
-        )}
+        {missingNote}
         {supportsUpload && (
           <div className="combo-control-upload mt-2">
             <div className="flex flex-col gap-2">
@@ -956,112 +986,16 @@ export function ComboControl({
           onClose={handleClose}
           viewerSidebar={forceModalOpen}
         >
-          <div data-swipe-nav-ignore="true">
+          {/* A readable column on a wide screen, not a list stretched edge to edge. */}
+          <div data-swipe-nav-ignore="true" className="combo-picker-column mx-auto w-full max-w-3xl">
             {/* The search bar + results span the full width; the funnel floats over
                 the control's top-right corner (the control reserves right padding
                 for it), so results aren't squished into a narrower column. */}
             <div className="relative">
-            <Select<SelectOption, boolean>
-              className={modalSelectClassName}
-              classNamePrefix="rs"
-          classNames={{ control: () => controlJumpSurfaceClassName }}
-              options={modalSelectOptions}
-              value={selectValue}
-              onChange={handleModalSelectChange}
-              isMulti={isMultiSelect}
-              isSearchable
-              autoFocus={!forceModalOpen}
-              menuIsOpen={forceModalOpen ? undefined : true}
-              controlShouldRenderValue={true}
-              placeholder={t("Search...")}
-              onInputChange={handleModalInputChange}
-              filterOption={matchesSearchTerms}
-              styles={{
-                // Outlined and joined to the search box, the same way an
-                // inline list is — one panel rather than a box and a loose
-                // column of rows. The bottom margin is the scroll clearance
-                // that used to sit inside the list; keeping it outside puts
-                // the outline's bottom edge against the last option.
-                menu: (base) => ({
-                  ...base,
-                  position: "static",
-                  boxShadow: "none",
-                  border: `1px solid ${comboAccent}`,
-                  borderTop: 0,
-                  marginTop: 0,
-                  marginBottom: "2rem",
-                  borderRadius: "0 0 0.5rem 0.5rem",
-                  backgroundColor: themeColors.transparent,
-                }),
-                menuList: (base) => ({
-                  ...base,
-                  // FullscreenWidgetModal already owns the keyboard-aware
-                  // vertical scroller. A second menu scroller sized from 100vh
-                  // can extend below a WKWebView keyboard and trap touch
-                  // gestures before the outer modal reaches its last rows.
-                  maxHeight: "none",
-                  height: "auto",
-                  overflow: "visible",
-                  touchAction: "pan-y",
-                }),
-                // Pin option colors so the highlighted row uses the dark theme
-                // rather than react-select's default (light) focus background.
-                option: (base, state) => ({
-                  ...base,
-                  color: selectText,
-                  backgroundColor: state.isSelected
-                    ? themeColors.surface.optionSelected
-                    : state.isFocused
-                      ? themeColors.surface.optionFocused
-                      : themeColors.transparent,
-                }),
-                // Pin the selected-value and search-input text to the light theme
-                // color; react-select's defaults are too dark on the dark control.
-                singleValue: (base) => ({ ...base, color: selectText }),
-                input: (base) => ({ ...base, color: selectText }),
-                control: (base, state) => {
-                  const focusBorder = themeColors.border.focusCyan;
-                  const errorBorder = themeColors.border.errorDark;
-                  const promotedBorder = themeColors.brand.promotedPink;
-                  const borderColor = hasError
-                    ? errorBorder
-                    : isPromoted
-                      ? promotedBorder
-                      : state.isFocused
-                        ? focusBorder
-                        : comboInputBorder;
-                  return {
-                    ...base,
-                    minHeight: 48,
-                    // Reserve room so the floating funnel button never overlaps
-                    // the search text / selected value.
-                    paddingRight: showBaseModelFilter && isModelPicker
-                      ? "5rem"
-                      : showBaseModelFilter || isModelPicker
-                        ? "2.75rem"
-                        : undefined,
-                    borderColor,
-                    boxShadow: state.isFocused || hasError || isPromoted
-                      ? `0 0 0 1px ${borderColor}`
-                      : "none",
-                    backgroundColor: comboInputBackground,
-                    color: selectText,
-                    ...(state.menuIsOpen
-                      ? {
-                          borderColor: comboAccent,
-                          borderBottomColor: themeColors.transparent,
-                          // Matches the radius the list caps itself with.
-                          borderRadius: "0.5rem 0.5rem 0 0",
-                          boxShadow: "none",
-                        }
-                      : {}),
-                  };
-                },
-              }}
-              components={selectComponents}
-              noOptionsMessage={() => t("No matches")}
-            />
               {(showBaseModelFilter || isModelPicker) && (
+                // A zero-height rail that sticks with the search box, so the
+                // buttons floating over its corner stay with it.
+                <div className="combo-control-filter-rail sticky top-[-0.5rem] z-[3] h-0">
                 <div className="combo-control-filter absolute right-1.5 top-[5px] flex gap-1">
                   {isModelPicker && (
                     <button
@@ -1127,7 +1061,119 @@ export function ComboControl({
                     </div>
                   )}
                 </div>
+                </div>
               )}
+            <Select<SelectOption, boolean>
+              className={modalSelectClassName}
+              classNamePrefix="rs"
+          classNames={{ control: () => controlJumpSurfaceClassName }}
+              options={modalSelectOptions}
+              value={selectValue}
+              onChange={handleModalSelectChange}
+              isMulti={isMultiSelect}
+              isSearchable
+              autoFocus={!forceModalOpen}
+              menuIsOpen={forceModalOpen ? undefined : true}
+              controlShouldRenderValue={true}
+              // The window scrolls, not the list, so react-select's wheel
+              // guard on the list would swallow every wheel turn.
+              captureMenuScroll={false}
+              placeholder={t("Search...")}
+              onInputChange={handleModalInputChange}
+              filterOption={matchesSearchTerms}
+              styles={{
+                // Outlined and joined to the search box, the same way an
+                // inline list is — one panel rather than a box and a loose
+                // column of rows. The bottom margin is the scroll clearance
+                // that used to sit inside the list; keeping it outside puts
+                // the outline's bottom edge against the last option.
+                menu: (base) => ({
+                  ...base,
+                  position: "static",
+                  boxShadow: "none",
+                  border: `1px solid ${comboAccent}`,
+                  borderTop: 0,
+                  marginTop: 0,
+                  marginBottom: "2rem",
+                  borderRadius: "0 0 0.5rem 0.5rem",
+                  backgroundColor: themeColors.transparent,
+                }),
+                menuList: (base) => ({
+                  ...base,
+                  // FullscreenWidgetModal already owns the keyboard-aware
+                  // vertical scroller. A second menu scroller sized from 100vh
+                  // can extend below a WKWebView keyboard and trap touch
+                  // gestures before the outer modal reaches its last rows.
+                  maxHeight: "none",
+                  height: "auto",
+                  overflow: "visible",
+                  touchAction: "pan-y",
+                }),
+                // Pin option colors so the highlighted row uses the dark theme
+                // rather than react-select's default (light) focus background.
+                option: (base, state) => ({
+                  ...base,
+                  color: selectText,
+                  backgroundColor: state.isSelected
+                    ? themeColors.surface.optionSelected
+                    : state.isFocused
+                      ? themeColors.surface.optionFocused
+                      : themeColors.transparent,
+                }),
+                // Pin the selected-value and search-input text to the light theme
+                // color; react-select's defaults are too dark on the dark control.
+                singleValue: (base) => ({ ...base, color: selectText }),
+                input: (base) => ({ ...base, color: selectText }),
+                control: (base, state) => {
+                  const focusBorder = themeColors.border.focusCyan;
+                  const errorBorder = themeColors.border.errorDark;
+                  const promotedBorder = themeColors.brand.promotedPink;
+                  const borderColor = hasError
+                    ? errorBorder
+                    : isPromoted
+                      ? promotedBorder
+                      : state.isFocused
+                        ? focusBorder
+                        : comboInputBorder;
+                  return {
+                    ...base,
+                    minHeight: 48,
+                    // Stays at the top while the list scrolls under it, so
+                    // opening on a selected row far down keeps the search in view.
+                    position: "sticky",
+                    // Up over the window's own top padding, so no row shows
+                    // through a gap above it.
+                    top: "-0.5rem",
+                    zIndex: 2,
+                    // Reserve room so the floating funnel button never overlaps
+                    // the search text / selected value.
+                    paddingRight: showBaseModelFilter && isModelPicker
+                      ? "5rem"
+                      : showBaseModelFilter || isModelPicker
+                        ? "2.75rem"
+                        : undefined,
+                    borderColor,
+                    boxShadow: state.isFocused || hasError || isPromoted
+                      ? `0 0 0 1px ${borderColor}`
+                      : "none",
+                    // Solid: rows pass under it.
+                    backgroundColor: themeColors.surface.menu,
+                    color: selectText,
+                    ...(state.menuIsOpen
+                      ? {
+                          borderColor: comboAccent,
+                          borderBottomColor: themeColors.transparent,
+                          // Matches the radius the list caps itself with.
+                          borderRadius: "0.5rem 0.5rem 0 0",
+                          boxShadow: "none",
+                        }
+                      : {}),
+                  };
+                },
+              }}
+              components={selectComponents}
+              noOptionsMessage={() => t("No matches")}
+            />
             </div>
           </div>
         </FullscreenWidgetModal>
@@ -1259,7 +1305,7 @@ export function ComboControl({
         <div className="combo-control-icons absolute right-0 top-0 bottom-0 flex items-center pointer-events-none">
           <div className={`combo-control-chevron text-slate-400 ${
               compactTrailingControls
-              ? "flex w-9 items-center justify-center"
+              ? compactChevronClassName
               : "px-2"
           }`}>
             <ChevronDownIcon className="h-5 w-5" />
@@ -1277,11 +1323,7 @@ export function ComboControl({
           {!hasVisiblePin && !compactTrailingControls && <div className="w-3" />}
         </div>
       </div>
-      {isMissingValue && (
-        <div className="mt-1 pl-1 text-xs text-red-400">
-            {t('Missing on ComfyUI server')}
-        </div>
-      )}
+      {missingNote}
       {supportsUpload && (
         <div className="mt-2">
           <div className="flex flex-col gap-2">

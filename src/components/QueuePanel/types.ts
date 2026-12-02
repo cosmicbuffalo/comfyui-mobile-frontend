@@ -1,5 +1,4 @@
-import type { HistoryOutputImage, Workflow } from '@/api/types';
-import type { PromptQueueRequest } from '@/api/client';
+import type { HistoryEntry } from '@/hooks/useHistory';
 
 // Re-export ViewerImage from canonical location
 export type { ViewerImage } from '@/utils/viewerImages';
@@ -14,24 +13,7 @@ export interface QueueItemData {
   outputs_to_execute: string[];
 }
 
-interface HistoryEntryData {
-  prompt_id: string;
-  timestamp: number;
-  durationSeconds?: number;
-  success?: boolean;
-  interrupted?: boolean;
-  errorMessage?: string | null;
-  outputs: {
-    images: HistoryOutputImage[];
-  };
-  prompt: Record<string, unknown>;
-  workflow?: Workflow;
-  hidden?: boolean;
-  queueRequest?: PromptQueueRequest;
-  outputsToExecute?: string[];
-}
-
-export type UnifiedItemData = QueueItemData | HistoryEntryData;
+export type UnifiedItemData = QueueItemData | HistoryEntry;
 
 export interface UnifiedItem {
   id: string;
@@ -40,6 +22,6 @@ export interface UnifiedItem {
   timestamp?: number;
 }
 
-export function isHistoryEntryData(data: UnifiedItemData): data is HistoryEntryData {
+export function isHistoryEntryData(data: UnifiedItemData): data is HistoryEntry {
   return 'outputs' in data;
 }

@@ -1,6 +1,7 @@
 import type { MobileLayout } from "@/utils/mobileLayout";
 import { createEmptyMobileLayout } from "@/utils/mobileLayout";
 import type { Workflow } from "@/api/types";
+import type { ScrollAnchor } from "./state";
 import {
   annotateWorkflowWithHierarchicalKeys,
   canonicalizeWorkflowHierarchicalKeys,
@@ -19,6 +20,7 @@ import type {
   SessionStateField,
   WorkflowSessionMeta,
   WorkflowSessionSnapshot,
+  WorkflowSource,
   WorkflowState,
 } from "./state";
 
@@ -77,12 +79,14 @@ function capPromptToSession(
 function clearedWorkflowContent(): Partial<WorkflowState> {
   return {
     workflowSource: null,
+    openedFrom: null,
     workflow: null,
     originalWorkflow: null,
     diffBaseWorkflow: null,
     lastEnqueuedWorkflow: null,
     scopeStack: [{ type: "root" as const }],
     workflowPanelScrollTops: {},
+    workflowPanelScrollAnchors: {},
     currentFilename: null,
     filenameIsPlaceholder: false,
     currentWorkflowKey: null,
@@ -93,11 +97,13 @@ function clearedWorkflowContent(): Partial<WorkflowState> {
     itemKeyByPointer: {},
     pointerByHierarchicalKey: {},
     runCount: 1,
+    consumedHiddenInput: false,
     infiniteLoop: false,
     infiniteLoopAwaitingRun: false,
     isStopping: false,
     nodeOutputs: {},
     nodeComparerOutputs: {},
+    nodeKjPreviews: {},
     nodeTextOutputs: {},
     nodeBoundingBoxOutputs: {},
     latentPreviews: {},
@@ -108,6 +114,22 @@ function clearedWorkflowContent(): Partial<WorkflowState> {
   };
 }
 
+// The empty-map fields of a cleared workflow. A snapshot parked by a release
+// that predates one of them lacks it, and the cards that read these maps by
+// node id need an object.
+const EMPTY_MAP_FIELDS: ReadonlySet<string> = new Set(
+  Object.entries({ ...clearedWorkflowContent(), workflowPanelScrollTops: {}, workflowPanelScrollAnchors: {}, nodeKjPreviews: {} })
+    .filter(([, value]) => value !== null && typeof value === "object" && !Array.isArray(value)
+      && Object.getPrototypeOf(value) === Object.prototype && Object.keys(value).length === 0)
+    .map(([field]) => field),
+);
+
+/** A parked snapshot's value for `field`, with an absent empty-map field read as `{}`. */
+function snapshotFieldValue(snap: WorkflowSessionSnapshot, field: SessionStateField): unknown {
+  const value = snap[field];
+  return value === undefined && EMPTY_MAP_FIELDS.has(field) ? {} : value;
+}
+
 // Drop each parked snapshot's `latentPreviews` before persisting: they are
 // transient blob: object URLs that are invalid (and would render broken) after
 // a page reload. Node outputs (file references) are kept and re-render fine.
@@ -116,9 +138,28 @@ function stripLatentPreviewsFromSnapshots(
 ): Record<string, WorkflowSessionSnapshot> {
   const result: Record<string, WorkflowSessionSnapshot> = {};
   for (const [id, snapshot] of Object.entries(parkedSessions)) {
-    result[id] = { ...snapshot, latentPreviews: {}, latentPreviewTiles: {} };
+    result[id] = { ...snapshot, latentPreviews: {}, latentPreviewTiles: {}, nodeKjPreviews: {} };
   }
   return result;
+}
+
+/**
+ * The active tab's source for a payload from before it was persisted (3.4.x
+ * kept only the parked tabs'). Opening a workflow records its source in
+ * Recent, so the newest entry under the tab's filename says where it came
+ * from; with none, the name came from Save As, which saved a user file.
+ */
+export function legacyActiveWorkflowSource(
+  currentFilename: string | null | undefined,
+  filenameIsPlaceholder: boolean | undefined,
+  recent: ReadonlyArray<{ filename: string; source: WorkflowSource | null; timestamp: number }>,
+): WorkflowSource | null {
+  if (!currentFilename || filenameIsPlaceholder) return null;
+  let newest: (typeof recent)[number] | null = null;
+  for (const entry of recent) {
+    if (entry.filename === currentFilename && (!newest || entry.timestamp > newest.timestamp)) newest = entry;
+  }
+  return newest?.source ?? { type: "user", filename: currentFilename };
 }
 
 let sessionIdCounter = 0;
@@ -140,6 +181,7 @@ export type SessionNormalizable = {
   hiddenItems: Record<string, boolean>;
   collapsedItems: Record<string, boolean>;
   workflowPanelScrollTops?: Record<string, number>;
+  workflowPanelScrollAnchors?: Record<string, ScrollAnchor>;
   currentWorkflowKey: string | null;
   currentLineageId?: string | null;
 };
@@ -157,10 +199,7 @@ export function reconcileRehydratedSessions(state: WorkflowState): void {
   const promoteSnapshot = (snap: WorkflowSessionSnapshot): void => {
     const target = state as unknown as Record<string, unknown>;
     for (const field of SESSION_STATE_FIELDS) {
-      target[field] =
-        field === "workflowPanelScrollTops"
-          ? (snap[field as SessionStateField] ?? {})
-          : snap[field as SessionStateField];
+      target[field] = snapshotFieldValue(snap, field as SessionStateField);
     }
   };
   let sessions = (Array.isArray(state.sessions) ? state.sessions : [])
@@ -243,6 +282,9 @@ function normalizeSessionInPlace(
 ): Record<string, SavedWorkflowState> {
   s.workflowPanelScrollTops = normalizeWorkflowPanelScrollTops(
     s.workflowPanelScrollTops,
+  );
+  s.workflowPanelScrollAnchors = normalizeWorkflowPanelScrollAnchors(
+    s.workflowPanelScrollAnchors,
   );
   if (!s.workflow) {
     s.mobileLayout = createEmptyMobileLayout();
@@ -348,11 +390,31 @@ function normalizeWorkflowPanelScrollTops(
   return normalized;
 }
 
+function normalizeWorkflowPanelScrollAnchors(
+  value: unknown,
+): Record<string, ScrollAnchor> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const normalized: Record<string, ScrollAnchor> = {};
+  let count = 0;
+  for (const [key, anchor] of Object.entries(value)) {
+    if (key !== "root" && !key.startsWith("subgraph:")) continue;
+    if (key.length > 512) continue;
+    const { key: cardKey, offset } = (anchor ?? {}) as Partial<ScrollAnchor>;
+    if (typeof cardKey !== "string" || cardKey.length === 0 || cardKey.length > 512) continue;
+    if (typeof offset !== "number" || !Number.isFinite(offset)) continue;
+    normalized[key] = { key: cardKey, offset };
+    count += 1;
+    if (count >= MAX_WORKFLOW_PANEL_SCROLL_POSITIONS) break;
+  }
+  return normalized;
+}
+
 export {
   capPromptToSession,
   clearedWorkflowContent,
   generateSessionId,
   normalizeSessionInPlace,
+  snapshotFieldValue,
   stripLatentPreviewsFromSnapshots,
 };
 // Session types now canonically live in ./state; keep the module's previous
@@ -365,3 +427,26 @@ export type {
   WorkflowSessionSnapshot,
 } from "./state";
 export type { WorkflowSessionMeta } from "./state";
+
+const sameSavedFile = (source: WorkflowSource | null | undefined, filename: string): boolean =>
+  source?.type === "user" && source.filename.replace(/\\/g, "/") === filename.replace(/\\/g, "/");
+
+/**
+ * The tab that already holds the saved workflow `filename`, or null. Opening a
+ * saved workflow that is open goes to that tab, as stock does, rather than
+ * opening a second copy (Duplicate tab is the explicit way to get one). The
+ * active tab is checked first; a tab whose source was rewritten by Save as or
+ * a rename holds the file it was saved to.
+ */
+export function findTabForSavedWorkflow(
+  state: Pick<WorkflowState, "activeSessionId" | "workflow" | "workflowSource" | "parkedSessions">,
+  filename: string,
+): string | null {
+  if (state.activeSessionId && state.workflow && sameSavedFile(state.workflowSource, filename)) {
+    return state.activeSessionId;
+  }
+  for (const [id, snapshot] of Object.entries(state.parkedSessions)) {
+    if (snapshot.workflow && sameSavedFile(snapshot.workflowSource, filename)) return id;
+  }
+  return null;
+}

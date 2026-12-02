@@ -79,6 +79,15 @@ describe('ComboControl with an input file from a subfolder', () => {
     expect(document.body.textContent).toContain(SUBFOLDER_FILE);
   });
 
+  it('does not report a bare subfolder file as missing', async () => {
+    // The desktop mask editor writes its saves bare (`clipspace/<name>`), and
+    // its missing-media scan leaves any input subfolder path unflagged.
+    await render(SUBFOLDER_FILE);
+
+    expect(container.textContent).not.toContain('Missing on ComfyUI server');
+    expect(container.textContent).toContain(SUBFOLDER_FILE);
+  });
+
   it('still reports a genuinely absent file as missing', async () => {
     await render('deleted-by-someone.png');
 

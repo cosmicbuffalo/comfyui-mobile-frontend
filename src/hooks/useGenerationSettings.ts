@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
+import { accountLocalStorage } from '@/utils/accountLocalStorage';
 
 export type PreviewMethod = 'none' | 'latent2rgb' | 'taesd';
 interface GenerationSettingsState {
@@ -28,6 +29,15 @@ interface GenerationSettingsState {
   // restores them; expensive features use their effective setting at runtime.
   lowResourceMode: boolean;
   setLowResourceMode: (value: boolean) => void;
+  // When on (default), jumps to a node, connection, bookmark or queue card
+  // animate there. Off, they land instantly. Low resource mode forces instant
+  // without touching this, so turning it off brings the user's choice back.
+  smoothScrolling: boolean;
+  setSmoothScrolling: (value: boolean) => void;
+  // On by default: favorited and rejected media get a green or red frame.
+  // Off drops the frame only; the mark, its badge and filters stay.
+  favoriteRejectFrames: boolean;
+  setFavoriteRejectFrames: (value: boolean) => void;
 }
 
 export const useGenerationSettingsStore = create<GenerationSettingsState>()(
@@ -51,10 +61,14 @@ export const useGenerationSettingsStore = create<GenerationSettingsState>()(
       setMarketingNoteEnabled: (value) => set({ marketingNoteEnabled: value }),
       lowResourceMode: false,
       setLowResourceMode: (value) => set({ lowResourceMode: value }),
+      smoothScrolling: true,
+      setSmoothScrolling: (value) => set({ smoothScrolling: value }),
+      favoriteRejectFrames: true,
+      setFavoriteRejectFrames: (value) => set({ favoriteRejectFrames: value }),
     }),
     {
       name: 'generation-settings-storage',
-      storage: createJSONStorage(() => localStorage),
+      storage: createJSONStorage(accountLocalStorage),
       version: 1,
       migrate: (persisted) => {
         const stored = persisted && typeof persisted === 'object' ? persisted : {};
@@ -64,3 +78,41 @@ export const useGenerationSettingsStore = create<GenerationSettingsState>()(
     }
   )
 );
+
+/** Whether jump scrolls animate: the user's choice, unless low resource mode
+ *  is on. The one place that decision is made. */
+export function isSmoothScrollEnabled(
+  state: Pick<GenerationSettingsState, 'smoothScrolling' | 'lowResourceMode'> =
+    useGenerationSettingsStore.getState(),
+): boolean {
+  return state.smoothScrolling && !state.lowResourceMode;
+}
+
+function prefersReducedMotion(): boolean {
+  return typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+/** The `behavior` for a programmatic jump scroll (`scrollTo`/`scrollIntoView`):
+ *  instant when the preference is off, low resource mode is on, or the system
+ *  asks for reduced motion. */
+export function jumpScrollBehavior(): ScrollBehavior {
+  return isSmoothScrollEnabled() && !prefersReducedMotion() ? 'smooth' : 'auto';
+}
+
+/** The latent preview method a prompt runs with: low resource mode forces 'none' without touching the saved choice. */
+export function effectivePreviewMethod(): PreviewMethod {
+  const { lowResourceMode, previewMethod } = useGenerationSettingsStore.getState();
+  return lowResourceMode ? 'none' : previewMethod;
+}
+
+/**
+ * extra_data.preview_method for a queued prompt. Stock's api.queuePrompt sends
+ * the setting whenever it is not 'default', so 'none' goes too and turns the
+ * server's previews off for that prompt; the app has no 'default' choice.
+ * Servers before ComfyUI v0.5.0 never read the field.
+ */
+export function previewMethodExtraData(): { preview_method: PreviewMethod } {
+  return { preview_method: effectivePreviewMethod() };
+}

@@ -232,7 +232,7 @@ async function main() {
   await page.waitForSelector('.mask-editor-canvas', { state: 'detached' });
   const widget = await page.evaluate(() => window.maskE2E.widgetValue());
   check('the widget points at the painted-masked layer',
-    /^clipspace\/clipspace-painted-masked-\d+\.png \[input\]$/.test(widget), widget);
+    /^clipspace\/clipspace-painted-masked-\d+\.png$/.test(widget), widget);
   const stored = await page.evaluate(() => window.maskE2E.storedFiles());
   check('all four clipspace layers were uploaded',
     ['mask', 'paint', 'painted', 'painted-masked']

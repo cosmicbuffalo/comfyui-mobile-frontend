@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { WorkflowNode } from '@/api/types';
 import {
-  applyLoraValuesToText,
   createDefaultLoraEntry,
   extractLoraList,
   findLoraListIndex,
@@ -99,16 +98,5 @@ describe('loraManager utilities', () => {
       { name: 'a', strength: 0.7, active: false, clipStrength: 0.8, expanded: false },
       { name: 'b', strength: 1.2, clipStrength: 0.9, active: true },
     ]);
-  });
-
-  it('applies lora values back into text and appends missing entries', () => {
-    const result = applyLoraValuesToText('portrait, <lora:a:1.00>, <lora:b:0.40:0.40>', [
-      { name: 'a', strength: 0.55, clipStrength: 0.45, expanded: true },
-      { name: 'c', strength: 1.1, active: true },
-    ]);
-
-    expect(result).toContain('<lora:a:0.55:0.45>');
-    expect(result).toContain('<lora:c:1.10>');
-    expect(result).not.toContain('<lora:b:');
   });
 });

@@ -18,6 +18,7 @@ import { zhTW } from '@/i18n/zh-TW';
 import { ja } from '@/i18n/ja';
 import { ko } from '@/i18n/ko';
 import { formatRelativeAge } from '@/utils/outputsBrowser';
+import { AccountStorageUnavailableError } from '@/utils/accountState';
 
 const NON_EN_LOCALES: Locale[] = ['zh-CN', 'zh-TW', 'ja', 'ko'];
 
@@ -154,6 +155,25 @@ describe('i18n', () => {
         'Add them to all four dictionaries in src/i18n/, or revert the English ' +
         'wording change that orphaned them:\n' + untranslated.join('\n'),
     ).toEqual([]);
+  });
+
+  it('translates every error the auth store sets, which AuthGate renders through t()', () => {
+    // Set as data and translated at render time, so the t() scan above can't see them.
+    const source = readFileSync(resolve(process.cwd(), 'src/hooks/useAuth.ts'), 'utf8');
+    const errors = [...source.matchAll(/\berror: '([^']+)'/g)].map((match) => match[1]);
+    expect(errors.length).toBeGreaterThan(0);
+    for (const locale of NON_EN_LOCALES) {
+      const keys = new Set(readDictionaryKeys(locale));
+      expect(errors.filter((error) => !keys.has(error)), locale).toEqual([]);
+    }
+  });
+
+  it('translates the account storage error the sign-in screen shows', () => {
+    // Its text comes from an Error message, so neither scan above sees it.
+    const message = new AccountStorageUnavailableError().message;
+    for (const locale of NON_EN_LOCALES) {
+      expect(translate(message, locale), locale).not.toBe(message);
+    }
   });
 
   it('has no entry the app can no longer reach', () => {

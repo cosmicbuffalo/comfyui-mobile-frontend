@@ -15,15 +15,14 @@ import { useWorkflowUndoStore } from '../useWorkflowUndo';
  * "Edit workflow" toast.
  */
 const NOT_UNDOABLE: Record<string, string> = {
+  setNodeTypes: 'Rebinds widget metadata when server schemas arrive; not an authored edit.',
   loadWorkflow: 'Opening a workflow is not an edit — it resets the tab history.',
   setSavedWorkflow: 'Records what is now on disk; the graph does not change.',
+  openEmptySession: 'Opens a new, empty tab; no workflow is edited.',
   clearWorkflowCache: 'Revert-to-saved, which starts a fresh history of its own.',
   ensureHierarchicalKeysAndRepair: 'Key/layout repair — invisible to the user.',
-  applyControlAfterGenerate: 'Seed roll after a run; seeds are excluded from history.',
-  queueWorkflow: 'Writes the seeds it queued with, which are excluded from history.',
-  setMobileLayout: 'Only re-annotates layout pointers onto the nodes, which is not a '
-    + 'change to the workflow — and nothing in the app calls it. Reordering commits '
-    + 'through commitRepositionLayout, which does move nodes and is undoable.',
+  queueWorkflow: 'Advances the controls a run was queued with: seeds are excluded from history, '
+    + 'and other controls are recorded as stock records them after promptQueued.',
 };
 
 function actionsWritingWorkflow(): Map<string, string> {

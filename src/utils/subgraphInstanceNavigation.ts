@@ -6,6 +6,7 @@ import {
   getLinkOriginSlot,
   getLinkTargetId,
   getLinkTargetSlot,
+  findSubgraph,
 } from '@/utils/canonicalWorkflowOps';
 import { collectSubgraphInstances } from '@/utils/boundarySlotLabels';
 import { resolveWorkflowNodeDisplayName } from '@/utils/subgraphPlaceholderLabels';
@@ -138,14 +139,14 @@ export function findScopeTrailForSubgraph(
 function scopeLinks(workflow: Workflow, trail: ScopeFrame[]) {
   const top = trail[trail.length - 1];
   if (!top || top.type === 'root') return workflow.links ?? [];
-  const definition = workflow.definitions?.subgraphs?.find((sg) => sg.id === top.id);
+  const definition = findSubgraph(workflow, top.id);
   return definition?.links ?? [];
 }
 
 function scopeNodes(workflow: Workflow, trail: ScopeFrame[]): WorkflowNode[] {
   const top = trail[trail.length - 1];
   if (!top || top.type === 'root') return workflow.nodes ?? [];
-  const definition = workflow.definitions?.subgraphs?.find((sg) => sg.id === top.id);
+  const definition = findSubgraph(workflow, top.id);
   return definition?.nodes ?? [];
 }
 

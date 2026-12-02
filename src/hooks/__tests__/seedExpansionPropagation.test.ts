@@ -194,4 +194,44 @@ describe('applySeedOverridesForExpansion (issue #69: seed silently not randomizi
     const resultPlaceholder = patched.nodes.find((n) => n.id === 105)!;
     expect((resultPlaceholder.widgets_values as unknown[]).length).toBe(1);
   });
+
+  it('a placeholder nested in another definition gets its scoped override into the executable inner node', () => {
+    const innerNode = {
+      id: 15, type: 'RandomNoiseLike', pos: [0, 0], size: [100, 100], flags: {}, order: 0, mode: 0,
+      inputs: [{ name: 'noise_seed', type: 'INT', widget: { name: 'noise_seed' }, link: 207 }],
+      outputs: [{ name: 'NOISE', type: 'NOISE', links: [] }],
+      properties: {}, widgets_values: [0],
+    } as unknown as WorkflowNode;
+    const nestedPlaceholder = {
+      id: 25, type: 'sg-inner', pos: [0, 0], size: [200, 100], flags: {}, order: 0, mode: 0,
+      inputs: [{ name: 'noise_seed', type: 'INT', widget: { name: 'noise_seed' }, link: null }],
+      outputs: [], properties: {}, widgets_values: [-1],
+    } as unknown as WorkflowNode;
+    const rootPlaceholder = {
+      id: 100, type: 'sg-outer', pos: [0, 0], size: [200, 100], flags: {}, order: 0, mode: 0,
+      inputs: [], outputs: [], properties: {}, widgets_values: [],
+    } as unknown as WorkflowNode;
+    const workflow = {
+      last_node_id: 100, last_link_id: 207, nodes: [rootPlaceholder], links: [], groups: [], config: {}, version: 0.4,
+      definitions: {
+        subgraphs: [
+          { id: 'sg-outer', name: 'Outer', nodes: [nestedPlaceholder], links: [], inputs: [], outputs: [] },
+          {
+            id: 'sg-inner', name: 'Inner', nodes: [innerNode],
+            links: [{ id: 207, origin_id: -10, origin_slot: 0, target_id: 15, target_slot: 0, type: 'INT' }],
+            inputs: [{ name: 'noise_seed', type: 'INT', linkIds: [207] }], outputs: [],
+          },
+        ],
+      },
+    } as unknown as Workflow;
+
+    const patched = applySeedOverridesForExpansion(workflow, nodeTypes, { 'sg-outer:25': 67 });
+    const { workflow: expanded, promptKeyMap } = expandWorkflowSubgraphs(patched, nodeTypes);
+    const innerId = [...promptKeyMap.entries()].find(([, key]) => key === '100:25:15')?.[0];
+    const inner = expanded.nodes.find((n) => n.id === innerId);
+    expect((inner!.widgets_values as unknown[])[0]).toBe(67);
+    // The canonical definition is untouched.
+    const original = workflow.definitions!.subgraphs![0].nodes![0];
+    expect((original.widgets_values as unknown[])[0]).toBe(-1);
+  });
 });

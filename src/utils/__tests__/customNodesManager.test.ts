@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   buildAlternativesHashMap,
   buildCustomNodeRows,
+  buildWorkflowHashMaps,
   filterCustomNodeRows,
   getCustomNodeActionOptions,
   isUnknownVersion,
@@ -88,5 +89,52 @@ describe('buildCustomNodeRows combined filter hashmaps', () => {
     expect(rows[0].filterTypes).toEqual(
       expect.arrayContaining(['In Workflow', 'Alternatives', 'Favorites']),
     );
+  });
+});
+
+describe('buildWorkflowHashMaps missing nodes per pack', () => {
+  const workflow = (nodes: Array<{ type: string; properties?: Record<string, unknown> }>) => ({
+    nodes: nodes.map((node, index) => ({ id: index + 1, ...node })),
+    links: [],
+  }) as never;
+  const installed = { KSampler: { name: 'KSampler', display_name: 'KSampler' } } as never;
+
+  it('lists the missing node types each pack provides', () => {
+    const packs = {
+      packA: { version: '1', state: 'not-installed', title: 'Pack A' },
+      packB: { version: '1', state: 'not-installed', title: 'Pack B' },
+    } as never;
+    const mappings = {
+      packA: [['NodeOne', 'NodeTwo', 'Unused'], { title_aux: 'Pack A' }],
+      packB: [['NodeTwo'], { title_aux: 'Pack B' }],
+    } as never;
+    const baseRows = buildCustomNodeRows(packs, { mappings });
+    const maps = buildWorkflowHashMaps(
+      workflow([{ type: 'KSampler' }, { type: 'NodeOne' }, { type: 'NodeTwo' }, { type: 'NodeTwo' }]),
+      baseRows,
+      mappings,
+      installed,
+    );
+    const rows = buildCustomNodeRows(packs, { mappings, ...maps });
+    const byKey = Object.fromEntries(rows.map((row) => [row.key, row]));
+    expect(byKey.packA.missingNodes).toEqual(['NodeOne', 'NodeTwo']);
+    expect(byKey.packB.missingNodes).toEqual(['NodeTwo']);
+    expect(filterCustomNodeRows(rows, 'Missing', '')).toHaveLength(2);
+  });
+
+  it("doesn't flag an installed pack for its client-side-only nodes", () => {
+    const packs = { 'rgthree-comfy': { version: '1', state: 'enabled', title: 'rgthree' } } as never;
+    const baseRows = buildCustomNodeRows(packs);
+    const maps = buildWorkflowHashMaps(
+      workflow([
+        { type: 'Reroute (rgthree)', properties: { cnr_id: 'rgthree-comfy' } },
+        { type: 'Fast Groups Bypasser (rgthree)', properties: { cnr_id: 'rgthree-comfy' } },
+      ]),
+      baseRows,
+      undefined,
+      installed,
+    );
+    expect(Object.keys(maps.inWorkflowHashMap)).toHaveLength(1);
+    expect(maps.missingHashMap).toEqual({});
   });
 });

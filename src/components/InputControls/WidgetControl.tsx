@@ -1,4 +1,5 @@
 import { StringControl } from "./StringControl";
+import { ColorControl } from './ColorControl';
 import { Suspense } from 'react';
 import { lazyPanel } from '@/components/lazyPanel';
 import { DynamicGroupControl } from './DynamicGroupControl';
@@ -7,11 +8,12 @@ import { NumberControl } from "./NumberControl";
 import { ComboControl } from "./ComboControl";
 import { ModelComboControl } from "./ModelComboControl";
 import { FullscreenWidgetModal } from "../modals/FullscreenWidgetModal";
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { PlusIcon, PromotedWidgetIcon, WarningTriangleIcon } from "../icons";
 import { createDefaultLoraEntry, normalizeLoraEntry } from "@/utils/loraManager";
 import { normalizeTriggerWordEntry } from "@/utils/triggerWordToggle";
-import { modelWidgetKind } from "@/utils/modelWidgetKind";
+import { modelKindFromOptions, modelWidgetKind } from "@/utils/modelWidgetKind";
+import { useWorkflowStore } from "@/hooks/useWorkflow";
 import type { LoraManagerPrefix } from "@/api/loraManagerClient";
 import {
   controlGhostButtonClassName,
@@ -121,13 +123,22 @@ export function WidgetControl({
   // real inner input name in options.__modelKind for those cases.
   const stashedModelKind = (options as Record<string, unknown> | undefined)
     ?.__modelKind as LoraManagerPrefix | undefined;
+  // An input whose name says nothing (a pack's "Select to add LoRA") is still
+  // a model picker when its options are a model folder's listing.
+  const nodeTypes = useWorkflowStore((s) => s.nodeTypes);
+  const namedModelKind = stashedModelKind ?? modelWidgetKind(name);
+  const comboOptions = Array.isArray(options) ? options : options?.options;
+  const listedModelKind = useMemo(
+    () => (isCombo && modelKind === undefined && !namedModelKind && Array.isArray(comboOptions) ? modelKindFromOptions(comboOptions, nodeTypes) : null),
+    [isCombo, modelKind, namedModelKind, comboOptions, nodeTypes],
+  );
   const resolvedModelKind: LoraManagerPrefix | null =
     modelKind !== undefined
       ? modelKind
       : type === "LM_LORA"
         ? "loras"
         : isCombo
-          ? (stashedModelKind ?? modelWidgetKind(name))
+          ? (namedModelKind ?? listedModelKind)
           : null;
 
   const label = displayLabel ?? name.replace(/_/g, " ");
@@ -191,6 +202,17 @@ export function WidgetControl({
   const effectiveModalOpen = forceModalOpen || modalOpen;
 
   if (type === 'DYNAMIC_GROUP') return <div className={layoutContainerClass}>{renderControl()}</div>;
+  // Stock useIntWidget draws an INT with display "color" as a colour picker.
+  if (type.toUpperCase() === 'INT' && (options as { display?: unknown } | undefined)?.display === 'color') {
+    return <ColorControl name={name} displayLabel={displayLabel} value={value} onChange={onChange} disabled={disabled} format="int"
+      hideLabel={hideLabel} containerClass={layoutContainerClass} isPromoted={isPromoted} labelAccessory={labelAccessory}
+      boundaryAnnotation={boundaryAnnotation} onBoundaryJump={onBoundaryJump} />;
+  }
+  if (type.toUpperCase() === 'COLOR' || type.toUpperCase() === 'COLORCODE') {
+    return <ColorControl name={name} displayLabel={displayLabel} value={value} onChange={onChange} disabled={disabled}
+      hideLabel={hideLabel} containerClass={layoutContainerClass} isPromoted={isPromoted} labelAccessory={labelAccessory}
+      boundaryAnnotation={boundaryAnnotation} onBoundaryJump={onBoundaryJump} />;
+  }
   if (type === 'WEBCAM') return <Suspense fallback={null}><WebcamControl value={value} onChange={onChange} disabled={disabled} nodeKey={options?.__nodeKey} width={options?.__width} height={options?.__height} /></Suspense>;
   if (type === 'BOUNDING_BOXES') return <Suspense fallback={null}><BoundingBoxEditor value={value} onChange={onChange} disabled={disabled} width={options?.__width} height={options?.__height} /></Suspense>;
 
@@ -345,6 +367,18 @@ export function WidgetControl({
     );
   }
 
+  if (type === "RESOLUTION_PREVIEW") {
+    const size = value as { width: number; height: number } | null;
+    return (
+      <div className={`${layoutContainerClass} resolution-preview flex items-center justify-center gap-2 text-sm`}>
+        {size ? <>
+          <span className="text-slate-100">{size.width} × {size.height}</span>
+          <span className="text-slate-400">{((size.width * size.height) / (1024 * 1024)).toFixed(2)} {t("MP")}</span>
+        </> : <span className="text-slate-400">—</span>}
+      </div>
+    );
+  }
+
   if (type === "POWER_LORA_HEADER") {
     return <div className={layoutContainerClass}><LoraToggleAll checked={Boolean(value)} onChange={onChange} disabled={disabled} /></div>;
   }
@@ -476,9 +510,10 @@ export function WidgetControl({
         // Sentinel value the rgthree Power LoRA loader expects — never
         // translate it, it is stored in the workflow and sent to the backend.
         lora: "None",
-        strength: 1.0,
-        model_strength: 1.0,
-        clip_strength: 1.0,
+        // rgthree's DEFAULT_LORA_WIDGET_DATA: strengthTwo stays null until
+        // the node shows model and clip strengths apart.
+        strength: 1,
+        strengthTwo: null,
       });
     };
 
@@ -609,6 +644,8 @@ export function WidgetControl({
         title={label}
         onClose={handleCloseModal}
         viewerSidebar={forceModalOpen}
+        // A one-shot value pick covers the Run bar; pinned keeps it usable.
+        layer={forceModalOpen ? "under" : "over"}
       >
         <div id={`modal-control-wrapper-${name}`} className="p-2">
           {renderControl()}

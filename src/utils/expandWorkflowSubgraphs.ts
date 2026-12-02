@@ -1,3 +1,5 @@
+import { migrateProxyWidgets } from '@/utils/migrateProxyWidgets';
+import { normalizeSubgraphPlaceholders } from '@/utils/normalizeSubgraphPlaceholders';
 import type {
   NodeTypes,
   Workflow,
@@ -7,13 +9,15 @@ import type {
   WorkflowSubgraphLink
 } from '@/api/types';
 import { getNodePropertyWidgetIndexMap } from '@/utils/workflowInputs';
+import { BOUNDARY_VALUE_NODE, getBoundaryLinkType, setBoundaryLinkType } from '@/utils/boundaryLinkTypes';
 import {
   getWidgetDefinitions,
+  getDynamicGroupFieldDefinitions,
   getInputWidgetDefinitions,
   getPlaceholderValueIndexForBoundarySlot,
 } from '@/utils/widgetDefinitions';
 
-type RawLink = Omit<WorkflowSubgraphLink, 'id'>;
+type RawLink = Omit<WorkflowSubgraphLink, 'id'> & { boundaryType?: string };
 const MOBILE_SUBGRAPH_GROUP_MAP_KEY = '__mobile_subgraph_group_map';
 
 /** LGraphEventMode.NEVER (mute) and .BYPASS — neither reaches the prompt. */
@@ -35,7 +39,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  *
  * `null` reads as "this instance holds no value here", the same as a missing
  * entry. Every write path that has to land a value at a fixed index pads the
- * gap below it (`updateNodeWidgetValues`, `applyWidgetWriteBacks`,
+ * gap below it (`updateNodeWidgetValues`, `applyPrimitiveToGraph`,
  * `addPromotedValueToInstances`, `reconcileInstanceWidgetValues`), because the
  * index IS the widget's identity and appending would retarget the write. Those
  * pads are placeholders, not values — a template ships `widgets_values: []` and
@@ -117,13 +121,15 @@ export function applyPromotedValueToTarget(
       innerNode,
       nestedSubgraph,
       boundaryInputIndex,
+      nodeTypes,
+      subgraphMap,
     );
-    index = boundaryWidgetIndex ?? (promotedIndex === -1 ? undefined : promotedIndex);
+    index = boundaryWidgetIndex ?? ((nestedSubgraph && nodeTypes) || promotedIndex === -1 ? undefined : promotedIndex);
   } else {
     index =
       getNodePropertyWidgetIndexMap(innerNode)?.[widgetName] ??
       findWidgetDefinition(
-        [...getWidgetDefinitions(nodeTypes, innerNode), ...getInputWidgetDefinitions(nodeTypes, innerNode)],
+        [...getWidgetDefinitions(nodeTypes, innerNode), ...getInputWidgetDefinitions(nodeTypes, innerNode), ...getDynamicGroupFieldDefinitions(nodeTypes, innerNode)],
         widgetName,
       )?.widgetIndex;
   }
@@ -187,10 +193,8 @@ function getGroupIdForNode(
  * subset of the definition's boundary list, so the two are NOT positionally
  * aligned. ComfyUI reconciles them in `SubgraphNode._rebindInputSubgraphSlots`:
  * each slot claims the first still-unclaimed boundary slot matching its
- * `name:type` signature, falling back to a name-only match. Stock then discards
- * anything unmatched — we keep a positional last resort instead, because our
- * model keeps the placeholder's own slot list rather than rebuilding it from the
- * definition, so dropping here would silently delete the user's link.
+ * `name:type` signature, falling back to a name-only match, and a slot that
+ * matches neither is dropped along with its link.
  *
  * The claim bookkeeping is the part that matters: without it two placeholder
  * slots can map onto one boundary slot and duplicate its wiring.
@@ -210,7 +214,7 @@ export function buildSlotMap(
     else index.set(key, [slot]);
   };
   subgraphEntries.forEach((entry, index) => {
-    if (!entry?.name) return;
+    if (typeof entry?.name !== 'string') return;
     push(bySignature, `${entry.name}:${String(entry.type ?? '')}`, index);
     push(byName, entry.name, index);
   });
@@ -218,39 +222,31 @@ export function buildSlotMap(
   const takeUnclaimed = (candidates: number[] | undefined): number | undefined =>
     candidates?.find((index) => !claimed.has(index));
 
-  // Every exact match first, across the whole list, before anyone falls back to
-  // position. Claiming greedily in one pass let a slot that no longer exists
-  // take the position of one that does: delete `positive` from the middle of a
-  // boundary and the old `positive` entry would claim index 1 — now
-  // `clip_vision_start_image` — before the real `clip_vision_start_image` entry
-  // reached its own name match, moving a live connection onto an unrelated
-  // input.
-  const unmatched: number[] = [];
   parentEntries.forEach((entry, index) => {
     const name = entry?.name;
     const signature = name === undefined ? undefined : `${name}:${String(entry?.type ?? '')}`;
     const matched =
       (signature === undefined ? undefined : takeUnclaimed(bySignature.get(signature))) ??
       (name === undefined ? undefined : takeUnclaimed(byName.get(name)));
-    if (matched === undefined) {
-      unmatched.push(index);
-      return;
-    }
+    if (matched === undefined) return;
     claimed.add(matched);
     slotMap.set(index, matched);
   });
 
-  // Only then, position — which is what carries a RENAMED slot, where the old
-  // entry names something the definition no longer has and the definition's
-  // slot at that index is still going spare. A deleted slot finds its position
-  // already claimed by the entry that legitimately matched it, and maps to
-  // nothing, which is what drops its links rather than moving them.
-  for (const index of unmatched) {
-    if (index >= subgraphEntries.length || claimed.has(index)) continue;
-    claimed.add(index);
-    slotMap.set(index, index);
-  }
+  return slotMap;
+}
 
+/**
+ * Outputs keep their serialized index: SubgraphNode.configure copies the saved
+ * outputs over the definition's by position, and execution resolves output
+ * `slot` through `subgraph.outputNode.slots[slot]`.
+ */
+export function buildOutputSlotMap(
+  parentEntries: ArrayLike<unknown>,
+  subgraphEntries: ArrayLike<unknown>,
+): Map<number, number> {
+  const slotMap = new Map<number, number>();
+  for (let index = 0; index < Math.min(parentEntries.length, subgraphEntries.length); index += 1) slotMap.set(index, index);
   return slotMap;
 }
 
@@ -353,7 +349,7 @@ function expandWorkflowSubgraphsOnce(
     subgraphGroupMap[subgraph.id] = groupId ?? null;
 
     const inputSlotMap = buildSlotMap(node.inputs ?? [], subgraph.inputs ?? []);
-    const outputSlotMap = buildSlotMap(node.outputs ?? [], subgraph.outputs ?? []);
+    const outputSlotMap = buildOutputSlotMap(node.outputs ?? [], subgraph.outputs ?? []);
     const nodeIdMap = new Map<number, number>();
     const inputTargets = new Map<number, Array<RawLink>>();
     const outputSources = new Map<number, Array<RawLink>>();
@@ -442,7 +438,7 @@ function expandWorkflowSubgraphsOnce(
       parentSlotByBoundarySlot.set(boundarySlot, parentSlot);
     }
     (subgraph.inputs ?? []).forEach((boundaryInput, boundarySlot) => {
-      const widgetIndex = getPlaceholderValueIndexForBoundarySlot(node, subgraph, boundarySlot);
+      const widgetIndex = getPlaceholderValueIndexForBoundarySlot(node, subgraph, boundarySlot, nodeTypes, subgraphMap);
       if (widgetIndex === null || !boundaryInput.name) return;
       const parentSlot = parentSlotByBoundarySlot.get(boundarySlot);
       const parentInput = parentSlot === undefined ? undefined : node.inputs?.[parentSlot];
@@ -456,31 +452,37 @@ function expandWorkflowSubgraphsOnce(
       };
       const value = resolvePromotedInlineValue(node, valueInput, widgetIndex);
       if (value === undefined) return;
-      let inlineSource: WorkflowNode | undefined;
+      let valueSource: WorkflowNode | undefined;
       for (const target of inputTargets.get(boundarySlot) ?? []) {
+        // The widget write below covers an active widget target, and a nested
+        // placeholder passes the value on when it is expanded; a socket, or a
+        // bypassed node passing the value through, reads it from a link.
         const innerNode = clonedById.get(target.target_id);
-        const targetInput = innerNode?.inputs?.[target.target_slot];
-        if (innerNode && targetInput && !targetInput.widget && !subgraphMap.has(innerNode.type)) {
-          // Socket-only inputs (e.g. Switch.on_false) have no widget to write.
-          // Keep a virtual primitive so prompt serialization inlines the value.
-          if (!inlineSource) {
-            inlineSource = {
-              id: nextNodeId++, type: 'PrimitiveNode', pos: [0, 0], size: [0, 0],
-              flags: {}, order: 0, mode: 0, inputs: [],
-              outputs: [{ name: boundaryInput.name, type: String(boundaryInput.type ?? ''), links: [] }],
+        const linked = innerNode && !subgraphMap.has(innerNode.type)
+          && (!innerNode.inputs?.[target.target_slot]?.widget || innerNode.mode === MODE_BYPASS);
+        if (linked) {
+          if (!valueSource) {
+            valueSource = {
+              id: nextNodeId++, type: BOUNDARY_VALUE_NODE, pos: [0, 0], size: [0, 0], flags: {}, order: 0, mode: 0,
+              inputs: [], outputs: [{ name: boundaryInput.name, type: String(boundaryInput.type ?? ''), links: [] }],
               properties: {}, widgets_values: [value],
             };
-            newNodes.push(inlineSource);
+            newNodes.push(valueSource);
           }
           internalLinks.push({
-            origin_id: inlineSource.id, origin_slot: 0,
-            target_id: target.target_id, target_slot: target.target_slot,
-            type: target.type,
+            origin_id: valueSource.id, origin_slot: 0,
+            target_id: target.target_id, target_slot: target.target_slot, type: target.type,
           });
-          continue;
         }
+        // An intentional, owner-approved difference from stock. Stock sends a
+        // promoted widget's raw host value: the link resolves to `widgetInfo`
+        // and executionUtil writes it over the inner widget's serialized value,
+        // so dynamic prompts, comments and filename tokens reach the server
+        // unprocessed. Here the value is written into the inner widget, so it
+        // goes through that widget's own serialization, as an unpromoted one
+        // does. Pinned by promotedWidgetValuePipeline.test.ts.
         applyPromotedValueToTarget(
-          innerNode,
+          clonedById.get(target.target_id),
           target.target_slot,
           parentInput?.widget?.name ?? boundaryInput.name,
           value,
@@ -502,10 +504,16 @@ function expandWorkflowSubgraphsOnce(
   const rawLinks: RawLink[] = [];
   const baseLinks = workflow.links ?? [];
 
+  // The type at the outermost boundary a link enters is the one stock matches
+  // its source against; a later pass into a nested subgraph keeps it.
+  const placeholderInputType = (placeholderId: number, slot: number) =>
+    String(placeholderNodes.find((node) => node.id === placeholderId)?.inputs?.[slot]?.type ?? '');
+
   for (const link of baseLinks) {
     const [, originId, originSlot, targetId, targetSlot, type] = link;
     const originIsPlaceholder = placeholderIds.has(originId);
     const targetIsPlaceholder = placeholderIds.has(targetId);
+    const carriedType = getBoundaryLinkType(link);
 
     if (!originIsPlaceholder && !targetIsPlaceholder) {
       rawLinks.push({
@@ -513,7 +521,8 @@ function expandWorkflowSubgraphsOnce(
         origin_slot: originSlot,
         target_id: targetId,
         target_slot: targetSlot,
-        type
+        type,
+        boundaryType: carriedType
       });
       continue;
     }
@@ -533,7 +542,8 @@ function expandWorkflowSubgraphsOnce(
             origin_slot: source.origin_slot,
             target_id: target.target_id,
             target_slot: target.target_slot,
-            type: source.type
+            type: source.type,
+            boundaryType: carriedType ?? placeholderInputType(targetId, targetSlot)
           });
         }
       }
@@ -551,7 +561,8 @@ function expandWorkflowSubgraphsOnce(
           origin_slot: source.origin_slot,
           target_id: targetId,
           target_slot: targetSlot,
-          type: source.type
+          type: source.type,
+          boundaryType: carriedType
         });
       }
       continue;
@@ -568,7 +579,8 @@ function expandWorkflowSubgraphsOnce(
           origin_slot: originSlot,
           target_id: target.target_id,
           target_slot: target.target_slot,
-          type: target.type
+          type: target.type,
+          boundaryType: carriedType ?? placeholderInputType(targetId, targetSlot)
         });
       }
     }
@@ -578,14 +590,18 @@ function expandWorkflowSubgraphsOnce(
     rawLinks.push(...data.internalLinks);
   }
 
-  const links: WorkflowLink[] = rawLinks.map((link, index) => [
-    index + 1,
-    link.origin_id,
-    link.origin_slot,
-    link.target_id,
-    link.target_slot,
-    link.type
-  ]);
+  const links: WorkflowLink[] = rawLinks.map((link, index) => {
+    const tuple: WorkflowLink = [
+      index + 1,
+      link.origin_id,
+      link.origin_slot,
+      link.target_id,
+      link.target_slot,
+      link.type
+    ];
+    if (link.boundaryType !== undefined) setBoundaryLinkType(tuple, link.boundaryType);
+    return tuple;
+  });
 
   rebuildNodeLinks(newNodes, links);
 
@@ -616,6 +632,11 @@ export function expandWorkflowSubgraphs(
   workflow: Workflow,
   nodeTypes: NodeTypes | null = null
 ): ExpandedWorkflowResult {
+  // A legacy promoted-widget list a load could not classify is settled here.
+  if (nodeTypes) {
+    const migrated = migrateProxyWidgets(workflow, nodeTypes).workflow;
+    if (migrated !== workflow) workflow = normalizeSubgraphPlaceholders(migrated, nodeTypes);
+  }
   const subgraphs = workflow.definitions?.subgraphs ?? [];
   if (subgraphs.length === 0) return { workflow, promptKeyMap: new Map() };
 

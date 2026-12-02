@@ -7,12 +7,11 @@ written atomically; all mutations are guarded by a module lock so concurrent
 requests can't corrupt it.
 """
 
-import json
 import os
 import threading
 from typing import Any
 
-from json_cache_io import atomic_write_json, now_ms as _now_ms
+from json_cache_io import atomic_write_json, normalize_rel_path, now_ms as _now_ms, read_json_dict
 
 _LOCK = threading.RLock()
 
@@ -21,26 +20,9 @@ def _empty_cache() -> dict[str, Any]:
     return {"version": 1, "updatedAt": _now_ms(), "hidden": {}}
 
 
-def _normalize_path(value: Any) -> str | None:
-    """Normalize a relative path to forward slashes, no leading/trailing slash.
-
-    Rejects anything containing a `..` segment so a stored entry can never point
-    outside the source root.
-    """
-    if not isinstance(value, str):
-        return None
-    cleaned = value.replace("\\", "/").strip("/")
-    parts = [seg for seg in cleaned.split("/") if seg not in ("", ".")]
-    if any(seg == ".." for seg in parts):
-        return None
-    return "/".join(parts) or None
-
-
 def _load(cache_path: str) -> dict[str, Any]:
-    try:
-        with open(cache_path, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    data = read_json_dict(cache_path)
+    if data is None:
         return _empty_cache()
 
     raw = data.get("hidden")
@@ -53,7 +35,7 @@ def _load(cache_path: str) -> dict[str, Any]:
             continue
         deduped: list[str] = []
         for entry in paths:
-            normalized = _normalize_path(entry)
+            normalized = normalize_rel_path(entry)
             if normalized and normalized not in deduped:
                 deduped.append(normalized)
         if deduped:
@@ -116,7 +98,7 @@ def migrate_legacy_cache(cache_path: str, legacy_paths: list[str]) -> bool:
 
 def set_hidden(cache_path: str, source: str, path: str, hidden: bool) -> None:
     """Mark (hidden=True) or unmark (hidden=False) a single path."""
-    normalized = _normalize_path(path)
+    normalized = normalize_rel_path(path)
     if not normalized:
         return
     with _LOCK:
@@ -134,7 +116,7 @@ def set_hidden(cache_path: str, source: str, path: str, hidden: bool) -> None:
 
 def remove_path(cache_path: str, source: str, path: str) -> None:
     """Drop a path and any of its descendants — used when an item is deleted."""
-    normalized = _normalize_path(path)
+    normalized = normalize_rel_path(path)
     if not normalized:
         return
     prefix = normalized + "/"
@@ -149,8 +131,8 @@ def remove_path(cache_path: str, source: str, path: str) -> None:
 
 def rename_path(cache_path: str, source: str, old_path: str, new_path: str) -> None:
     """Remap a path (and its descendants) so hidden state follows a rename/move."""
-    old = _normalize_path(old_path)
-    new = _normalize_path(new_path)
+    old = normalize_rel_path(old_path)
+    new = normalize_rel_path(new_path)
     if not old or not new or old == new:
         return
     prefix = old + "/"

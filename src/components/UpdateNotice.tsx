@@ -16,7 +16,8 @@ export function UpdateNotice({ visible, onDismiss }: { visible: boolean; onDismi
   return (
     <div
       className="update-notice fixed inset-x-0 z-[2000] flex items-center justify-center gap-3 border-b border-slate-700 bg-slate-900/95 px-4 py-2"
-      style={{ top: 'var(--top-bar-offset, 69px)' }}
+      // Against the visible chrome: the top bar's height less the row it keeps empty at a workflow's root.
+      style={{ top: 'calc(var(--top-bar-offset, 69px) - var(--top-bar-reserved, 0px))' }}
     >
       <span className="text-xs text-slate-200">{t('A new version of the app is available.')}</span>
       <button

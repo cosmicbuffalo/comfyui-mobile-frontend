@@ -203,7 +203,6 @@ export function BottomStatusOverlay() {
 
     if (target.nodeId !== null) {
       window.dispatchEvent(new CustomEvent('workflow-label-error-node', { detail: { nodeId: target.nodeId, label } }));
-      window.dispatchEvent(new CustomEvent('workflow-scroll-to-node', { detail: { nodeId: target.nodeId, label } }));
     }
     scrollToNode(target.itemKey, label);
   };

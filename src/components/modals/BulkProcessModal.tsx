@@ -28,6 +28,7 @@ import {
   isManuallyHiddenWorkflowPath,
 } from '@/components/AppMenu/userWorkflowHelpers';
 import { useI18n } from '@/i18n';
+import { readHostOrders } from '@/domHost/start';
 
 interface BulkProcessModalProps {
   open: boolean;
@@ -128,6 +129,8 @@ export function BulkProcessModal({ open, items, onClose, onComplete }: BulkProce
     let queued = 0;
     let failed = 0;
     let firstError: string | undefined;
+    // This workflow is not on screen: the host says where a custom node of it saves each value.
+    await readHostOrders(selectedWorkflow, nodeTypes);
     const selectedWorkflowHidden = selectedWorkflowPath
       ? isHiddenWorkflowPath(selectedWorkflowPath)
         || isManuallyHiddenWorkflowPath(selectedWorkflowPath, hiddenWorkflowPaths)

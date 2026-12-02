@@ -1,24 +1,26 @@
+import { getMaskEditorAdapter, maskEditorContext } from '@/components/shared/maskEditorAdapters';
+import { loadMaskEditorSource, saveMaskEdit } from '@/utils/maskEditor/session';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useI18n } from '@/i18n';
 import { useBodyScrollLock } from '@/hooks/useBodyScrollLock';
-import { useMaskEditorStore } from '@/hooks/useMaskEditor';
-import { getWidgetIndexForInput, useWorkflowStore } from '@/hooks/useWorkflow';
+import { pushBackEntry } from '@/hooks/useHistoryBackClose';
+import { useMaskEditorStore, type MaskEditorTarget } from '@/hooks/useMaskEditor';
+import { useWorkflowStore } from '@/hooks/useWorkflow';
 import { useWorkflowErrorsStore } from '@/hooks/useWorkflowErrors';
 import { Z_LAYERS } from '@/components/zLayers';
 import { CloseButton } from '@/components/buttons/CloseButton';
 import { LoadingSpinner } from '@/components/LoadingSpinner';
 import { RedoIcon, TrashIcon, UndoIcon } from '@/components/icons';
-import { resolveScopeForHierarchicalKey } from '@/utils/canonicalWorkflowOps';
-import { formatImageWidgetValue, type ImageRef } from '@/utils/maskEditor/clipspace';
-import { loadMaskEditorSource, saveMaskEdit } from '@/utils/maskEditor/session';
+import type { ImageRef } from '@/utils/maskEditor/clipspace';
 import type { Point, Tool } from '@/utils/maskEditor/types';
 import { MaskCanvasEngine, type EngineSettings } from './maskCanvasEngine';
 import {
   lineageForRef,
-  maskRefKey,
+  maskHistoryKey,
   peekMaskHistory,
   registerLineage,
+  releaseMaskHistoryBuffers,
   retainMaskHistory,
 } from './maskHistoryCache';
 import { loadPersistedMaskHistory, persistMaskHistory } from '@/utils/maskEditor/historyStorage';
@@ -67,6 +69,43 @@ function looksLikeTrackpadScroll(event: WheelEvent): boolean {
   return Math.abs(event.deltaY) < 50;
 }
 
+/**
+ * The history write the last save started, until it lands. Closing must not
+ * drop the in-memory buffers before then: a reopen in that window found
+ * nothing in memory and read the store before the write reached it, so it
+ * came back with the previous save's history or none.
+ */
+let pendingPersist: Promise<boolean> | null = null;
+/** The last write did not commit, so the memory copy is the only one. */
+let lastWriteFailed = false;
+// The newest history write, kept after it settles so an older write can tell
+// the cached buffers have since been replaced by a newer save's.
+let latestWrite: Promise<boolean> | null = null;
+
+/**
+ * Full-resolution undo buffers are only worth keeping in memory while a
+ * reopen could reuse them instantly; once the editor is gone the saved state
+ * is already on disk via persistMaskHistory, so hold onto that instead of up
+ * to 96MB of ImageData no one can reach any more. A write still encoding is
+ * not on disk yet, so wait for it, and skip the release if the editor has
+ * been opened again by then (it is using them). If the write did not commit
+ * (no IndexedDB, quota) the memory copy is the only one and stays, bounded by
+ * the cache's own limit.
+ */
+function releaseHistoryWhenClosed() {
+  const write = pendingPersist;
+  if (write) {
+    void write.then((committed) => {
+      // Buffers cached by a newer save are that save's only copy until its own
+      // write commits.
+      if (latestWrite !== write) return;
+      if (committed && useMaskEditorStore.getState().target === null) releaseMaskHistoryBuffers();
+    });
+  } else if (!lastWriteFailed) {
+    releaseMaskHistoryBuffers();
+  }
+}
+
 /** Pointer state for one finger/stylus, in CSS pixels of the display element. */
 interface ActivePointer {
   x: number;
@@ -79,30 +118,57 @@ export function MaskEditorModal() {
   const close = useMaskEditorStore((s) => s.close);
   const setTool = useMaskEditorStore((s) => s.setTool);
   const settings = useMaskEditorSettings();
-  const updateNodeWidget = useWorkflowStore((s) => s.updateNodeWidget);
-  const nodeTypes = useWorkflowStore((s) => s.nodeTypes);
-  const workflow = useWorkflowStore((s) => s.workflow);
   const setError = useWorkflowErrorsStore((s) => s.setError);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<MaskCanvasEngine | null>(null);
+  const [loadedEngine, setLoadedEngine] = useState<{ target: MaskEditorTarget; engine: MaskCanvasEngine } | null>(null);
   const pointersRef = useRef<Map<number, ActivePointer>>(new Map());
   /** Distance between two fingers on the previous move, for pinch zoom. */
   const pinchRef = useRef<number | null>(null);
   const drawingPointerRef = useRef<number | null>(null);
   /** Pointer currently dragging the canvas (middle-drag, or space + drag). */
   const panPointerRef = useRef<number | null>(null);
+  /** Whether `panPointerRef` is a finger, which a second finger turns into a pinch. */
+  const panIsTouchRef = useRef(false);
   const lastPanPointRef = useRef<Point | null>(null);
+  /**
+   * A fill tool's press, applied when its pointer lifts. Filling on press made
+   * the first finger of a pinch flood the mask, and a fill cannot be taken back
+   * without an undo step.
+   */
+  const pendingFillRef = useRef<{ pointerId: number; imagePoint: Point } | null>(null);
   const spaceDownRef = useRef(false);
 
   const [status, setStatus] = useState<'loading' | 'ready' | 'saving' | 'error'>('loading');
-  const [loadError, setLoadError] = useState<string | null>(null);
+  /**
+   * True from the moment Save is pressed until it settles. The canvas stays
+   * live while the layers upload, and an edit made then reached neither the
+   * uploaded image nor (consistently) the history saved with it.
+   */
+  const savingRef = useRef(false);
   const [historyVersion, setHistoryVersion] = useState(0);
   const [zoom, setZoom] = useState(1);
 
   const isOpen = target !== null;
   useBodyScrollLock(isOpen);
+
+  // Android Back closes the editor, as its close button does (and, like that
+  // button, without asking: closing discards the unsaved edit). Not while a
+  // save uploads, when the close button is disabled too; Back has used up the
+  // history entry by then, so a fresh one is pushed for the next press.
+  const [backEntryGeneration, setBackEntryGeneration] = useState(0);
+  useEffect(() => {
+    if (!isOpen) return;
+    return pushBackEntry(() => {
+      if (savingRef.current) {
+        setBackEntryGeneration((generation) => generation + 1);
+        return;
+      }
+      close();
+    });
+  }, [isOpen, backEntryGeneration, close]);
 
   // ------------------------------------------------------------------ load
 
@@ -111,20 +177,29 @@ export function MaskEditorModal() {
   // array would re-fetch the image and discard the user's work on every
   // slider nudge.
   const settingsRef = useRef<EngineSettings>(settings);
-  settingsRef.current = settings;
+  useEffect(() => { settingsRef.current = settings; }, [settings]);
   const sourceRefRef = useRef<ImageRef | null>(null);
   /** Which chain of saves this opening belongs to; see maskHistoryCache. */
   const lineageRef = useRef<string | null>(null);
 
+  // The app unmounts the modal when its target clears, so a render with no
+  // target never happens there; unmounting is the close.
+  useEffect(() => () => {
+    if (useMaskEditorStore.getState().target === null) releaseHistoryWhenClosed();
+  }, []);
+
   useEffect(() => {
     if (!target) {
       engineRef.current = null;
+      // Release the external canvas session when its target closes.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setLoadedEngine(null);
+      releaseHistoryWhenClosed();
       return;
     }
 
     let cancelled = false;
     setStatus('loading');
-    setLoadError(null);
 
     void (async () => {
       try {
@@ -141,21 +216,24 @@ export function MaskEditorModal() {
 
         // Continue the history from the last time this image was saved, so an
         // edit committed in an earlier opening can still be undone.
-        let lineage = lineageForRef(target.ref);
+        let lineage = lineageForRef(target.ref, target.itemKey);
         const previous = peekMaskHistory(lineage, engine.width, engine.height);
         if (previous) {
           engine.adoptHistory(previous.entries, previous.index);
         } else {
           // Nothing in memory: this may be the first opening after a reload.
+          // Read the store only once the last save's write has reached it.
+          if (pendingPersist) await pendingPersist;
+          if (cancelled) return;
           const stored = await loadPersistedMaskHistory(lineage, engine.width, engine.height);
           if (cancelled) return;
           if (stored) {
             // Re-attach this file to its lineage before anything saves again,
             // or the next save would start a fresh chain.
-            registerLineage(target.ref, stored.lineage);
+            registerLineage(target.ref, target.itemKey, stored.lineage);
             lineage = stored.lineage;
             retainMaskHistory({
-              lineage, savedRef: target.ref,
+              lineage, itemKey: target.itemKey, savedRef: target.ref,
               width: engine.width, height: engine.height,
               entries: stored.entries, index: stored.index,
             });
@@ -167,12 +245,15 @@ export function MaskEditorModal() {
         engine.onHistoryChange = () => setHistoryVersion((v) => v + 1);
         engine.onViewChange = () => setZoom(engine.getScale());
         engineRef.current = engine;
+        setLoadedEngine({ target, engine });
         sourceRefRef.current = source.sourceRef;
         setStatus('ready');
       } catch (error) {
         if (cancelled) return;
         engineRef.current = null;
-        setLoadError(error instanceof Error ? error.message : String(error));
+        // The raw error names the /view URL, which means nothing to the user
+        // and is not translated; it goes to the console instead.
+        console.error('Mask editor could not load the image:', error);
         setStatus('error');
       }
     })();
@@ -211,6 +292,7 @@ export function MaskEditorModal() {
       }
       if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
       if (isTypingTarget(event.target)) return;
+      if (savingRef.current) return;
 
       const key = event.key.toUpperCase();
       // Same bindings as the desktop editor: Z undoes, and both Y and Shift+Z
@@ -306,12 +388,47 @@ export function MaskEditorModal() {
     canvas.style.cursor = point ? 'crosshair' : '';
   }, []);
 
+  /** Drop the stroke or fill a press started, leaving history as it was. */
+  const abandonStroke = useCallback(() => {
+    if (drawingPointerRef.current !== null) {
+      engineRef.current?.cancelStroke();
+      drawingPointerRef.current = null;
+    }
+    pendingFillRef.current = null;
+  }, []);
+
   const handlePointerDown = useCallback((event: React.PointerEvent<HTMLCanvasElement>) => {
     const engine = engineRef.current;
-    if (!engine) return;
+    if (!engine || savingRef.current) return;
+    const isTouch = event.pointerType === 'touch';
+    // A mouse paints with its left button and pans with its middle one; right,
+    // back and forward do nothing here. Pens and fingers always draw.
+    if (event.pointerType === 'mouse' && event.button !== 0 && event.button !== 1) return;
     event.currentTarget.setPointerCapture(event.pointerId);
 
     const point = localPoint(event);
+
+    // Another finger already down makes this one the second finger of a
+    // pan/zoom, wherever either landed. Deciding by where this finger landed
+    // alone turned a pinch with one finger in the letterbox into a stroke
+    // plus a pan.
+    const touchPanning = panPointerRef.current !== null && panIsTouchRef.current;
+    if (isTouch && (touchPanning || pointersRef.current.size > 0)) {
+      if (touchPanning && lastPanPointRef.current) {
+        // The first finger was panning from off the image: it joins the pinch.
+        pointersRef.current.set(panPointerRef.current!, lastPanPointRef.current);
+        panPointerRef.current = null;
+        panIsTouchRef.current = false;
+        lastPanPointRef.current = null;
+      }
+      pointersRef.current.set(event.pointerId, point);
+      // The gesture was a pan/zoom all along: abandon the stroke in progress,
+      // so pinching never leaves a stray dab where the first finger landed.
+      abandonStroke();
+      pinchRef.current = null;
+      updateCursor(point);
+      return;
+    }
 
     // Three ways to start a pan rather than a stroke:
     //   - middle-drag, or space + left-drag (a mouse cannot produce the second
@@ -321,11 +438,12 @@ export function MaskEditorModal() {
     const startedOffImage = engine.isOutsideImage(engine.toImageSpace(point));
     if (
       startedOffImage
-      || (event.pointerType !== 'touch'
+      || (!isTouch
         && (event.button === 1 || (event.button === 0 && spaceDownRef.current)))
     ) {
       event.preventDefault();
       panPointerRef.current = event.pointerId;
+      panIsTouchRef.current = isTouch;
       lastPanPointRef.current = point;
       updateCursor(point);
       return;
@@ -335,20 +453,20 @@ export function MaskEditorModal() {
 
     if (pointersRef.current.size === 1) {
       drawingPointerRef.current = event.pointerId;
-      engine.beginStroke(engine.toImageSpace(point));
+      const imagePoint = engine.toImageSpace(point);
+      const { tool } = settingsRef.current;
+      if (tool === 'paintBucket' || tool === 'colorSelect') {
+        pendingFillRef.current = { pointerId: event.pointerId, imagePoint };
+      } else {
+        engine.beginStroke(imagePoint);
+      }
       return;
     }
 
-    // A second finger means the gesture was a pan/zoom all along. Abandon the
-    // stroke in progress and undo it, so pinching to zoom never leaves a stray
-    // dab where the first finger landed.
-    if (drawingPointerRef.current !== null) {
-      engine.endStroke();
-      engine.undo();
-      drawingPointerRef.current = null;
-    }
+    // A second pointer means the gesture was a pan/zoom all along.
+    abandonStroke();
     pinchRef.current = null;
-  }, [localPoint, updateCursor]);
+  }, [localPoint, updateCursor, abandonStroke]);
 
   const handlePointerMove = useCallback((event: React.PointerEvent<HTMLCanvasElement>) => {
     const engine = engineRef.current;
@@ -397,6 +515,7 @@ export function MaskEditorModal() {
     const engine = engineRef.current;
     if (panPointerRef.current === event.pointerId) {
       panPointerRef.current = null;
+      panIsTouchRef.current = false;
       lastPanPointRef.current = null;
       updateCursor(localPoint(event));
       return;
@@ -405,7 +524,17 @@ export function MaskEditorModal() {
     if (pointersRef.current.size < 2) pinchRef.current = null;
     if (drawingPointerRef.current === event.pointerId) {
       drawingPointerRef.current = null;
-      engine?.endStroke();
+      const fill = pendingFillRef.current;
+      pendingFillRef.current = null;
+      if (fill) {
+        // Released with no second finger: the tap was a fill after all. A
+        // cancelled pointer never fills.
+        if (event.type !== 'pointercancel' && fill.pointerId === event.pointerId) {
+          engine?.beginStroke(fill.imagePoint);
+        }
+      } else {
+        engine?.endStroke();
+      }
     }
   }, [localPoint, updateCursor]);
 
@@ -465,40 +594,30 @@ export function MaskEditorModal() {
 
   // ------------------------------------------------------------------ save
 
-  /**
-   * Find the `image` widget slot on the source node.
-   *
-   * Read at save time rather than captured when the editor opened, because the
-   * workflow can change underneath a long editing session.
-   */
-  const getImageWidgetIndex = useCallback((nodeId: number, itemKey: string): number | null => {
-    if (!workflow || !nodeTypes) return null;
-    // Resolve through the item key's scope, not workflow.nodes: the editor
-    // opens from cards inside subgraphs too, and node ids repeat across
-    // scopes — a root-only lookup either misses the node or reads a
-    // same-numbered root node's schema.
-    const scope = resolveScopeForHierarchicalKey(workflow, itemKey);
-    const node = scope.nodes.find((n) => n.id === nodeId);
-    if (!node) return null;
-    return getWidgetIndexForInput(workflow, nodeTypes, node, 'image') ?? null;
-  }, [workflow, nodeTypes]);
-
   const handleSave = useCallback(async () => {
     const engine = engineRef.current;
     const sourceRef = sourceRefRef.current;
     if (!engine || !sourceRef || !target) return;
 
+    if (savingRef.current) return;
+    savingRef.current = true;
     setStatus('saving');
+    // The history that matches the layers being uploaded, taken with them.
+    const history = engine.exportHistory();
+    const exported = { entries: [...history.entries], index: history.index };
     try {
-      const saved = await saveMaskEdit(engine.composeLayers(), sourceRef, Date.now());
+      const adapter = getMaskEditorAdapter(target.adapterKey);
+      const layers = await saveMaskEdit(engine.composeLayers(), sourceRef, Date.now());
+      const saved = { ref: layers.paintedMasked };
 
       // Retained only on save: closing without saving discards the edit, so
       // keeping its history would let Undo re-apply abandoned strokes.
       if (lineageRef.current) {
-        const history = engine.exportHistory();
+        const history = exported;
         retainMaskHistory({
           lineage: lineageRef.current,
-          savedRef: saved.paintedMasked,
+          itemKey: target.itemKey,
+          savedRef: saved.ref,
           width: engine.width,
           height: engine.height,
           entries: history.entries,
@@ -506,39 +625,43 @@ export function MaskEditorModal() {
         });
         // Deliberately not awaited: encoding every layer to PNG takes long
         // enough to be felt, and the save the user asked for is already done.
-        void persistMaskHistory({
+        // Tracked instead, so closing and reopening are sequenced after it.
+        const write = persistMaskHistory({
           lineage: lineageRef.current,
-          savedKey: maskRefKey(saved.paintedMasked),
+          savedKey: maskHistoryKey(target.itemKey, saved.ref),
           sessionId: useWorkflowStore.getState().activeSessionId,
           width: engine.width,
           height: engine.height,
           entries: history.entries,
           index: history.index,
         });
+        pendingPersist = write;
+        latestWrite = write;
+        void write.then((committed) => {
+          if (pendingPersist === write) {
+            pendingPersist = null;
+            lastWriteFailed = !committed;
+          }
+        });
       }
 
-      const widgetIndex = getImageWidgetIndex(target.nodeId, target.itemKey);
-      if (widgetIndex === null) {
-        throw new Error(t('This node has no image widget to update.'));
-      }
-      updateNodeWidget(
-        target.itemKey,
-        widgetIndex,
-        formatImageWidgetValue(saved.paintedMasked),
-        'image',
-      );
+      const current = useWorkflowStore.getState();
+      adapter.writeResult(saved, maskEditorContext(current.workflow, current.nodeTypes, target.itemKey, target.nodeId), current);
+      savingRef.current = false;
       close();
     } catch (error) {
       setError(t('Could not save the mask: {message}', {
         message: error instanceof Error ? error.message : String(error),
       }));
       setStatus('ready');
+      savingRef.current = false;
     }
-  }, [target, updateNodeWidget, close, setError, t, getImageWidgetIndex]);
+  }, [target, close, setError, t]);
 
   if (!isOpen) return null;
 
-  const engine = engineRef.current;
+  const engine = loadedEngine?.target === target ? loadedEngine.engine : null;
+
   const canUndo = engine?.canUndo() ?? false;
   const canRedo = engine?.canRedo() ?? false;
   void historyVersion; // read so the buttons re-render when history moves
@@ -547,6 +670,8 @@ export function MaskEditorModal() {
     <div
       className="mask-editor-overlay fixed inset-0 flex flex-col bg-slate-950"
       style={{ zIndex: Z_LAYERS.fullscreenPanel }}
+      role="dialog"
+      aria-modal="true"
     >
       <div className="mask-editor-header px-3 py-1.5 min-h-[52px] border-b border-white/10 bg-slate-900/95 flex items-center justify-between shrink-0">
         <span className="mask-editor-title font-semibold text-slate-200 truncate pr-2">
@@ -577,7 +702,7 @@ export function MaskEditorModal() {
         )}
         {status === 'error' && (
           <div className="mask-editor-error absolute inset-0 flex items-center justify-center p-6 text-center text-sm text-red-300">
-            {loadError ?? t('Could not load this image.')}
+            {t('Could not load this image.')}
           </div>
         )}
         <canvas
@@ -621,7 +746,7 @@ export function MaskEditorModal() {
           <button
             type="button"
             onClick={() => { engineRef.current?.undo(); }}
-            disabled={!canUndo}
+            disabled={!canUndo || status === 'saving'}
             aria-label={t('Undo')}
             title={t('Undo')}
             className="mask-editor-undo shrink-0 w-11 h-11 flex items-center justify-center rounded-lg border border-white/10 text-slate-300 disabled:opacity-40"
@@ -631,7 +756,7 @@ export function MaskEditorModal() {
           <button
             type="button"
             onClick={() => { engineRef.current?.redo(); }}
-            disabled={!canRedo}
+            disabled={!canRedo || status === 'saving'}
             aria-label={t('Redo')}
             title={t('Redo')}
             className="mask-editor-redo shrink-0 w-11 h-11 flex items-center justify-center rounded-lg border border-white/10 text-slate-300 disabled:opacity-40"
@@ -641,18 +766,20 @@ export function MaskEditorModal() {
           <button
             type="button"
             onClick={() => { engineRef.current?.invertMask(); }}
+            disabled={status === 'saving'}
             aria-label={t('Invert mask')}
             title={t('Invert mask')}
-            className="mask-editor-invert shrink-0 w-11 h-11 flex items-center justify-center rounded-lg border border-white/10 text-slate-300"
+            className="mask-editor-invert shrink-0 w-11 h-11 flex items-center justify-center rounded-lg border border-white/10 text-slate-300 disabled:opacity-40"
           >
             <InvertIcon className="w-5 h-5" />
           </button>
           <button
             type="button"
             onClick={() => { engineRef.current?.clearAll(); }}
+            disabled={status === 'saving'}
             aria-label={t('Clear mask')}
             title={t('Clear mask')}
-            className="mask-editor-clear shrink-0 w-11 h-11 flex items-center justify-center rounded-lg border border-white/10 text-slate-300"
+            className="mask-editor-clear shrink-0 w-11 h-11 flex items-center justify-center rounded-lg border border-white/10 text-slate-300 disabled:opacity-40"
           >
             <TrashIcon className="w-5 h-5" />
           </button>

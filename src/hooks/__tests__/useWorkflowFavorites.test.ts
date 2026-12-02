@@ -17,9 +17,10 @@ vi.mock('@/api/client', async (importOriginal) => {
 const mockLoad = vi.mocked(loadWorkflowFavoritesFromServer);
 const mockSave = vi.mocked(saveWorkflowFavoritesToServer);
 
-function reset(overrides: Partial<{ favorites: string[]; serverSynced: boolean; serverDirty: boolean }> = {}) {
+function reset(overrides: Partial<{ favorites: string[]; serverBase: string[] | null; serverSynced: boolean; serverDirty: boolean }> = {}) {
   useWorkflowFavoritesStore.setState({
     favorites: [],
+    serverBase: null,
     serverSynced: false,
     serverDirty: false,
     ...overrides,
@@ -33,6 +34,39 @@ describe('useWorkflowFavorites server sync', () => {
     mockSave.mockReset();
     mockSave.mockResolvedValue(undefined);
     reset();
+  });
+
+  /** A server file that reads back what was last written to it. */
+  function fakeServer(initial: string[] | null) {
+    let file = initial;
+    mockLoad.mockImplementation(async () => file);
+    mockSave.mockImplementation(async (list) => {
+      file = list;
+    });
+    return { read: () => file, write: (list: string[]) => { file = list; } };
+  }
+
+  it('keeps a bookmark another device added since this one last synced', async () => {
+    const server = fakeServer(['a.json']);
+    await useWorkflowFavoritesStore.getState().syncFromServer();
+    server.write(['a.json', 'other-device.json']);
+
+    useWorkflowFavoritesStore.getState().toggleFavorite('mine.json');
+    await useWorkflowFavoritesStore.getState().syncToServer();
+
+    expect(server.read()).toEqual(['a.json', 'other-device.json', 'mine.json']);
+    expect(useWorkflowFavoritesStore.getState().favorites).toEqual(server.read());
+  });
+
+  it('removes only what this device removed', async () => {
+    const server = fakeServer(['a.json', 'b.json']);
+    await useWorkflowFavoritesStore.getState().syncFromServer();
+    server.write(['a.json', 'b.json', 'other-device.json']);
+
+    useWorkflowFavoritesStore.getState().toggleFavorite('a.json');
+    await useWorkflowFavoritesStore.getState().syncToServer();
+
+    expect(server.read()).toEqual(['b.json', 'other-device.json']);
   });
 
   it('adopts the server list on a clean first sync', async () => {
@@ -104,13 +138,15 @@ describe('useWorkflowFavorites server sync', () => {
   });
 
   it('re-saves when the list changes while a save is in flight', async () => {
+    const server = fakeServer(null);
     let release: () => void = () => {};
     mockSave.mockImplementationOnce(
-      () => new Promise<void>((resolve) => { release = () => resolve(); }),
+      (list) => new Promise<void>((resolve) => { release = () => { server.write(list); resolve(); }; }),
     );
     reset({ favorites: ['first.json'], serverSynced: true, serverDirty: true });
 
     const inFlight = useWorkflowFavoritesStore.getState().syncToServer();
+    await vi.waitFor(() => expect(mockSave).toHaveBeenCalled());
     useWorkflowFavoritesStore.setState({ favorites: ['first.json', 'second.json'], serverDirty: true });
     release();
     await inFlight;

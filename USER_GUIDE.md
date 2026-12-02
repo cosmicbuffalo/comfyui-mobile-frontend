@@ -1,6 +1,6 @@
 # ComfyUI Mobile User Guide
 
-This guide walks through every feature in the mobile frontend as of `v3.4.2`
+This guide walks through every feature in the mobile frontend as of `v3.5.0`
 
 ## Table of Contents
 
@@ -81,6 +81,7 @@ This guide walks through every feature in the mobile frontend as of `v3.4.2`
     - [Subgraph Navigation](#subgraph-navigation)
     - [Subgraph Editing](#subgraph-editing)
   - [Node Cards](#node-cards)
+  - [Desktop extension panels](#desktop-extension-panels)
   - [Node Connections](#node-connections)
   - [Parameters and Widgets](#parameters-and-widgets)
   - [Popping a Widget Out](#popping-a-widget-out)
@@ -259,7 +260,7 @@ Go to the [Outputs Page](#outputs-page), open the [filter and sort](#filtering-a
 
 Alongside the heart, every output has an **✕** button — in the [Image Viewer](#image-viewer), on [Queue Page](#queue-page) cards, and on [Outputs Page](#outputs-page) cards. Tapping it on an ordinary output marks it **rejected** (the ✕ gains a solid red disc); tapping it on a favorited output just removes the favorite instead, since an output can't be both. In the viewer the keyboard shortcut is `x`.
 
-Rejecting is a triage mark, not a delete — nothing is removed until you say so. Once you've marked a batch, use **Delete Rejected (_n_)** in the [Queue Options Menu](#queue-options-menu) or **Delete rejected (_n_)** in the outputs `...` menu to remove them all after a confirmation. The entry is hidden when nothing is rejected. Rejected marks are stored on the server by file content, so they survive reloads and renames. See [Rejected Outputs](#rejected-outputs).
+Rejecting is a triage mark, not a delete — nothing is removed until you say so. Once you've marked a batch, use **Delete Rejected (_n_)** in the [Queue Options Menu](#queue-options-menu) or **Delete rejected (_n_)** in the outputs `...` menu to remove them all after a confirmation. It removes the rejected files from every source (Outputs, Inputs and Temp), not only the one you are looking at. The entry is hidden when nothing is rejected. Rejected marks are stored on the server by file content, so they survive reloads and renames. See [Rejected Outputs](#rejected-outputs).
 
 <a id="how-do-i-get-notified-when-a-generation-finishes"></a>
 ### How do I get notified when a generation finishes?
@@ -541,6 +542,9 @@ A full-screen manager for the custom nodes installed on your ComfyUI server, ope
 > [!NOTE]
 > The Custom Nodes Manager acts on the ComfyUI server itself. Treat it like any other tool that installs code on your machine.
 
+> [!IMPORTANT]
+> Installing a pack means trusting its JavaScript as well as its Python. A pack's frontend scripts run as part of the app itself, with your session and everything the app can do, when a workflow uses one of the pack's nodes that has no mobile controls (see [Desktop extension panels](#desktop-extension-panels)), and opening any workflow that uses such a node is enough to load them, including a workflow someone else shared with you. Install only packs you trust.
+
 <a id="preferences"></a>
 ##### Preferences
 
@@ -817,6 +821,7 @@ Each node is displayed as a card with controls and status:
 - Fold/unfold: tap the header or caret to collapse or expand.
 - Bypass state: bypassed nodes are visually dimmed purple.
 - Execution status: running nodes show a pulse; collapsed nodes show a progress ring.
+- API nodes (Comfy.org partner nodes) carry an **API** badge beside their number; hovering it explains that the node runs on Comfy.org and spends credits. A newly added API node starts yellow, as on desktop.
 - Errors: a warning icon opens a detailed error popover.
 - Node `...` menu (ellipsis): edit label, change color, bookmark node, select, bypass/engage node, hide node, duplicate node, copy, move node, delete node, and pin a widget. Inside a subgraph it also offers **Pop out to root** where that applies — see [Subgraph Editing](#subgraph-editing).
 - Deleting a node asks what to do with its connections: **Delete & Reconnect** bridges what the node sat between, **Delete & Disconnect** simply removes it. A node with nothing attached, or one where a reconnect would bridge nothing, gets a single button instead of a choice that makes no difference.
@@ -827,11 +832,24 @@ Each node is displayed as a card with controls and status:
 - Cards for node types your server doesn't have installed are outlined in red — see [Missing Nodes](#missing-nodes).
 - Unfolding a card opens all of its sections, so nothing stays hidden behind a second expand.
 
+<a id="desktop-extension-panels"></a>
+### Desktop extension panels
+
+The app uses its native controls where it has them. For other custom nodes
+whose pack draws its own interface in the desktop editor, the app runs that
+pack's desktop scripts and shows the panel they build. A panel that fits the
+phone's column, in width and in height, sits in the node card; one that is
+wider, or taller than about three screens, shows a preview that opens
+the node full screen at its desktop size, where you can pinch to zoom and
+close it with ✕, Back or `Escape`. Edits are saved and queued like any other.
+Installing a pack means trusting its scripts; see the
+[Custom Nodes Manager](#custom-nodes-manager) note.
+
 <a id="node-connections"></a>
 ### Node Connections
 
 - Inputs and outputs display as directional buttons.
-- Tap a connection to jump to the connected node (through hidden nodes, if any).
+- Tap a connection to jump to the connected node (through hidden nodes, if any). A **↩ Back to …** pill then returns you to the node you jumped from; it stays until you use or dismiss it, make another jump, or scroll the landed card out of view.
 - If multiple connections exist, a menu lists destinations (including via bypassed nodes).
 - Long-press an input/output connection button to open connection editing.
   - Input connections: choose a source node (or add a compatible new node) for that input.
@@ -846,6 +864,8 @@ Each node is displayed as a card with controls and status:
 - Controls adapt to widget type (number, text, combo, toggle, etc.).
 - Every widget row has a `...` menu holding the actions that belong to that one value: **Rename**, **Pin widget** / **Remove pin**, **Reset to default** (disabled when the value already is the default), **Pop out widget**, **Enqueue with variations** on a combo (see [Enqueue with Variations](#enqueue-with-variations)), and — inside a subgraph or on a subgraph placeholder — the boundary actions described under [Subgraph Editing](#subgraph-editing). Every row has one, including the seed block on a sampler card.
 - An open combo reads as one panel with its option list, and the rest of the page dims. The tap that dismisses the list is absorbed by the dim, so it doesn't press whatever sat underneath.
+- Colour inputs (`COLOR`, `COLORCODE`, and numbers marked as colours, such as Empty Image's) get a colour swatch and a hex field; a typed `#rrggbb` applies when you leave the field or press Enter.
+- On ComfyUI 0.43's **Branch** node, the selector lists the labels of the inputs that are connected. Inputs and outputs of a **MatchType** node take the type of what's wired to them, and a link that no longer fits is dropped. Until it is wired, a MatchType output fits any input, so **Add & connect** offers it.
 - Textarea/textbox widgets have buttons to easily copy to clipboard or clear the contents of the box.
 - Combo widgets that take a file (e.g. **LoadImage**, VHS **LoadVideo**) add two ways to set their value without leaving your phone:
   - **Browse files** opens a picker with **Outputs** and **Inputs** tabs, so you can pick any image (or video) already on the server. Choosing an output materializes it into ComfyUI's input folder server-side as a **hard link** — instant regardless of file size and using no extra disk space, with an automatic copy fallback when the two folders sit on different filesystems. There's no download/re-upload round trip either way.
@@ -1041,7 +1061,7 @@ Tap the top-right `...` ellipsis when on the Queue page to access:
 - **Show/Hide Metadata**: metadata overlays (model, sampler, steps, cfg).
 - **Show/Hide Timestamps**.
 - **Show/Hide Previews**: preview/temp images.
-- **Delete Rejected (_n_)**: delete every output you've marked rejected, after a confirmation. Hidden when nothing is rejected — see [Rejected Outputs](#rejected-outputs).
+- **Delete Rejected (_n_)**: delete every file you've marked rejected, in Outputs, Inputs and Temp, after a confirmation. Hidden when nothing is rejected — see [Rejected Outputs](#rejected-outputs).
 - **Clear Empty Items** (runs with no output images).
 - **Clear History** (with confirmation).
 
@@ -1140,7 +1160,7 @@ Rejecting is the counterpart to favoriting: a way to mark the results of a run y
 - Tapping ✕ on an ordinary output marks it **rejected** — the ✕ gains a solid red disc, and the card shows a rejected badge.
 - In the viewer and on Queue cards, tapping ✕ on a **favorited** output removes the favorite. On the Outputs page a favorited file shows only the heart on hover; its `...` menu's **Reject** switches it straight to rejected. An output is never both at once.
 - Tap it again on a rejected output to clear the mark.
-- **Nothing is deleted until you ask.** Use **Delete Rejected (_n_)** in the [Queue Options Menu](#queue-options-menu) or **Delete rejected (_n_)** in the outputs `...` menu to remove them all after a confirmation. Both entries are hidden when nothing is rejected.
+- **Nothing is deleted until you ask.** Use **Delete Rejected (_n_)** in the [Queue Options Menu](#queue-options-menu) or **Delete rejected (_n_)** in the outputs `...` menu to remove them all after a confirmation, from Outputs, Inputs and Temp alike. Both entries are hidden when nothing is rejected.
 - A delete acts on exactly the set that was marked when it started, so anything you reject while it's running keeps its mark for next time. Queue and outputs cards for deleted files are cleaned up automatically, and any file that couldn't be deleted stays marked rather than quietly disappearing from the list.
 - Like favorites and hidden marks, rejected state is stored on the server by file content, so it survives reloads, renames, and switching devices.
 

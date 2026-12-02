@@ -38,6 +38,7 @@ import type {
   WorkflowInput,
   WorkflowNode,
   WorkflowOutput,
+  NodeTypes,
   WorkflowSubgraphDefinition,
 } from '@/api/types';
 import { normalizeSubgraphPlaceholders } from '@/utils/normalizeSubgraphPlaceholders';
@@ -51,7 +52,7 @@ import {
   SUBGRAPH_OUTPUT_NODE_ID as SUBGRAPH_OUTPUT_SENTINEL,
 } from '@/utils/canonicalWorkflowOps';
 
-export function validateAndNormalizeWorkflow(workflow: Workflow): Workflow {
+export function validateAndNormalizeWorkflow(workflow: Workflow, nodeTypes: NodeTypes | null = null): Workflow {
   let next = collectRootLinkGarbage(workflow);
   next = repairRootLinkSlots(next);
   next = repairSubgraphLinkIds(next);
@@ -59,7 +60,7 @@ export function validateAndNormalizeWorkflow(workflow: Workflow): Workflow {
   // their definitions' boundaries. `loadWorkflow` already does this, so for the
   // active workflow it is a no-op; it is here for callers that build a prompt
   // straight from a file (bulk process) and never went through a load.
-  next = normalizeSubgraphPlaceholders(next);
+  next = normalizeSubgraphPlaceholders(next, nodeTypes);
   // Render instance names onto the nodes themselves. `{n}` is ours; a title is
   // what every other frontend reads, and what rgthree's Fast Bypasser labels
   // its toggles from.
@@ -234,7 +235,11 @@ function repairRootLinkSlots(workflow: Workflow): Workflow {
     }
 
     const targetNode = nodeById.get(targetId);
-    if (targetNode) {
+    // Another input already holding the link means the tuple's slot is the
+    // stale side (a pack that inserted an input, as LoRA Manager's Prompt
+    // did with `seed`); stock reads inputs[].link, so leave the inputs alone.
+    const heldElsewhere = targetNode?.inputs?.some((entry, index) => index !== targetSlot && entry.link === linkId);
+    if (targetNode && !heldElsewhere) {
       const input = targetNode.inputs?.[targetSlot];
       if (input && input.link !== linkId) {
         inputFixes.push({ nodeId: targetId, slot: targetSlot, linkId });

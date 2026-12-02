@@ -503,6 +503,7 @@ describe('where each promoted seed is recorded', () => {
       if (String(input).includes('/api/queue')) {
         return { ok: true, json: async () => ({ queue_running: [], queue_pending: [] }) };
       }
+      if (!String(input).includes('/api/prompt')) return { ok: true, json: async () => ({}) };
       const current = useWorkflowStore.getState().workflow!;
       useWorkflowStore.setState({
         workflow: {

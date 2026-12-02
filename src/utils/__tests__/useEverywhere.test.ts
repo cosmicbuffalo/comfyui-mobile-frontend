@@ -1,14 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import type { Workflow, WorkflowLink, WorkflowNode } from '@/api/types';
+import type { NodeTypes, Workflow, WorkflowLink, WorkflowNode } from '@/api/types';
 import {
+  addUseEverywhereLinks,
   canBroadcast,
   isUseEverywhereNode,
   listUeBroadcasts,
   listUeReceivers,
-  resolveUseEverywhereForPrompt,
   resolveUseEverywhereLinks,
   ueSlotKey,
-  workflowHasUseEverywhereNodes,
 } from '@/utils/useEverywhere';
 
 // --- builders -------------------------------------------------------------
@@ -37,6 +36,13 @@ function workflow(nodes: WorkflowNode[], links: WorkflowLink[] = [], groups: Wor
   return { nodes, links, groups, last_node_id: 999, last_link_id: 999 } as Workflow;
 }
 
+// Every node saved by UE 7.0+ carries ue_properties.version; without one the
+// pack converts the node as a pre-7.0 save on load.
+function withUeVersion(properties: Record<string, unknown>): Record<string, unknown> {
+  const nested = properties.ue_properties as Record<string, unknown> | undefined;
+  return nested ? { ...properties, ue_properties: { version: '7.5.2', ...nested } } : properties;
+}
+
 /**
  * A source node feeding an Anything Everywhere controller, plus a consumer with
  * one unconnected input — the minimal shape of every UE broadcast.
@@ -56,7 +62,7 @@ function broadcastFixture(options: {
     type: 'Anything Everywhere',
     mode: options.controllerMode ?? 0,
     inputs: [{ name: 'anything', type: '*', link: 10 }],
-    properties: options.controllerProps ?? {},
+    properties: withUeVersion(options.controllerProps ?? {}),
   });
   const consumer = node({
     id: 3,
@@ -84,14 +90,6 @@ describe('node classification', () => {
     expect(isUseEverywhereNode(node({ type: 'KSampler' }))).toBe(false);
   });
 
-  it('reads the class from "Node name for S&R" when the node was retitled', () => {
-    const retitled = node({
-      type: 'SomethingElse',
-      properties: { 'Node name for S&R': 'Anything Everywhere' },
-    });
-    expect(isUseEverywhereNode(retitled)).toBe(true);
-  });
-
   // UE rewrites `Seed Everywhere` into a real PrimitiveInt carrying ue_convert.
   // Such a node executes normally, so it must never be dropped from a prompt —
   // only its broadcasting role is extra.
@@ -101,13 +99,6 @@ describe('node classification', () => {
     expect(isUseEverywhereNode(converted)).toBe(false);
   });
 
-  it('detects broadcasters inside subgraph definitions', () => {
-    const wf = {
-      ...workflow([node({ type: 'KSampler' })]),
-      definitions: { subgraphs: [{ id: 'sg', nodes: [node({ type: 'Anything Everywhere' })] }] },
-    } as unknown as Workflow;
-    expect(workflowHasUseEverywhereNodes(wf)).toBe(true);
-  });
 });
 
 // --- core resolution ------------------------------------------------------
@@ -266,7 +257,8 @@ describe('matching rules', () => {
 
   it('reads pre-7.0 properties stored outside ue_properties', () => {
     // Files saved before pack v7.0 put these directly on `properties`.
-    const { wf } = broadcastFixture({ controllerProps: { input_regex: '^nomatch$' } });
+    const { wf } = broadcastFixture({ controllerProps: { color_restricted: 1 } });
+    wf.nodes[1].color = '#123456';
     expect(resolveUseEverywhereLinks(wf).has(ueSlotKey(3, 0))).toBe(false);
   });
 
@@ -297,6 +289,16 @@ describe('matching rules', () => {
     expect(resolveUseEverywhereLinks(wf).size).toBe(0);
   });
 
+  it("keeps a broadcast off VideoHelperSuite's vae input, which its JS rejects", () => {
+    const { wf } = broadcastFixture({ type: 'VAE' });
+    wf.nodes[2].inputs[0].name = 'vae';
+    expect(resolveUseEverywhereLinks(wf).has(ueSlotKey(3, 0))).toBe(true);
+    wf.nodes[2].type = 'VHS_VideoCombine';
+    expect(resolveUseEverywhereLinks(wf).has(ueSlotKey(3, 0))).toBe(false);
+    wf.nodes[2].type = 'VideoCombineV2';
+    expect(resolveUseEverywhereLinks(wf).has(ueSlotKey(3, 0))).toBe(false);
+  });
+
   it('lets the higher priority win, but leaves an exact tie unresolved', () => {
     nextId = 1;
     const a = node({ id: 1, type: 'LoaderA', outputs: [{ name: 'MODEL', type: 'MODEL', links: [10] }] });
@@ -313,7 +315,7 @@ describe('matching rules', () => {
     // to guess and leaves the input unconnected, rather than picking one.
     expect(resolveUseEverywhereLinks(workflow([a, b, ueA, ueB, consumer], links)).size).toBe(0);
 
-    ueB.properties = { ue_properties: { priority: 50 } };
+    ueB.properties = { ue_properties: { version: '7.5.2', priority: 50 } };
     const resolved = resolveUseEverywhereLinks(workflow([a, b, ueA, ueB, consumer], links));
     expect(resolved.get(ueSlotKey(5, 0))?.originId).toBe(2);
   });
@@ -321,20 +323,70 @@ describe('matching rules', () => {
 
 // --- scope isolation ------------------------------------------------------
 
-describe('resolveUseEverywhereForPrompt', () => {
-  it('does not let a root broadcast reach inside an expanded subgraph', () => {
+describe('addUseEverywhereLinks', () => {
+  // Root: 1 Loader → 2 Anything Everywhere; 3 placeholder of SG with an
+  // unconnected MODEL input. Inside SG: 11 KSampler with its own unconnected
+  // model input, and 12 a second loader → 13 a UE node of the definition's own.
+  const SG = 'sg';
+  const build = (withInnerBroadcast: boolean): Workflow => {
     nextId = 1;
     const source = node({ id: 1, type: 'CheckpointLoader', outputs: [{ name: 'MODEL', type: 'MODEL', links: [10] }] });
     const controller = node({ id: 2, type: 'Anything Everywhere', inputs: [{ name: 'anything', type: '*', link: 10 }] });
-    const rootConsumer = node({ id: 3, type: 'KSampler', inputs: [{ name: 'model', type: 'MODEL', link: null }] });
-    // An inner node of an expanded subgraph instance, identified by its prompt key.
-    const innerConsumer = node({ id: 4, type: 'KSampler', inputs: [{ name: 'model', type: 'MODEL', link: null }] });
-    const wf = workflow([source, controller, rootConsumer, innerConsumer], [[10, 1, 0, 2, 0, 'MODEL']]);
-    const promptKeyMap = new Map<number, string>([[4, '7:12']]);
+    const placeholder = node({ id: 3, type: SG, inputs: [{ name: 'model', type: 'MODEL', link: null }] });
+    const inner = node({ id: 11, type: 'KSampler', inputs: [{ name: 'model', type: 'MODEL', link: null }] });
+    const innerSource = node({ id: 12, type: 'CheckpointLoader', outputs: [{ name: 'MODEL', type: 'MODEL', links: [20] }] });
+    const innerController = node({ id: 13, type: 'Anything Everywhere', inputs: [{ name: 'anything', type: '*', link: 20 }] });
+    return {
+      ...workflow([source, controller, placeholder], [[10, 1, 0, 2, 0, 'MODEL']]),
+      last_link_id: 20,
+      definitions: {
+        subgraphs: [{
+          id: SG,
+          name: 'SG',
+          inputs: [],
+          outputs: [],
+          nodes: withInnerBroadcast ? [inner, innerSource, innerController] : [inner],
+          links: withInnerBroadcast
+            ? [{ id: 20, origin_id: 12, origin_slot: 0, target_id: 13, target_slot: 0, type: 'MODEL' }]
+            : [],
+        }],
+      },
+    } as Workflow;
+  };
 
-    const resolved = resolveUseEverywhereForPrompt(wf, promptKeyMap);
-    expect(resolved.has(ueSlotKey(3, 0))).toBe(true);
-    expect(resolved.has(ueSlotKey(4, 0))).toBe(false);
+  it('links a root broadcast into the placeholder, not into the definition', () => {
+    const wired = addUseEverywhereLinks(build(false), null);
+    const placeholderLink = wired.nodes.find((n) => n.id === 3)!.inputs[0].link;
+    expect(wired.links.find((l) => l[0] === placeholderLink)).toEqual([21, 1, 0, 3, 0, 'MODEL']);
+    expect(wired.nodes.find((n) => n.id === 1)!.outputs[0].links).toEqual([10, 21]);
+    expect(wired.definitions!.subgraphs![0].nodes[0].inputs[0].link).toBeNull();
+    expect(wired.last_link_id).toBe(21);
+  });
+
+  it("links a definition's own broadcast inside it", () => {
+    const sg = addUseEverywhereLinks(build(true), null).definitions!.subgraphs![0];
+    const innerLink = sg.nodes.find((n) => n.id === 11)!.inputs[0].link;
+    expect(sg.links.find((l) => l.id === innerLink)).toMatchObject({ origin_id: 12, origin_slot: 0, target_id: 11, target_slot: 0 });
+  });
+
+  it('returns the workflow untouched when nothing broadcasts', () => {
+    const wf = workflow([node({ id: 1, type: 'KSampler', inputs: [{ name: 'model', type: 'MODEL', link: null }] })]);
+    expect(addUseEverywhereLinks(wf, null)).toBe(wf);
+  });
+
+  it('feeds an opted-in widget the file never listed among the inputs, as stock gives every widget a slot', () => {
+    const types = { Lifter: { input: { required: { prompt: ['STRING', {}], seed: ['INT', {}], limit: ['INT', {}] } } } } as unknown as NodeTypes;
+    const wf = workflow([
+      node({ id: 1, type: 'PrimitiveInt', outputs: [{ name: 'INT', type: 'INT', links: [10] }] }),
+      node({ id: 2, type: 'Anything Everywhere', inputs: [{ name: 'anything', type: 'INT', link: 10 }] }),
+      node({ id: 3, type: 'Lifter', inputs: [{ name: 'prompt', type: 'STRING', link: null }],
+        properties: { ue_properties: { widget_ue_connectable: { seed: true } } } }),
+    ], [[10, 1, 0, 2, 0, 'INT']]);
+    const lifter = addUseEverywhereLinks(wf, types).nodes.find((n) => n.id === 3)!;
+    expect(lifter.inputs).toEqual([
+      { name: 'prompt', type: 'STRING', link: null },
+      { name: 'seed', type: 'INT', link: 1000, widget: { name: 'seed' } },
+    ]);
   });
 });
 
@@ -418,5 +470,140 @@ describe('listUeBroadcasts', () => {
 
   it('is empty for a workflow with no broadcasters', () => {
     expect(listUeBroadcasts(workflow([node({ type: 'KSampler' })]))).toEqual([]);
+  });
+});
+
+// --- pack parity (use_everywhere_classes.js / ue_properties.js) ------------
+
+describe('pack parity', () => {
+  it('keeps a converted Seed Everywhere, a real PrimitiveInt, in the prompt whatever its S&R name', () => {
+    // UE rewrites the type on load; the S&R property keeps the class it was created as.
+    const converted = node({
+      type: 'PrimitiveInt',
+      properties: { 'Node name for S&R': 'Seed Everywhere', ue_convert: true, ue_properties: { seed_inputs: true } },
+    });
+    expect(isUseEverywhereNode(converted)).toBe(false);
+    expect(canBroadcast(converted)).toBe(true);
+  });
+
+  it('matches a repeated type on label or name, never on the localized name', () => {
+    nextId = 1;
+    const a = node({ id: 1, type: 'LoaderA', outputs: [{ name: 'MODEL', type: 'MODEL', links: [10] }] });
+    const b = node({ id: 2, type: 'LoaderB', outputs: [{ name: 'MODEL', type: 'MODEL', links: [11] }] });
+    const ue = node({
+      id: 3,
+      type: 'Anything Everywhere',
+      inputs: [
+        { name: 'anything', label: 'model', type: 'MODEL', link: 10 },
+        { name: 'anything2', label: 'refiner', type: 'MODEL', link: 11 },
+      ],
+    });
+    const consumer = node({ id: 4, type: 'Consumer', inputs: [{ name: 'model', localized_name: 'localised', type: 'MODEL', link: null }] });
+    const resolved = resolveUseEverywhereLinks(workflow([a, b, ue, consumer], [[10, 1, 0, 3, 0, 'MODEL'], [11, 2, 0, 3, 1, 'MODEL']]));
+    expect(resolved.get(ueSlotKey(4, 0))?.originId).toBe(1);
+  });
+
+  it('applies the name rule to an unrepeated type when apply_to_unrepeated is set', () => {
+    const { wf } = broadcastFixture({ controllerProps: { ue_properties: { apply_to_unrepeated: 1 } } });
+    expect(resolveUseEverywhereLinks(wf).has(ueSlotKey(3, 0))).toBe(false);
+    wf.nodes[1].inputs[0].label = 'model';
+    expect(resolveUseEverywhereLinks(wf).has(ueSlotKey(3, 0))).toBe(true);
+  });
+
+  it('reads the source input name as a regex under repeated_type_rule 4', () => {
+    const { wf } = broadcastFixture({ controllerProps: { ue_properties: { apply_to_unrepeated: 1, repeated_type_rule: 4 } } });
+    wf.nodes[1].inputs[0].label = '^mod';
+    expect(resolveUseEverywhereLinks(wf).has(ueSlotKey(3, 0))).toBe(true);
+    wf.nodes[1].inputs[0].label = '^unet';
+    expect(resolveUseEverywhereLinks(wf).has(ueSlotKey(3, 0))).toBe(false);
+  });
+
+  it('drops a broadcast whose source is muted, so a lower priority one wins', () => {
+    nextId = 1;
+    const muted = node({ id: 1, type: 'LoaderA', mode: 2, outputs: [{ name: 'MODEL', type: 'MODEL', links: [10] }] });
+    const live = node({ id: 2, type: 'LoaderB', outputs: [{ name: 'MODEL', type: 'MODEL', links: [11] }] });
+    const high = node({ id: 3, type: 'Anything Everywhere', inputs: [{ name: 'anything', type: 'MODEL', link: 10 }], properties: { ue_properties: { version: '7.5.2', priority: 50 } } });
+    const low = node({ id: 4, type: 'Anything Everywhere', inputs: [{ name: 'anything', type: 'MODEL', link: 11 }] });
+    const consumer = node({ id: 5, type: 'Consumer', inputs: [{ name: 'model', type: 'MODEL', link: null }] });
+    const resolved = resolveUseEverywhereLinks(workflow([muted, live, high, low, consumer], [[10, 1, 0, 3, 0, 'MODEL'], [11, 2, 0, 4, 0, 'MODEL']]));
+    expect(resolved.get(ueSlotKey(5, 0))?.originId).toBe(2);
+  });
+
+  it('counts a slot with a dead bypassed source when it looks for repeated types', () => {
+    nextId = 1;
+    const live = node({ id: 1, type: 'LoaderA', outputs: [{ name: 'MODEL', type: 'MODEL', links: [10] }] });
+    const dead = node({ id: 2, type: 'Bypassed', mode: 4, inputs: [{ name: 'model', type: 'MODEL', link: null }], outputs: [{ name: 'MODEL', type: 'MODEL', links: [11] }] });
+    const ue = node({
+      id: 3,
+      type: 'Anything Everywhere',
+      inputs: [
+        { name: 'anything', label: 'model', type: 'MODEL', link: 10 },
+        { name: 'anything2', label: 'refiner', type: 'MODEL', link: 11 },
+      ],
+    });
+    const consumer = node({ id: 4, type: 'Consumer', inputs: [{ name: 'unet', type: 'MODEL', link: null }] });
+    const resolved = resolveUseEverywhereLinks(workflow([live, dead, ue, consumer], [[10, 1, 0, 3, 0, 'MODEL'], [11, 2, 0, 3, 1, 'MODEL']]));
+    expect(resolved.has(ueSlotKey(4, 0))).toBe(false);
+  });
+
+  it('restricts to every group holding the controller, nested ones included', () => {
+    const { wf } = broadcastFixture({ controllerProps: { ue_properties: { group_restricted: 1 } } });
+    wf.nodes[1].pos = [50, 50]; wf.nodes[1].size = [20, 20];
+    wf.nodes[2].pos = [300, 300]; wf.nodes[2].size = [20, 20];
+    wf.groups = [
+      { id: 1, title: 'Outer', bounding: [0, 0, 500, 500] },
+      { id: 2, title: 'Inner', bounding: [10, 10, 100, 100] },
+    ] as Workflow['groups'];
+    expect(resolveUseEverywhereLinks(wf).has(ueSlotKey(3, 0))).toBe(true);
+  });
+
+  it('matches a group regex on any group holding the receiver, not only the innermost', () => {
+    const { wf } = broadcastFixture({ controllerProps: { ue_properties: { group_regex: '^Outer$' } } });
+    wf.nodes[2].pos = [50, 50]; wf.nodes[2].size = [20, 20];
+    wf.groups = [
+      { id: 1, title: 'Outer', bounding: [0, 0, 500, 500] },
+      { id: 2, title: 'Inner', bounding: [10, 10, 100, 100] },
+    ] as Workflow['groups'];
+    expect(resolveUseEverywhereLinks(wf).has(ueSlotKey(3, 0))).toBe(true);
+  });
+
+  it('reads a pre-7.0 Anything Everywhere? regex from its widgets', () => {
+    const { wf } = broadcastFixture();
+    wf.nodes[1].type = 'Anything Everywhere?';
+    wf.nodes[1].widgets_values = ['', '^clip$', ''];
+    expect(resolveUseEverywhereLinks(wf).has(ueSlotKey(3, 0))).toBe(false);
+    wf.nodes[1].widgets_values = ['', '^model$', ''];
+    expect(resolveUseEverywhereLinks(wf).has(ueSlotKey(3, 0))).toBe(true);
+    // A 7.0+ node keeps its regexes in ue_properties; the hidden widgets are stale.
+    wf.nodes[1].properties = { ue_properties: { version: '7.5.2' } };
+    wf.nodes[1].widgets_values = ['', '^clip$', ''];
+    expect(resolveUseEverywhereLinks(wf).has(ueSlotKey(3, 0))).toBe(true);
+  });
+
+  it("feeds an unconnected output of the subgraph from the definition's own broadcast", () => {
+    const wf = {
+      ...workflow([
+        node({ id: 1, type: 'sg', outputs: [{ name: 'MODEL', type: 'MODEL', links: [30] }] }),
+        node({ id: 2, type: 'Consumer', inputs: [{ name: 'model', type: 'MODEL', link: 30 }] }),
+      ], [[30, 1, 0, 2, 0, 'MODEL']]),
+      last_link_id: 30,
+      definitions: {
+        subgraphs: [{
+          id: 'sg',
+          name: 'SG',
+          inputs: [],
+          outputs: [{ name: 'MODEL', type: 'MODEL', linkIds: [] }],
+          nodes: [
+            node({ id: 11, type: 'Source', outputs: [{ name: 'MODEL', type: 'MODEL', links: [20] }] }),
+            node({ id: 12, type: 'Anything Everywhere', inputs: [{ name: 'anything', type: 'MODEL', link: 20 }] }),
+          ],
+          links: [{ id: 20, origin_id: 11, origin_slot: 0, target_id: 12, target_slot: 0, type: 'MODEL' }],
+        }],
+      },
+    } as Workflow;
+    const sg = addUseEverywhereLinks(wf, null).definitions!.subgraphs![0];
+    expect(sg.links).toContainEqual({ id: 31, origin_id: 11, origin_slot: 0, target_id: -20, target_slot: 0, type: 'MODEL' });
+    expect(sg.outputs![0].linkIds).toEqual([31]);
+    expect(sg.nodes.find((n) => n.id === 11)!.outputs[0].links).toEqual([20, 31]);
   });
 });

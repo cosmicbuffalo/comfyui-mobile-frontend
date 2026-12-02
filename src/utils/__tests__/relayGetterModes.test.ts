@@ -8,6 +8,7 @@ function node(id: number, type: string, opts: Partial<WorkflowNode> = {}): Workf
 
 const packs = [
   { getter: 'GetNode', setter: 'SetNode' },
+  { getter: 'easy getNode', setter: 'easy setNode' },
 ];
 
 const nodeTypes = {
@@ -18,7 +19,7 @@ const nodeTypes = {
 } as unknown as NodeTypes;
 
 describe.each(packs)('$getter modes', ({ getter, setter }) => {
-  // A KJ getter can read a setter in an enclosing graph.
+  // KJ can read an enclosing graph; Easy requires its own graph.
   describe.each(['root', 'subgraph'])('%s getter', (scope) => {
     it.each([
       { mode: 0, label: 'active', resolves: true },
@@ -47,9 +48,9 @@ describe.each(packs)('$getter modes', ({ getter, setter }) => {
         groups: [], config: {}, version: 0.4,
       };
       const nested = scope === 'subgraph';
-      const producerKey = '1';
+      const producerKey = nested && getter === 'easy getNode' ? '10:1' : '1';
       const keys = new Map([
-        [1, producerKey], [2, '2'],
+        [1, producerKey], [2, nested && getter === 'easy getNode' ? '10:2' : '2'],
         [3, nested ? '10:3' : '3'], [4, nested ? '10:4' : '4'],
       ]);
 

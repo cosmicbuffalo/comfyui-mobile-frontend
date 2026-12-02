@@ -642,6 +642,21 @@ describe('bringing the second section up to the first section\'s setup', () => {
  * test something easier than reality.
  */
 const PROMOTION_NODE_TYPES = {
+  // Expansion resolves live widgets before indexing boundary values. Include
+  // the existing section widgets as well as the nodes being moved into it.
+  KSamplerAdvanced: {
+    input: { required: {
+      steps: ['INT'], start_at_step: ['INT'], end_at_step: ['INT'], noise_seed: ['INT'],
+    } },
+  },
+  WanAdvancedI2V: {
+    input: { required: {
+      width: ['INT'], height: ['INT'], length: ['INT'], structural_repulsion_boost: ['FLOAT'],
+    } },
+  },
+  VHS_VideoCombine: {
+    input: { required: { frame_rate: ['FLOAT'] } },
+  },
   CLIPTextEncode: {
     input: { required: { text: ['STRING', { multiline: true }], clip: ['CLIP'] } },
     output: ['CONDITIONING'],

@@ -4,7 +4,7 @@ import type {
   WorkflowSubgraphDefinition,
   WorkflowSubgraphLink,
 } from '@/api/types';
-import { SUBGRAPH_INPUT_NODE_ID, SUBGRAPH_OUTPUT_NODE_ID } from '@/utils/canonicalWorkflowOps';
+import { SUBGRAPH_INPUT_NODE_ID, SUBGRAPH_OUTPUT_NODE_ID, findSubgraph } from '@/utils/canonicalWorkflowOps';
 import { rebuildDefinitionLinkIds } from '@/utils/workflowValidator';
 import { normalizeSubgraphPlaceholders } from '@/utils/normalizeSubgraphPlaceholders';
 import { boundaryWidgetNames, reconcileInstanceWidgetValues } from '@/utils/instanceWidgetValues';
@@ -67,43 +67,30 @@ function orphanedSlotIndices(
 }
 
 /**
- * Remove boundary slots orphaned by a node delete or link disconnect inside a
- * subgraph, and carry every surviving instance value by name.
+ * Demote boundary slots orphaned by a node delete or link disconnect inside a
+ * subgraph, carrying every instance value by name.
  *
- * Whether a boundary slot is widget-backed is derived from its INTERIOR link
- * on both sides. When the inner node behind a promoted widget is deleted, the
- * slot survives with nothing behind it — and the two frontends then disagree
- * about it. Stock stops counting it (no interior widget, no value consumed),
- * while mobile's resolver falls back to a type check and keeps counting it, so
- * every promoted value AFTER the orphan is read one position off when the file
- * is opened in stock: silent value rotation. The two shapes cannot be told
- * apart after a save (`repairSubgraphLinkIds` rewrites the orphan's stale
- * linkIds to `[]`, identical to a truncated-serialization file that never had
- * them — the issue-#69 shape the fallback exists for), so the fix has to act
- * HERE, in the mutation epilogue, where "wired before, unwired after" is still
- * observable.
- *
- * The rule: a slot whose last interior link just went away is removed outright
- * — matching what its value semantics already became, since anything wired
- * into an orphaned slot from the parent scope feeds nothing. A slot that
- * never had an interior link is left alone; that is the legacy shape, not an
- * orphan. Values are then reconciled against the pre-mutation boundary order
- * by name, so each instance keeps its own surviving values (never a
- * neighbour's).
+ * Stock keeps the slot (the user removes it explicitly) and only demotes it:
+ * SubgraphNode's `input-disconnected` handler drops the promoted widget once
+ * no interior link feeds a widget, so the instance stops serializing a value
+ * for it and the input loses its `widget`. The values after it move up one, so
+ * this has to run in the mutation epilogue, where "wired before, unwired
+ * after" is still observable, and carry each value against the pre-mutation
+ * boundary order by name.
  *
  * `before` is the workflow as it stood when the mutation started; `after` is
  * the mutated one. Slot lists must be untouched between the two (deletes and
  * disconnects only change nodes/links), which is what keeps the index
  * comparison aligned; if they differ the sweep declines to guess.
  */
-export function pruneOrphanedBoundarySlots(
+export function demoteOrphanedBoundarySlots(
   before: Workflow,
   after: Workflow,
   nodeTypes: NodeTypes | null,
   subgraphId: string,
 ): Workflow {
-  const beforeSg = (before.definitions?.subgraphs ?? []).find((sg) => sg.id === subgraphId);
-  const afterSg = (after.definitions?.subgraphs ?? []).find((sg) => sg.id === subgraphId);
+  const beforeSg = findSubgraph(before, subgraphId);
+  const afterSg = findSubgraph(after, subgraphId);
   if (!beforeSg || !afterSg) return after;
   if (
     (beforeSg.inputs ?? []).length !== (afterSg.inputs ?? []).length
@@ -111,44 +98,24 @@ export function pruneOrphanedBoundarySlots(
   ) {
     return after;
   }
-
-  const inputOrphans = orphanedSlotIndices(beforeSg, afterSg, 'input');
-  const outputOrphans = orphanedSlotIndices(beforeSg, afterSg, 'output');
-  if (inputOrphans.length === 0 && outputOrphans.length === 0) return after;
-
-  // Highest index first, so each removal leaves the remaining indices valid.
-  let sg = afterSg;
-  for (const index of inputOrphans) {
-    sg = {
-      ...sg,
-      inputs: (sg.inputs ?? []).filter((_entry, i) => i !== index),
-      links: reindexBoundaryLinks(sg.links ?? [], 'input', index),
-    };
-  }
-  for (const index of outputOrphans) {
-    sg = {
-      ...sg,
-      outputs: (sg.outputs ?? []).filter((_entry, i) => i !== index),
-      links: reindexBoundaryLinks(sg.links ?? [], 'output', index),
-    };
-  }
-  sg = rebuildDefinitionLinkIds(sg);
+  if (orphanedSlotIndices(beforeSg, afterSg, 'input').length === 0) return after;
 
   const next = normalizeSubgraphPlaceholders({
     ...after,
     definitions: {
       ...(after.definitions ?? {}),
       subgraphs: (after.definitions?.subgraphs ?? []).map((entry) =>
-        entry.id === subgraphId ? sg : entry,
+        entry.id === subgraphId ? rebuildDefinitionLinkIds(entry) : entry,
       ),
     },
   });
 
   // By-name carry against the PRE-mutation order — the resolver is only
   // trustworthy on `before`, where the interior links still exist.
-  const previousNames = boundaryWidgetNames(beforeSg);
+  const previousNames = boundaryWidgetNames(beforeSg, nodeTypes, before);
   const currentNames = boundaryWidgetNames(
-    (next.definitions?.subgraphs ?? []).find((entry) => entry.id === subgraphId),
+    findSubgraph(next, subgraphId),
+    nodeTypes, next,
   );
   const unchanged =
     previousNames.length === currentNames.length

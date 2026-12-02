@@ -79,4 +79,28 @@ describe('useVideoDurations', () => {
     await render([{ source: 'output', path: 'a.mp4', key: 'key-a-v2' }]);
     expect(getVideoDurations).toHaveBeenCalledTimes(2);
   });
+
+  it('probes only newly visible clips as scrolling grows the grid', async () => {
+    getVideoDurations.mockResolvedValue({ 'a.mp4': 2, 'b.mp4': 3 });
+    const first = { source: 'output' as const, path: 'a.mp4', key: 'key-a' };
+    const second = { source: 'output' as const, path: 'b.mp4', key: 'key-b' };
+    await render([first]);
+    await render([first, second]);
+    expect(getVideoDurations).toHaveBeenCalledTimes(2);
+    expect(getVideoDurations).toHaveBeenNthCalledWith(2, 'output', ['b.mp4']);
+    expect(rendered()).toEqual({ 'key-a': 2, 'key-b': 3 });
+    await render([]);
+    await render([first, second]);
+    expect(getVideoDurations).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores failed probes and retries unresolved clips when the list changes', async () => {
+    const first = { source: 'output' as const, path: 'a.mp4', key: 'key-a' };
+    getVideoDurations.mockRejectedValueOnce(new Error('Probe unavailable'));
+    await render([first]);
+    expect(rendered()).toEqual({});
+    getVideoDurations.mockResolvedValue({ 'a.mp4': 2, 'b.mp4': 3 });
+    await render([first, { source: 'output', path: 'b.mp4', key: 'key-b' }]);
+    expect(rendered()).toEqual({ 'key-a': 2, 'key-b': 3 });
+  });
 });

@@ -1541,6 +1541,68 @@ describe('MediaViewer video framing', () => {
     expect(scale).toBeCloseTo(800 / (1600 * (400 / 720)), 3);
     expect(scale).toBeLessThan(1);
   });
+
+  it('shows a video at its fit size from the first paint, never full width first', async () => {
+    // Before a clip reports its dimensions there is nothing to compute a fit
+    // from, and it used to sit at full width with scale 1 until they arrived:
+    // a portrait clip showed its poster cropped to the screen width, then
+    // shrank. Record every layout the element is ever given and require that
+    // each one is a fitted one.
+    await openAt([makeVideoItem()], 0);
+    const video = document.querySelector<HTMLVideoElement>('#media-viewer-overlay video')!;
+
+    // Contained by CSS and untransformed while its dimensions are unknown.
+    expect(video.dataset.fit).toBe('pending');
+    expect(video.style.transform).toBe('');
+
+    const transforms: string[] = [];
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        const before = /transform:\s*([^;]+)/.exec(record.oldValue ?? '')?.[1];
+        if (before) transforms.push(before);
+      }
+    });
+    observer.observe(video, { attributes: true, attributeFilter: ['style'], attributeOldValue: true });
+
+    await reportPortraitVideo();
+    // A later measurement pass must not put it back at full width either.
+    await act(async () => {
+      resizeCallbacks.forEach((run) => run());
+    });
+    for (const record of observer.takeRecords()) {
+      const before = /transform:\s*([^;]+)/.exec(record.oldValue ?? '')?.[1];
+      if (before) transforms.push(before);
+    }
+    observer.disconnect();
+    transforms.push(video.style.transform);
+
+    const fit = 800 / (1600 * (400 / 720));
+    expect(video.dataset.fit).toBe('applied');
+    expect(transforms.length).toBeGreaterThan(0);
+    for (const transform of transforms) {
+      expect(Number(/scale\(([\d.]+)\)/.exec(transform)?.[1])).toBeCloseTo(fit, 3);
+    }
+  });
+
+  it('shows the next video contained until its own dimensions are in', async () => {
+    // The previous clip's fit must not be what the next one is first drawn at.
+    const first = { ...makeVideoItem('output/renders/first.mp4'), src: '/view?filename=first.mp4&subfolder=renders&type=output' };
+    const second = { ...makeVideoItem('output/renders/second.mp4'), src: '/view?filename=second.mp4&subfolder=renders&type=output' };
+
+    await openAt([first], 0);
+    const firstVideo = await reportPortraitVideo();
+    expect(firstVideo.dataset.fit).toBe('applied');
+
+    await openAt([second], 0);
+    const secondVideo = document.querySelector<HTMLVideoElement>('#media-viewer-overlay video')!;
+    expect(secondVideo).not.toBe(firstVideo);
+    expect(secondVideo.dataset.fit).toBe('pending');
+    expect(secondVideo.style.transform).toBe('');
+
+    await reportPortraitVideo();
+    expect(secondVideo.dataset.fit).toBe('applied');
+    expect(scaleOf(secondVideo)).toBeLessThan(1);
+  });
 });
 
 describe('MediaViewer pick mode', () => {

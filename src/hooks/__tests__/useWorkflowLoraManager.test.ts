@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NodeTypes, Workflow, WorkflowLink, WorkflowNode } from '@/api/types';
 import * as api from '@/api/client';
+import { buildQueuePrompt } from '@/utils/buildPromptFromWorkflow';
+import { expandWorkflowSubgraphs } from '@/utils/expandWorkflowSubgraphs';
+import { addUseEverywhereLinks } from '@/utils/useEverywhere';
+import { validateAndNormalizeWorkflow } from '@/utils/workflowValidator';
 import { createEmptyMobileLayout } from '@/utils/mobileLayout';
 import { useWorkflowStore } from '../useWorkflow';
 import { useLoraManagerStore } from '../useLoraManager';
@@ -47,11 +51,12 @@ const nodeTypes: NodeTypes = {
     input: {
       required: {
         text: ['STRING'],
+        loras: ['LORAS'],
       },
       optional: {},
     },
     input_order: {
-      required: ['text'],
+      required: ['text', 'loras'],
       optional: [],
     },
     output: ['MODEL'],
@@ -264,6 +269,32 @@ describe('useWorkflow lora manager actions', () => {
     expect(nextLoaderValues[2]).toEqual([
       { name: 'new', strength: 0.7, clipStrength: 0.7, active: true },
     ]);
+  });
+
+  it('keeps displayed text in sync with the queued text for a LoRA name containing >', async () => {
+    const text = 'portrait <lora:style>detail:1>';
+    const loras = [{ name: 'style>detail', strength: 0.65, active: true }];
+    const loader = makeNode(1, 'Lora Loader (LoraManager)', {
+      widgets_values: [text, [{ ...loras[0], strength: 1 }]],
+    });
+    useWorkflowStore.setState({ workflow: makeWorkflow([loader], []), nodeTypes });
+
+    const validated = validateAndNormalizeWorkflow(makeWorkflow([
+      { ...loader, widgets_values: [text, loras] },
+    ], []));
+    const { workflow: expanded, promptKeyMap } = expandWorkflowSubgraphs(addUseEverywhereLinks(validated, nodeTypes), nodeTypes);
+    const prompt = await buildQueuePrompt(expanded, promptKeyMap, nodeTypes);
+    expect(prompt['1'].inputs.text).toBe('portrait <lora:style>detail:0.65>');
+
+    useLoraManagerStore.getState().applyWidgetUpdate({
+      node_id: 1,
+      graph_id: 'root',
+      widget_name: 'loras',
+      value: loras,
+    });
+
+    const updatedLoader = useWorkflowStore.getState().workflow?.nodes[0];
+    expect(updatedLoader?.widgets_values).toEqual([prompt['1'].inputs.text, loras]);
   });
 
   it('applyWidgetUpdate(text) on subgraph node syncs using origin node id', () => {

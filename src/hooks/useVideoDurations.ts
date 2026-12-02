@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { getVideoDurations, type AssetSource } from '@/api/client';
 
 export interface VideoDurationRequest {
@@ -14,6 +14,10 @@ export interface VideoDurationRequest {
   key: string;
 }
 
+function requestIdentity(request: VideoDurationRequest): string {
+  return `${request.source}\0${request.path}\0${request.key}`;
+}
+
 /**
  * Durations for a set of videos, probed server-side and batched per source.
  *
@@ -25,10 +29,11 @@ export function useVideoDurations(
   requests: VideoDurationRequest[],
 ): Record<string, number> {
   const [durations, setDurations] = useState<Record<string, number>>({});
+  const resolved = useRef(new Set<string>());
   // Requests are rebuilt on every render; drive the effect off their content so
   // unrelated card state doesn't refetch what's already resolved.
   const requestKey = requests
-    .map((request) => `${request.source}\0${request.path}\0${request.key}`)
+    .map(requestIdentity)
     .join('\n');
 
   useEffect(() => {
@@ -37,6 +42,9 @@ export function useVideoDurations(
 
     const bySource = new Map<AssetSource, VideoDurationRequest[]>();
     for (const request of requests) {
+      // Growing the rendered grid should probe only newly visible videos.
+      // Include content identity so replacing a file still probes it again.
+      if (resolved.current.has(requestIdentity(request))) continue;
       const existing = bySource.get(request.source);
       if (existing) existing.push(request);
       else bySource.set(request.source, [request]);
@@ -55,11 +63,15 @@ export function useVideoDurations(
           const seconds = probed[request.path];
           if (typeof seconds === 'number' && seconds > 0) {
             updates[request.key] = seconds;
+            resolved.current.add(requestIdentity(request));
           }
         }
       }
       if (Object.keys(updates).length === 0) return;
       setDurations((current) => ({ ...current, ...updates }));
+    }).catch(() => {
+      // A failed probe leaves the badge absent and can retry when the list
+      // changes. Metadata failure must not produce an unhandled rejection.
     });
 
     return () => {

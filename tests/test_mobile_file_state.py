@@ -657,7 +657,7 @@ def test_remove_path_drops_all_three_states_at_once(tmp_path: Path):
     remove_path(str(cache), "output", "folder")
 
     result = get_all(str(cache), "output", str(output))
-    assert result == {"favorite": [], "reject": [], "hidden": []}
+    assert result == {"favorite": [], "reject": [], "hidden": [], "unhidden": []}
 
 
 def test_identity_aware_delete_preserves_state_for_moved_original(tmp_path: Path):
@@ -1070,6 +1070,7 @@ def test_rejecting_legacy_favorite_before_hydration_clears_same_content(tmp_path
         "favorite": [],
         "reject": ["image.png"],
         "hidden": [],
+        "unhidden": [],
     }
 
 
@@ -1360,7 +1361,7 @@ def test_hidden_listing_view_reads_the_state_file_once(listing_tree, monkeypatch
     real_load = mobile_file_state._load
     monkeypatch.setattr(
         mobile_file_state, "_load",
-        lambda path: (loads.append(path), real_load(path))[1],
+        lambda path, **kwargs: (loads.append(path), real_load(path, **kwargs))[1],
     )
 
     mobile_file_state.get_hidden_listing_view(str(cache), "output", str(output))

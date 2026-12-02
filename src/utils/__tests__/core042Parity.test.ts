@@ -21,9 +21,12 @@ const prompt = (n: WorkflowNode) => buildWorkflowPromptInputs(workflow([n]), typ
 afterEach(() => vi.unstubAllGlobals());
 
 describe('real 0.42 input schemas', () => {
-  it('creates one typed reference socket without allocating 100 or saving a controller', () => {
+  it('creates min + 1 typed reference sockets without allocating 100 or saving a controller', () => {
     const n = node('ReferenceMultiLatent');
-    expect(n.inputs.filter(i => i.name.startsWith('images'))).toEqual([{ name: 'images.image0', type: 'IMAGE', link: null }]);
+    expect(n.inputs.filter(i => i.name.startsWith('images'))).toEqual([
+      { name: 'images.image0', type: 'IMAGE', link: null },
+      { name: 'images.image1', type: 'IMAGE', link: null },
+    ]);
     expect(n.widgets_values).toEqual(['keep resolution']);
     expect(getWidgetDefinitions(types, n)).toEqual([]);
     expect(prompt(n)).toEqual({ resolution: 'keep resolution' });
@@ -62,6 +65,14 @@ describe('real 0.42 input schemas', () => {
     expect(prompt(resized.node)).toMatchObject({ resolution: 'resize', 'resolution.megapixels': 1 });
     expect(resized.node.inputs.find(i => i.name === 'images.image0')?.link).toBe(8);
     expect(resized.removedLinkIds).toEqual([]);
+  });
+  it('starts a fresh group with min + 1 sockets, capped by the template, like applyAutogrow', () => {
+    const input = { required: { value: ['IMAGE', {}] } };
+    const fresh = (template: Record<string, unknown>) => autogrowInputs({ template: { input, ...template } }, 'group').map(i => i.name);
+    expect(fresh({ prefix: 'v', min: 0, max: 10 })).toEqual(['v0']);
+    expect(fresh({ prefix: 'v', min: 2, max: 10 })).toEqual(['v0', 'v1', 'v2']);
+    expect(fresh({ prefix: 'v', min: 2, max: 2 })).toEqual(['v0', 'v1']);
+    expect(fresh({ names: ['a', 'b'], min: 1 })).toEqual(['a', 'b']);
   });
   it('supports named templates, limits and socket-only primitive types', () => {
     const options = { template: { names: ['a', 'b'], min: 0, input: { required: { value: ['STRING', { default: 'unused' }] } } } };

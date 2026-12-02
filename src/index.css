@@ -180,7 +180,7 @@ textarea {
   padding-right: 4rem;
 }
 .rs-compact-trailing.rs-no-pin .rs__value-container {
-  padding-right: 2.25rem;
+  padding-right: 2.5rem;
 }
 .note-display {
   background-color: #0b1320;
@@ -191,6 +191,10 @@ textarea {
 /* Rendered MarkdownNote bodies (raw markdown still shows while editing). */
 .note-markdown {
   line-height: 1.5;
+  /* Long words, URLs and code lines wrap instead of widening the card (or its grid column). */
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .note-markdown .md-content > *:first-child {
   margin-top: 0;
@@ -231,7 +235,6 @@ textarea {
   padding: 0.05rem 0.3rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.875em;
-  word-break: break-word;
 }
 .note-markdown .md-code-block {
   margin: 0.5rem 0;
@@ -239,11 +242,10 @@ textarea {
   background-color: #111c2e;
   border: 1px solid #1f2a3c;
   border-radius: 0.5rem;
-  overflow-x: auto;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.875rem;
   line-height: 1.45;
-  white-space: pre;
+  white-space: pre-wrap;
 }
 .note-markdown .md-image {
   max-width: 100%;
@@ -348,6 +350,40 @@ input, textarea, select {
   animation: highlight-pulse 0.6s ease-in-out 2;
 }
 
+/* Held arrival (a connection jump): the same two pulses, ending on a steady
+   ring instead of fading out, so the card stays marked for as long as the
+   connection button's ring does. `holdConnectionHighlight` removes both
+   classes together. */
+@keyframes highlight-hold-pulse {
+  0% {
+    box-shadow:
+      inset 0 0 0 0 rgba(59, 130, 246, 0),
+      inset 0 0 0 0 rgba(59, 130, 246, 0);
+  }
+  25%, 75% {
+    box-shadow:
+      inset 0 0 0 3px rgba(59, 130, 246, 0.95),
+      inset 0 0 14px 2px rgba(59, 130, 246, 0.45);
+  }
+  50% {
+    box-shadow:
+      inset 0 0 0 0 rgba(59, 130, 246, 0),
+      inset 0 0 0 0 rgba(59, 130, 246, 0);
+  }
+  100% {
+    box-shadow:
+      inset 0 0 0 3px rgba(59, 130, 246, 0.7),
+      inset 0 0 0 0 rgba(59, 130, 246, 0);
+  }
+}
+
+.highlight-pulse.highlight-hold::after {
+  box-shadow:
+    inset 0 0 0 3px rgba(59, 130, 246, 0.7),
+    inset 0 0 0 0 rgba(59, 130, 246, 0);
+  animation: highlight-hold-pulse 1.2s ease-in-out 1;
+}
+
 /* Widget-row arrival: no generic card rectangle here. The cue is a cyan ring
    around the control's input — the same place a promoted widget wears its pink
    ring — with the slot name in the label tinted cyan in unison. Same inset
@@ -449,15 +485,22 @@ input, textarea, select {
    clears the surrounding `overflow-hidden` clip boundary instead of being cut
    on the outer edge (which read as off-center). */
 @keyframes connection-highlight-pulse {
-  0%, 100% {
+  0% {
     box-shadow: 0 0 0 0 rgba(59, 130, 246, 0);
   }
   50% {
     box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.85);
   }
+  100% {
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.7);
+  }
 }
 
+/* Two pulses, then the ring holds steady (the resting box-shadow below, which
+   the last keyframe matches) until `holdConnectionHighlight` takes the class
+   off: after 5s, on any tap, or once the button scrolls out of view. */
 .connection-highlight-pulse {
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.7);
   animation: connection-highlight-pulse 0.6s ease-in-out 2;
 }
 
@@ -752,4 +795,100 @@ html {
   outline: 2px solid rgb(34 211 238 / 0.9);
   outline-offset: 3px;
   border-radius: 9999px;
+}
+
+/* Packs size their fields for a mouse; inside a hosted panel single-line
+   fields the pack gave no height get the app's 44px touch height. It is a
+   height, not a min-height, and :where() adds no specificity, so a pack's own
+   height wins: a card of fixed-height rows keeps its rows. */
+:where([data-panel-widget]) :where(select, input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="hidden"], [type="button"], [type="submit"], [type="file"])) {
+  height: 44px;
+}
+
+/* A pack's text field in a hosted panel has no padding of its own once the
+   app's reset has zeroed the browser's, so its text sat against the field's
+   edge. One attribute's worth of specificity: more than the reset, and no more
+   than a pack's own class rule, which comes later and so still wins. Only a
+   pack's own element (a slot with a widget id), not the rows the app draws. */
+[data-widget-id]:where([data-panel-widget]) :where(textarea) {
+  padding: 8px 10px;
+}
+[data-widget-id]:where([data-panel-widget]) :where(input:not([type]), input[type="text"], input[type="search"], input[type="number"], input[type="url"], input[type="email"], input[type="password"]) {
+  padding-left: 10px;
+  padding-right: 10px;
+}
+
+/* LiteGraph's own dialogs, as packs create them (canvas.prompt, a path box):
+   stock styles them through the editor's stylesheet, which the host does not
+   load. They are appended to <body>, so they are a fixed, centred overlay
+   above the app, with the same look as stock's and 44px touch targets. */
+body > .graphdialog {
+  position: fixed;
+  inset: 0;
+  /* Packs place the dialog at the tap (style.left/top); on a phone it stays centred. */
+  left: 0 !important;
+  top: 0 !important;
+  margin: auto;
+  width: min(92vw, 420px);
+  height: fit-content;
+  max-height: 90dvh;
+  overflow: auto;
+  z-index: 10000;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 20px;
+  background: #060a16;
+  color: #fff;
+  font-size: 16px;
+  box-shadow: 0 10px 30px rgb(0 0 0 / 0.5);
+}
+body > .graphdialog.litesearchbox {
+  display: block;
+}
+body > .graphdialog .name {
+  display: inline-block;
+  min-width: 60px;
+  color: #94a3b8;
+  font-size: 14px;
+}
+body > .graphdialog :is(input, textarea, select) {
+  min-height: 44px;
+  min-width: 60px;
+  margin: 3px;
+  padding: 0 10px;
+  border: 2px solid #334155;
+  border-radius: 12px;
+  background: #0b1220;
+  color: #fff;
+  outline: none;
+}
+body > .graphdialog input.value {
+  flex: 1 1 8rem;
+  max-width: 100%;
+}
+body > .graphdialog button {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 20px;
+  background: #999;
+  cursor: pointer;
+}
+body > .graphdialog .helper {
+  flex-basis: 100%;
+  max-height: 200px;
+  overflow: auto;
+}
+body > .graphdialog .helper > * {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  padding-left: 0.2em;
+  background: #0b1220;
+  color: #fff;
+  cursor: pointer;
 }

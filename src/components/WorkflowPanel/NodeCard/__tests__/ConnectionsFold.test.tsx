@@ -14,8 +14,12 @@ vi.mock('@/components/WorkflowPanel/NodeCard/Connections/ConnectionButton', () =
 
 vi.mock('@/hooks/useWorkflow', () => ({
   useWorkflowStore: (
-    selector: (state: { connectionButtonsVisible: boolean; nodeTypes: null }) => unknown,
-  ) => selector({ connectionButtonsVisible, nodeTypes: null }),
+    selector: (state: {
+      connectionButtonsVisible: boolean;
+      nodeTypes: null;
+      collapsedItems: Record<string, boolean>;
+    }) => unknown,
+  ) => selector({ connectionButtonsVisible, nodeTypes: null, collapsedItems: {} }),
 }));
 
 describe('NodeCardConnections folding', () => {

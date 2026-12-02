@@ -78,7 +78,7 @@ const MODEL_EXTENSIONS = [
   ".bin", ".sft", ".gguf", ".pkl",
 ];
 
-export function isModelFileName(value: string): boolean {
+function isModelFileName(value: string): boolean {
   const lower = value.toLowerCase();
   return MODEL_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }

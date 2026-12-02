@@ -8,6 +8,7 @@ contract in before any further changes ship.
 import json
 from pathlib import Path
 
+import folder_paths
 import pytest
 
 import mobile_app_push as m
@@ -16,7 +17,7 @@ import mobile_app_push as m
 @pytest.fixture(autouse=True)
 def _isolate(tmp_path: Path, monkeypatch):
     """Give each test its own user dir and a freshly emptied target cache."""
-    monkeypatch.setattr(m.folder_paths, "get_user_directory", lambda: str(tmp_path))
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path))
     # Every existing test relays through relay.example; allowlist it so these
     # stay about persistence/dedupe rather than about the allowlist itself.
     monkeypatch.setenv("COMFYUI_MOBILE_APP_PUSH_RELAYS", "https://relay.example")

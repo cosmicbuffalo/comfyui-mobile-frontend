@@ -1,3 +1,7 @@
+import { applyNodeSlotEdit } from '@/utils/nodeSlotEdit';
+import { replaceNodesOfType } from '@/utils/nodeReplacement';
+import { noteNodeAdded } from '@/domHost/bridge';
+import { widgetOrderPending } from '@/domHost/orderPending';
 import {
   type GroupParentRef,
   type ItemRef,
@@ -14,6 +18,7 @@ import type {
   WorkflowNode,
   WorkflowSubgraphLink,
 } from "@/api/types";
+import { withBranchConnectionEdits } from '@/utils/branchNode';
 import {
   annotateWorkflowWithHierarchicalKeys,
     buildSubgraphParentMap,
@@ -31,6 +36,7 @@ import {
               reconcilePointerRegistry,
   resolveContainerIdentityFromHierarchicalKey,
   resolveNodeIdentityFromHierarchicalKey,
+  type HierarchicalKey,
 } from "@/utils/workflowHierarchy";
 import {
   buildLayoutForWorkflow,
@@ -40,10 +46,14 @@ import {
 } from "./layoutOps";
 import { findScopeTrailForSubgraph } from "@/utils/subgraphInstanceNavigation";
 import { flashJumpTarget, revealJumpTarget } from "@/utils/workflowJumpDom";
-import { retryReveal } from "@/utils/retryReveal";
+import { scrollToJumpTarget } from "@/utils/jumpScroll";
+import { cardBodyKey } from "@/utils/cardBodies";
+import { holdConnectionHighlight } from "@/utils/connectionFlash";
 import { groupKeyScopeId } from "@/utils/workflowJumpTargets";
 import { dissolveSubgraph } from "@/utils/dissolveSubgraph";
 import { findConnectedNode } from "@/utils/nodeOrdering";
+import { resizeKjDynamicInputs } from "@/utils/kjDynamicInputs";
+import { followRgthreeModeChanges, rgthreeSubgraphInteriorModes, setRgthreeModes } from "@/utils/rgthreeModes";
 import {
             getActiveNodeInputDefinitions,
   rebuildDynamicComboNode,
@@ -55,23 +65,147 @@ import {
       getLinkTargetId,
   getLinkTargetSlot,
         } from "@/utils/canonicalWorkflowOps";
-import { getSetGetName, isGetNode, isSetNode } from "@/utils/setGetNodes";
+import { relayFamiliesMatch, getSetGetName, isGetNode, isSetNode } from "@/utils/setGetNodes";
 import { resolveWorkflowColor, themeColors } from "@/theme/colors";
 import { stripNodeWidgetIndexMap } from "./helpers";
 import { t } from "@/i18n";
 import { usePinnedWidgetStore } from "@/hooks/usePinnedWidget";
-import { useGenerationSettingsStore } from '@/hooks/useGenerationSettings';
 import { useParameterSectionFoldsStore } from "@/hooks/useParameterSectionFolds";
+import { useConnectionSectionFoldsStore } from "@/hooks/useConnectionSectionFolds";
+import { useConnectionOverflowStore } from "@/hooks/useConnectionOverflow";
+import { parseConnectionButtonDomId } from "@/utils/connectionFlash";
 import {
   useWorkflowErrorsStore,
 } from "@/hooks/useWorkflowErrors";
-import { userScrolledSince } from "@/utils/scrollInterrupt";
-import { pruneOrphanedBoundarySlots } from "@/utils/pruneOrphanedBoundarySlots";
+import { demoteOrphanedBoundarySlots } from "@/utils/pruneOrphanedBoundarySlots";
+import { applyPrimitiveToGraph } from "@/utils/primitiveWriteThrough";
 import type { WorkflowGet, WorkflowSet, WorkflowState } from "./state";
 import {
   buildPowerPuterOutputSlots,
   toPowerPuterOutputsValue,
 } from '@/utils/powerPuter';
+
+// The workflow with every node in a container set to `mode`, or null when
+// nothing changed. Shared by the bypass toggle and the rgthree Fast
+// Groups cards, which need mode 2 (mute) as well as 4 and must switch
+// several groups in one step for their toggle restriction.
+function withContainerMode(
+  workflow: Workflow,
+  pointerByHierarchicalKey: WorkflowState["pointerByHierarchicalKey"],
+  itemKey: HierarchicalKey,
+  mode: number,
+  // rgthree Fast Groups set modes through changeModeOfNodes, which also
+  // writes every node inside a contained subgraph's definition.
+  intoSubgraphs = false,
+): Workflow | null {
+  const resolved = resolveContainerIdentityFromHierarchicalKey(
+    workflow,
+    itemKey,
+    pointerByHierarchicalKey,
+  );
+  if (!resolved) return null;
+  if (resolved.type === "group") {
+    // Only nodes living in the group's own scope get a new mode. A
+    // contained subgraph is bypassed through its placeholder — expansion
+    // pushes that mode onto the inner nodes at queue time — so writing
+    // mode into the definition would drag every other instance of a
+    // shared subgraph along with it.
+    const containerScopeId = resolved.subgraphId ?? null;
+    const targetNodes = collectBypassGroupTargetNodes(
+      workflow,
+      resolved.groupId,
+      resolved.subgraphId,
+      { includeDescendantGroups: true },
+    ).filter((target) => (target.subgraphId ?? null) === containerScopeId);
+    if (targetNodes.length === 0) return null;
+    if (intoSubgraphs) {
+      targetNodes.push(...rgthreeSubgraphInteriorModes(workflow, containerScopeId, targetNodes.map((target) => ({ nodeId: target.nodeId, mode }))));
+    }
+    const rootTargetIds = new Set<number>(
+      targetNodes
+        .filter((target) => target.subgraphId == null)
+        .map((target) => target.nodeId),
+    );
+    const subgraphTargetsById = new Map<string, Set<number>>();
+    for (const target of targetNodes) {
+      if (target.subgraphId == null) continue;
+      const targetSet = subgraphTargetsById.get(target.subgraphId) ?? new Set<number>();
+      targetSet.add(target.nodeId);
+      subgraphTargetsById.set(target.subgraphId, targetSet);
+    }
+    const nextRootNodes = (workflow.nodes ?? []).map((node) =>
+      rootTargetIds.has(node.id) ? { ...node, mode } : node,
+    );
+    const rootChanged = nextRootNodes.some(
+      (node, index) => node !== (workflow.nodes ?? [])[index],
+    );
+
+    const subgraphs = workflow.definitions?.subgraphs ?? [];
+    const nextSubgraphs = subgraphs.map((sg) => {
+      const targetIds = subgraphTargetsById.get(sg.id);
+      if (!targetIds || targetIds.size === 0) return sg;
+      const nextNodes = (sg.nodes ?? []).map((node) =>
+        targetIds.has(node.id) ? { ...node, mode } : node,
+      );
+      const changed = nextNodes.some((n, i) => n !== (sg.nodes ?? [])[i]);
+      return changed ? { ...sg, nodes: nextNodes } : sg;
+    });
+    const subgraphsChanged = nextSubgraphs.some((sg, i) => sg !== subgraphs[i]);
+    if (!rootChanged && !subgraphsChanged) return null;
+    return {
+      ...workflow,
+      ...(rootChanged ? { nodes: nextRootNodes } : {}),
+      ...(subgraphsChanged
+        ? {
+            definitions: {
+              ...(workflow.definitions ?? {}),
+              subgraphs: nextSubgraphs,
+            },
+          }
+        : {}),
+    };
+  }
+  if (resolved.type !== "subgraph") return null;
+  const targetNodes = collectBypassSubgraphTargetNodes(
+    workflow,
+    resolved.subgraphId,
+  );
+  if (targetNodes.length === 0) return null;
+  const targetIdsBySubgraph = new Map<string, Set<number>>();
+  for (const target of targetNodes) {
+    if (!target.subgraphId) continue;
+    const targetSet = targetIdsBySubgraph.get(target.subgraphId) ?? new Set<number>();
+    targetSet.add(target.nodeId);
+    targetIdsBySubgraph.set(target.subgraphId, targetSet);
+  }
+  // In canonical model, subgraph inner nodes are in definitions.subgraphs[i].nodes
+  const subgraphs = workflow.definitions?.subgraphs ?? [];
+  const nextSubgraphs = subgraphs.map((sg) => {
+    const targetIds = targetIdsBySubgraph.get(sg.id);
+    if (!targetIds || targetIds.size === 0) return sg;
+    const nextNodes = (sg.nodes ?? []).map((node) =>
+      targetIds.has(node.id) ? { ...node, mode } : node
+    );
+    const changed = nextNodes.some((n, i) => n !== (sg.nodes ?? [])[i]);
+    return changed ? { ...sg, nodes: nextNodes } : sg;
+  });
+  const subgraphsChanged = nextSubgraphs.some((sg, i) => sg !== subgraphs[i]);
+  if (!subgraphsChanged) return null;
+  // Also bypass/unbypass the placeholder node in workflow.nodes
+  const nextNodes = workflow.nodes.map((node) =>
+    node.type === resolved.subgraphId ? { ...node, mode } : node
+  );
+  const nodesChanged = nextNodes.some((n, i) => n !== workflow.nodes[i]);
+
+  return {
+    ...workflow,
+    ...(nodesChanged ? { nodes: nextNodes } : {}),
+    definitions: {
+      ...(workflow.definitions ?? {}),
+      subgraphs: nextSubgraphs,
+    },
+  };
+}
 
 /**
  * Node / container / visibility control actions for the useWorkflow store:
@@ -80,33 +214,9 @@ import {
  * Extracted verbatim from the useWorkflow store body (mirrors
  * `./metadataNormalization`); the bodies are unchanged, only the scope moves.
  */
-export function createNodeControlActions(set: WorkflowSet, get: WorkflowGet) {
+export function createNodeControlActions(rawSet: WorkflowSet, get: WorkflowGet) {
+  const set = withBranchConnectionEdits(rawSet);
 
-      const cycleConnectionHighlight: WorkflowState["cycleConnectionHighlight"] =
-        (itemKey) => {
-          set((state) => {
-            const canonicalHierarchicalKey =
-              state.itemKeyByPointer[itemKey] ?? itemKey;
-            const current =
-              state.connectionHighlightModes[canonicalHierarchicalKey] ?? "off";
-            const next =
-              current === "off"
-                ? "inputs"
-                : current === "inputs"
-                  ? "outputs"
-                  : current === "outputs"
-                    ? "both"
-                    : "off";
-            if (next === "off") {
-              const nextModes = { ...state.connectionHighlightModes };
-              delete nextModes[canonicalHierarchicalKey];
-              return { connectionHighlightModes: nextModes };
-            }
-            return {
-              connectionHighlightModes: { [canonicalHierarchicalKey]: next },
-            };
-          });
-        };
       const setConnectionHighlightMode: WorkflowState["setConnectionHighlightMode"] =
         (itemKey, mode) => {
           set((state) => {
@@ -343,7 +453,7 @@ export function createNodeControlActions(set: WorkflowSet, get: WorkflowGet) {
         if (!workflow) return;
         const scope = resolveScopeForHierarchicalKey(workflow, itemKey);
         const node = resolveNodeByHierarchicalKey(scope.nodes, itemKey);
-        if (!node) return;
+        if (!node || (nodeTypes && widgetOrderPending(workflow, nodeTypes, node, itemKey))) return;
 
         // Resolve nested DynamicCombo children by their fully-qualified name.
         // Bare-name lookup is intentionally limited to top-level inputs so two
@@ -359,7 +469,7 @@ export function createNodeControlActions(set: WorkflowSet, get: WorkflowGet) {
           ? typeDef.input?.required?.[widgetName] ?? typeDef.input?.optional?.[widgetName]
           : undefined);
         const resolvedInputName = activeInput?.qualifiedName ?? widgetName;
-        const rebuilt = inputDef && typeDef && resolvedInputName
+        const rebuilt = (inputDef && typeDef && resolvedInputName
           ? rebuildDynamicComboNode(
               node,
               typeDef,
@@ -368,7 +478,14 @@ export function createNodeControlActions(set: WorkflowSet, get: WorkflowGet) {
               widgetIndex,
               value,
             )
-          : null;
+          : null) ?? (typeDef && resolvedInputName
+          ? resizeKjDynamicInputs(
+              updateNodeWidgetValues(node, widgetIndex, value, widgetName, { workflow, nodeTypes }),
+              typeDef,
+              resolvedInputName,
+              value,
+            )
+          : null);
 
         let nextLinks: Array<WorkflowLink | WorkflowSubgraphLink> = scope.links;
         let nextNodes: WorkflowNode[];
@@ -407,7 +524,7 @@ export function createNodeControlActions(set: WorkflowSet, get: WorkflowGet) {
         } else {
           nextNodes = scope.nodes.map((candidate) =>
             candidate.id === node.id
-              ? updateNodeWidgetValues(candidate, widgetIndex, value, widgetName)
+              ? updateNodeWidgetValues(candidate, widgetIndex, value, widgetName, { workflow, nodeTypes })
               : candidate,
           );
         }
@@ -428,7 +545,9 @@ export function createNodeControlActions(set: WorkflowSet, get: WorkflowGet) {
           // unambiguous at root scope, so inner rebuilds leave the maps alone.
           nextWorkflow = stripNodeWidgetIndexMap(nextWorkflow, node.id);
         }
-        set({ workflow: nextWorkflow });
+        // Stock's value-widget callback runs PrimitiveNode.applyToGraph.
+        if (widgetIndex === 0) nextWorkflow = applyPrimitiveToGraph(nextWorkflow, scope.subgraphId, node.id, nodeTypes);
+        set({ workflow: followRgthreeModeChanges(workflow, nextWorkflow) });
         useWorkflowErrorsStore.getState().clearNodeError(node.id, node.itemKey);
         if (rebuilt && typeDef && scope.subgraphId == null) {
           // A branch switch renumbers the slots after the combo, so any pin on
@@ -463,7 +582,7 @@ export function createNodeControlActions(set: WorkflowSet, get: WorkflowGet) {
         const syncGets = isSetNode(target) && Boolean(oldName);
         const nextNodes = scope.nodes.map((n) => {
           if (n.id === target.id) return updateNodeWidgetValues(n, 0, trimmed, "value");
-          if (syncGets && isGetNode(n) && getSetGetName(n) === oldName) {
+          if (syncGets && isGetNode(n) && relayFamiliesMatch(target, n) && getSetGetName(n) === oldName) {
             return updateNodeWidgetValues(n, 0, trimmed, "value");
           }
           return n;
@@ -474,17 +593,75 @@ export function createNodeControlActions(set: WorkflowSet, get: WorkflowGet) {
         itemKey,
         updates,
       ) => {
+        const { workflow, nodeTypes } = get();
+        if (!workflow) return;
+        const scope = resolveScopeForHierarchicalKey(workflow, itemKey);
+        const node = resolveNodeByHierarchicalKey(scope.nodes, itemKey);
+        if (!node || (nodeTypes && widgetOrderPending(workflow, nodeTypes, node, itemKey))) return;
+        const nextNodes = scope.nodes.map((n) =>
+          n.id === node.id ? updateNodeWidgetsValues(n, updates) : n,
+        );
+        const patched = scope.applyPatch(workflow, { nodes: nextNodes });
+        const nextWorkflow = 0 in updates
+          ? applyPrimitiveToGraph(patched, scope.subgraphId, node.id, get().nodeTypes)
+          : patched;
+        set({ workflow: followRgthreeModeChanges(workflow, nextWorkflow) });
+        useWorkflowErrorsStore.getState().clearNodeError(node.id, node.itemKey);
+      };
+      // One undo step for a node control's edit: its widget values plus the
+      // node.properties it removes or writes.
+      const applyNodeEdit: WorkflowState["applyNodeEdit"] = (
+        itemKey,
+        widgetUpdates,
+        removeProperties = [],
+        setProperties = {},
+        serializedWidgets,
+      ) => {
+        if (!serializedWidgets && Object.keys(widgetUpdates).length === 0 && removeProperties.length === 0 && Object.keys(setProperties).length === 0) return;
+        const { workflow, nodeTypes } = get();
+        if (!workflow) return;
+        const scope = resolveScopeForHierarchicalKey(workflow, itemKey);
+        const node = resolveNodeByHierarchicalKey(scope.nodes, itemKey);
+        if (!node || (nodeTypes && widgetOrderPending(workflow, nodeTypes, node, itemKey))) return;
+        const nextNodes = scope.nodes.map((n) => {
+          if (n.id !== node.id) return n;
+          const updated = serializedWidgets ? { ...n, widgets_values: serializedWidgets } : updateNodeWidgetsValues(n, widgetUpdates);
+          if (!removeProperties.some((key) => key in (n.properties ?? {})) && Object.keys(setProperties).length === 0) return updated;
+          const properties = { ...(n.properties ?? {}), ...setProperties };
+          for (const key of removeProperties) delete properties[key];
+          return { ...updated, properties };
+        });
+        const patch = { nodes: nextNodes };
+        set({ workflow: followRgthreeModeChanges(workflow, scope.applyPatch(workflow, patch)) });
+        useWorkflowErrorsStore.getState().clearNodeError(node.id, node.itemKey);
+      };
+      /**
+       * Slot changes a desktop extension made through its panel (addInput,
+       * removeOutput, ...): the node's new slot lists, with links carried to
+       * the slots' new indices and dropped with removed slots.
+       */
+      const editNodeSlots: WorkflowState["editNodeSlots"] = (itemKey, inputs, outputs, disconnect = []) => {
+        if (!inputs && !outputs && !disconnect.length) return;
         const { workflow } = get();
         if (!workflow) return;
         const scope = resolveScopeForHierarchicalKey(workflow, itemKey);
         const node = resolveNodeByHierarchicalKey(scope.nodes, itemKey);
         if (!node) return;
-        const nextNodes = scope.nodes.map((n) =>
-          n.id === node.id ? updateNodeWidgetsValues(n, updates) : n,
-        );
-        const nextWorkflow = scope.applyPatch(workflow, { nodes: nextNodes });
-        set({ workflow: nextWorkflow });
-        useWorkflowErrorsStore.getState().clearNodeError(node.id, node.itemKey);
+        set({ workflow: applyNodeSlotEdit(workflow, scope, node.id, inputs, outputs, disconnect) });
+      };
+      /**
+       * Stock's Replace on a swap group: every node of a missing type swapped
+       * for the server's registered replacement. Returns how many were
+       * replaced and how many could not be.
+       */
+      const replaceMissingNodeType: WorkflowState["replaceMissingNodeType"] = (oldType, replacement) => {
+        const { workflow, nodeTypes } = get();
+        if (!workflow || !nodeTypes) return { replaced: 0, failed: 0 };
+        const result = replaceNodesOfType(workflow, oldType, replacement, nodeTypes);
+        // A desktop extension builds a replacement as it builds a node the app added.
+        for (const { node, subgraphId } of result.added) noteNodeAdded(makeLocationPointer({ type: 'node', nodeId: node.id, subgraphId }), node);
+        if (result.replaced) set({ workflow: result.workflow });
+        return { replaced: result.replaced, failed: result.failed };
       };
       /**
        * Rewrite a Power Puter's output list.
@@ -688,7 +865,7 @@ export function createNodeControlActions(set: WorkflowSet, get: WorkflowGet) {
           return { ...n, mode: newMode };
         });
         const nextWorkflow = scope.applyPatch(workflow, { nodes: nextNodes });
-        set({ workflow: nextWorkflow });
+        set({ workflow: followRgthreeModeChanges(workflow, nextWorkflow) });
 
         // A bypassed node is excluded from the queued prompt, so it can never be
         // the cause of a real error — clear any stale validation error it carries
@@ -718,6 +895,9 @@ export function createNodeControlActions(set: WorkflowSet, get: WorkflowGet) {
           }
         }
       };
+      /** The key a card's body is built under (utils/cardBodies), for a jump aimed at it. */
+      const bodyKeyOf = (itemKey: string) =>
+        cardBodyKey(get().workflowLoadedAt, get().itemKeyByPointer[itemKey] ?? itemKey);
       const scrollToNode: WorkflowState["scrollToNode"] = (
         itemKey,
         label,
@@ -762,219 +942,89 @@ export function createNodeControlActions(set: WorkflowSet, get: WorkflowGet) {
         // picker) scrolled to a card that never appeared.
         get().revealNodeWithParents(itemKey);
         get().setItemCollapsed(itemKey, false);
-        // If the user starts manually scrolling/dragging after this reveal kicks
-        // off, abort: don't keep retrying to find the node or re-correcting the
-        // alignment, which would fight them and yank the viewport back.
-        const startedAt = Date.now();
-        const attemptScroll = (
-          attemptsLeft: number,
-          delayedAttemptsLeft: number,
-        ) => {
-          if (userScrolledSince(startedAt)) return;
-          const anchor =
-            document.getElementById(`node-anchor-${nodeId}`) ??
-            document.getElementById(`node-${nodeId}`);
+        // A connection button about to be flashed on this card has to be drawn:
+        // unfold its section, and if it sits among the rows folded into "N more
+        // connections", reveal that one row. Both are store updates made here,
+        // before the first measurement, so the settle wait below aligns to the
+        // card with the row already in it rather than one that grows after.
+        const flashSlot = flashConnectionDomId
+          ? parseConnectionButtonDomId(flashConnectionDomId)
+          : null;
+        if (flashSlot && flashSlot.nodeId === nodeId) {
+          useConnectionSectionFoldsStore.getState().expand(itemKey);
+          useConnectionOverflowStore
+            .getState()
+            .reveal(itemKey, flashSlot.direction, flashSlot.slotIndex);
+        }
+        const highlight = () => {
           const nodeEl =
             document.getElementById(`node-card-${nodeId}`) ??
             document.getElementById(`node-${nodeId}`);
-          // Retry if element not found, or found but has zero height (inside a collapsed group
-          // that hasn't re-expanded yet after revealNodeWithParents updated the state).
-          if (!anchor || !nodeEl || nodeEl.getBoundingClientRect().height === 0) {
-            if (attemptsLeft > 0) {
-              requestAnimationFrame(() =>
-                attemptScroll(attemptsLeft - 1, delayedAttemptsLeft),
-              );
-            } else if (delayedAttemptsLeft > 0) {
-              setTimeout(() => attemptScroll(10, delayedAttemptsLeft - 1), 200);
-            }
-            return;
-          }
-          const container = anchor.closest<HTMLElement>(
-            '[data-node-list="true"]',
-          );
-          const scrollContainer = container || window;
-          let scrollEndTimeout: ReturnType<typeof setTimeout> | null = null;
-          // Offset of the anchor from the container's top (0 = aligned at top).
-          const measureOffset = () =>
-            container
-              ? anchor.getBoundingClientRect().top -
-                container.getBoundingClientRect().top
-              : anchor.getBoundingClientRect().top;
-
-          // True once the container can't scroll any further down, in which
-          // case a positive offset is as close as the anchor will ever get and
-          // correcting toward it just re-runs the settle cycle for nothing.
-          const atScrollEnd = () =>
-            container
-              ? container.scrollTop + container.clientHeight >=
-                container.scrollHeight - 1
-              : false;
-
-          const alignNow = () => {
-            if (container) {
-              const targetTop = Math.max(
-                0,
-                container.scrollTop + measureOffset(),
-              );
-              container.scrollTo({ top: targetTop, behavior: useGenerationSettingsStore.getState().lowResourceMode ? 'auto' : 'smooth' });
-            } else {
-              anchor.scrollIntoView({ behavior: useGenerationSettingsStore.getState().lowResourceMode ? 'auto' : 'smooth', block: "start" });
-            }
-          };
-
-          const highlight = () => {
-            document
-              .querySelectorAll(".highlight-pulse")
-              .forEach((el) => el.classList.remove("highlight-pulse"));
+          if (!nodeEl) return;
+          document
+            .querySelectorAll(".highlight-pulse")
+            .forEach((el) => el.classList.remove("highlight-pulse", "highlight-hold"));
+          // A connection jump lights the card's outline and the button's
+          // ring as one arrival: they start in the same instant and are
+          // released together — after five seconds, on any tap, or once the
+          // button scrolls away. A plain jump to a node keeps the short pulse.
+          const connectionEl = flashConnectionDomId
+            ? document.getElementById(flashConnectionDomId)
+            : null;
+          if (connectionEl) {
+            holdConnectionHighlight(connectionEl, [
+              { element: nodeEl, classNames: ["highlight-pulse", "highlight-hold"] },
+            ]);
+          } else {
             nodeEl.classList.add("highlight-pulse");
             setTimeout(() => nodeEl.classList.remove("highlight-pulse"), 1200);
-            // Flash the reciprocal connection button in the SAME instant and for
-            // the same duration as the node pulse, so the two read as one event.
-            document
-              .querySelectorAll(".connection-highlight-pulse")
-              .forEach((el) => el.classList.remove("connection-highlight-pulse"));
-            const connectionEl = flashConnectionDomId
-              ? document.getElementById(flashConnectionDomId)
-              : null;
-            if (connectionEl) {
-              connectionEl.classList.add("connection-highlight-pulse");
-              setTimeout(
-                () => connectionEl.classList.remove("connection-highlight-pulse"),
-                1200,
-              );
-            }
-            if ("vibrate" in navigator) navigator.vibrate(10);
-            // Lets whoever sent us here (the bookmark bar) flash its own
-            // control in the same instant, instead of on the click that
-            // started a scroll which only lands a few hundred ms later.
+          }
+          if ("vibrate" in navigator) navigator.vibrate(10);
+          // Lets whoever sent us here (the bookmark bar) flash its own
+          // control in the same instant, instead of on the click that
+          // started a scroll which only lands a few hundred ms later.
+          window.dispatchEvent(
+            new CustomEvent("workflow-node-highlighted", {
+              detail: { nodeId, itemKey },
+            }),
+          );
+
+          if (label) {
             window.dispatchEvent(
-              new CustomEvent("workflow-node-highlighted", {
-                detail: { nodeId, itemKey },
+              new CustomEvent("node-show-label", {
+                detail: { nodeId, label },
               }),
             );
-
-            if (label) {
-              window.dispatchEvent(
-                new CustomEvent("node-show-label", {
-                  detail: { nodeId, label },
-                }),
-              );
-            }
-          };
-
-          // The destination's connections section is unfolded and its card is
-          // un-collapsed (and parents revealed) right before this scroll — those
-          // animate open AFTER the initial scroll target is computed, growing the
-          // content and leaving the smooth scroll short of (or past) the node.
-          // So once scrolling settles, re-measure and correct, bounded, until the
-          // anchor actually sits at the top (or we run out of attempts).
-          let corrections = 0;
-          const MAX_CORRECTIONS = 5;
-
-          // The flash is the arrival cue, so it fires as soon as the node is
-          // near enough to read as arrived — not when the scroll has fully
-          // settled. Smooth scrolling spends its last stretch easing over a
-          // handful of pixels, and waiting that out (plus the settle debounce,
-          // plus any corrective pass) put a visible dead beat between the node
-          // sliding into place and its outline lighting up.
-          const ARRIVAL_SLACK = 24;
-          let flashed = false;
-          const flashOnArrival = () => {
-            if (flashed) return;
-            flashed = true;
-            highlight();
-          };
-
-          const cleanup = () => {
-            if (scrollEndTimeout) {
-              clearTimeout(scrollEndTimeout);
-              scrollEndTimeout = null;
-            }
-            scrollContainer.removeEventListener(
-              "scroll",
-              handleScroll as EventListener,
-            );
-          };
-
-          const finalize = () => {
-            cleanup();
-            // User took over the scroll — stop correcting (and skip the arrival
-            // highlight); they're deliberately looking somewhere else.
-            if (userScrolledSince(startedAt)) return;
-            const offset = measureOffset();
-            // Flash before deciding on a corrective pass: the corrections are
-            // sub-card nudges, and gating the cue on them is what made the
-            // outline appear long after the node stopped moving.
-            flashOnArrival();
-            if (
-              container &&
-              Math.abs(offset) > 2 &&
-              corrections < MAX_CORRECTIONS &&
-              !(offset > 0 && atScrollEnd())
-            ) {
-              corrections += 1;
-              alignNow();
-              watchForSettle();
-            }
-          };
-
-          function handleScroll() {
-            if (scrollEndTimeout) clearTimeout(scrollEndTimeout);
-            scrollEndTimeout = setTimeout(finalize, 120);
-            if (Math.abs(measureOffset()) <= ARRIVAL_SLACK) flashOnArrival();
           }
-
-          function watchForSettle() {
-            scrollContainer.addEventListener(
-              "scroll",
-              handleScroll as EventListener,
-              { passive: true },
-            );
-            // Fallback in case the corrective growth doesn't emit scroll events.
-            scrollEndTimeout = setTimeout(finalize, 200);
-          }
-
-          // The destination's card un-collapses and its connections section
-          // unfolds as this runs, so measuring immediately aims at a layout
-          // that is still growing. Wait for the content height to hold still,
-          // then make one smooth move to a target that will not shift.
-          let lastHeight = -1;
-          let stableFrames = 0;
-          const settleThenAlign = (framesLeft: number) => {
-            if (userScrolledSince(startedAt)) return;
-            const height = container
-              ? container.scrollHeight
-              : document.documentElement.scrollHeight;
-            stableFrames = height === lastHeight ? stableFrames + 1 : 0;
-            lastHeight = height;
-            if (stableFrames >= 2 || framesLeft <= 0) {
-              alignNow();
-              // Already parked at the target: no scroll events are coming, so
-              // don't sit through the settle fallback before lighting it up.
-              if (Math.abs(measureOffset()) <= ARRIVAL_SLACK) flashOnArrival();
-              watchForSettle();
-              return;
-            }
-            requestAnimationFrame(() => settleThenAlign(framesLeft - 1));
-          };
-          // Already on screen: fire the cue now rather than waiting on an
-          // arrival that may never be signalled. The flash is what the press
-          // asked for, and it was being lost whenever the node needed little or
-          // no scrolling — the settle path only lights up on movement it can
-          // measure. The alignment still runs; `flashOnArrival` fires once, so
-          // the arrival path finds it already done.
-          const containerRect = container?.getBoundingClientRect();
-          const visibleTop = containerRect ? containerRect.top : 0;
-          const visibleBottom = containerRect ? containerRect.bottom : window.innerHeight;
-          const nodeRect = nodeEl.getBoundingClientRect();
-          if (nodeRect.bottom > visibleTop && nodeRect.top < visibleBottom) {
-            flashOnArrival();
-          }
-
-          settleThenAlign(30);
         };
 
-        attemptScroll(10, 2);
+        // The shared jump waits for the card to be drawn (the scope switch and
+        // the ancestors opening above land on later renders), aligns its scroll
+        // anchor once the list holds still, and re-measures and corrects as the
+        // destination's sections unfold and the cards on the way are laid out.
+        scrollToJumpTarget({
+          bodyKey: bodyKeyOf(itemKey),
+          resolve: () => {
+            const anchor =
+              document.getElementById(`node-anchor-${nodeId}`) ??
+              document.getElementById(`node-${nodeId}`);
+            const nodeEl =
+              document.getElementById(`node-card-${nodeId}`) ??
+              document.getElementById(`node-${nodeId}`);
+            if (anchor && nodeEl && nodeEl.getBoundingClientRect().height > 0) {
+              return { element: anchor, exact: true };
+            }
+            // Drawn but not laid out: a card skipping layout away from the
+            // viewport, or one inside a group still opening. Its slot has a
+            // size even then, so head for that while the card catches up.
+            const slot = document.querySelector(`[data-reposition-item="node-${nodeId}"]`);
+            if (slot && slot.getBoundingClientRect().height > 0) {
+              return { element: slot, exact: false };
+            }
+            return null;
+          },
+          onArrive: highlight,
+        });
       };
 
       /**
@@ -987,10 +1037,10 @@ export function createNodeControlActions(set: WorkflowSet, get: WorkflowGet) {
        * different waits, three different flashes, and scope travel in two of
        * the seven places that needed it.
        *
-       * A node card is handed to `scrollToNode`, whose alignment engine can
-       * drive it — it measures against the card's scroll anchor and corrects as
-       * the content settles. The other kinds have no anchor, so they are
-       * scrolled into view directly, retrying while the scope re-renders.
+       * Every kind scrolls through the same jump (utils/jumpScroll), which
+       * waits for the target to be drawn and corrects as the list settles. A
+       * node card is handed to `scrollToNode`, which aligns the card's scroll
+       * anchor; the other kinds have no anchor and align their own element.
        */
       const jumpToWorkflowItem: WorkflowState["jumpToWorkflowItem"] = (
         target,
@@ -1032,14 +1082,14 @@ export function createNodeControlActions(set: WorkflowSet, get: WorkflowGet) {
           get().setItemHidden(target.itemKey, false);
           get().setItemCollapsed(target.itemKey, false);
           useParameterSectionFoldsStore.getState().expand(target.itemKey);
-          retryReveal(
-            () => revealJumpTarget({ kind: "widgetRow", domId: target.domId }),
-            // Never drawn — a widget promoted to a subgraph boundary lives on
-            // the placeholder, and the specialised control rows (seed pairs,
-            // grouped stacks) carry no row id. The card is the honest landing.
-            () => {
-              revealJumpTarget({ kind: "node", nodeId: target.nodeId }, options?.align);
-            },
+          revealJumpTarget(
+            { kind: "widgetRow", domId: target.domId },
+            options?.align,
+            // When the row is never drawn — a widget promoted to a subgraph
+            // boundary lives on the placeholder, and the specialised control
+            // rows (seed pairs, grouped stacks) carry no row id — the card is
+            // the honest landing.
+            { standIn: { kind: "node", nodeId: target.nodeId }, bodyKey: bodyKeyOf(target.itemKey) },
           );
           return;
         }
@@ -1070,9 +1120,7 @@ export function createNodeControlActions(set: WorkflowSet, get: WorkflowGet) {
               mobileLayout.groupParents?.[ancestor];
             ancestor = parent?.scope === "group" ? parent.groupKey : null;
           }
-          retryReveal(() =>
-            revealJumpTarget({ kind: "group", groupKey: target.groupKey }, options?.align),
-          );
+          revealJumpTarget({ kind: "group", groupKey: target.groupKey }, options?.align);
           return;
         }
 
@@ -1091,12 +1139,7 @@ export function createNodeControlActions(set: WorkflowSet, get: WorkflowGet) {
         get().revealNodeWithParents(target.itemKey);
         get().setItemHidden(target.itemKey, false);
         get().setItemCollapsed(target.itemKey, false);
-        retryReveal(() =>
-          revealJumpTarget(
-            { kind: "container", nodeId: identity.nodeId },
-            options?.align,
-          ),
-        );
+        revealJumpTarget({ kind: "container", nodeId: identity.nodeId }, options?.align, { bodyKey: bodyKeyOf(target.itemKey) });
         if (options?.alsoFlashDomId) {
           const extra = document.getElementById(options.alsoFlashDomId);
           if (extra) flashJumpTarget(extra);
@@ -1131,119 +1174,52 @@ export function createNodeControlActions(set: WorkflowSet, get: WorkflowGet) {
       ) => {
         const { workflow, pointerByHierarchicalKey } = get();
         if (!workflow) return;
-        const resolved = resolveContainerIdentityFromHierarchicalKey(
+        const nextWorkflow = withContainerMode(
           workflow,
-          itemKey,
           pointerByHierarchicalKey,
+          itemKey,
+          bypass ? 4 : 0,
         );
-        if (!resolved) return;
-        if (resolved.type === "group") {
-          // Only nodes living in the group's own scope get a new mode. A
-          // contained subgraph is bypassed through its placeholder — expansion
-          // pushes that mode onto the inner nodes at queue time — so writing
-          // mode into the definition would drag every other instance of a
-          // shared subgraph along with it.
-          const containerScopeId = resolved.subgraphId ?? null;
-          const targetNodes = collectBypassGroupTargetNodes(
-            workflow,
-            resolved.groupId,
-            resolved.subgraphId,
-            { includeDescendantGroups: true },
-          ).filter((target) => (target.subgraphId ?? null) === containerScopeId);
-          if (targetNodes.length === 0) return;
-          const rootTargetIds = new Set<number>(
-            targetNodes
-              .filter((target) => target.subgraphId == null)
-              .map((target) => target.nodeId),
-          );
-          const subgraphTargetsById = new Map<string, Set<number>>();
-          for (const target of targetNodes) {
-            if (target.subgraphId == null) continue;
-            const targetSet = subgraphTargetsById.get(target.subgraphId) ?? new Set<number>();
-            targetSet.add(target.nodeId);
-            subgraphTargetsById.set(target.subgraphId, targetSet);
+        if (nextWorkflow) set({ workflow: followRgthreeModeChanges(workflow, nextWorkflow) });
+      };
+      const setContainerModes: WorkflowState["setContainerModes"] = (changes) => {
+        const { workflow, pointerByHierarchicalKey } = get();
+        if (!workflow) return;
+        let nextWorkflow = workflow;
+        for (const { itemKey, mode } of changes) {
+          nextWorkflow =
+            withContainerMode(nextWorkflow, pointerByHierarchicalKey, itemKey, mode, true)
+            ?? nextWorkflow;
+        }
+        if (nextWorkflow !== workflow) set({ workflow: followRgthreeModeChanges(workflow, nextWorkflow) });
+      };
+      const setNodeModes: WorkflowState["setNodeModes"] = (controllerKey, changes, controllerWidgets, controllerProperties) => {
+        const { workflow } = get();
+        if (!workflow) return;
+        const controllerScope = resolveScopeForHierarchicalKey(workflow, controllerKey).subgraphId ?? null;
+        const byScope = new Map<string | null, Array<{ nodeId: number; mode: number }>>();
+        for (const { nodeId, mode, subgraphId } of changes) {
+          const scopeId = subgraphId === undefined ? controllerScope : subgraphId;
+          byScope.set(scopeId, [...(byScope.get(scopeId) ?? []), { nodeId, mode }]);
+        }
+        let nextWorkflow = workflow;
+        for (const [scopeId, scopeChanges] of byScope) {
+          nextWorkflow = setRgthreeModes(nextWorkflow, scopeId, scopeChanges);
+        }
+        if ((controllerWidgets && Object.keys(controllerWidgets).length > 0) || controllerProperties) {
+          const scope = resolveScopeForHierarchicalKey(nextWorkflow, controllerKey);
+          const controller = resolveNodeByHierarchicalKey(scope.nodes, controllerKey);
+          if (controller) {
+            nextWorkflow = scope.applyPatch(nextWorkflow, {
+              nodes: scope.nodes.map((n) => {
+                if (n.id !== controller.id) return n;
+                const updated = controllerWidgets ? updateNodeWidgetsValues(n, controllerWidgets) : n;
+                return controllerProperties ? { ...updated, properties: { ...updated.properties, ...controllerProperties } } : updated;
+              }),
+            });
           }
-          const mode = bypass ? 4 : 0;
-          const nextRootNodes = (workflow.nodes ?? []).map((node) =>
-            rootTargetIds.has(node.id) ? { ...node, mode } : node,
-          );
-          const rootChanged = nextRootNodes.some(
-            (node, index) => node !== (workflow.nodes ?? [])[index],
-          );
-
-          const subgraphs = workflow.definitions?.subgraphs ?? [];
-          const nextSubgraphs = subgraphs.map((sg) => {
-            const targetIds = subgraphTargetsById.get(sg.id);
-            if (!targetIds || targetIds.size === 0) return sg;
-            const nextNodes = (sg.nodes ?? []).map((node) =>
-              targetIds.has(node.id) ? { ...node, mode } : node,
-            );
-            const changed = nextNodes.some((n, i) => n !== (sg.nodes ?? [])[i]);
-            return changed ? { ...sg, nodes: nextNodes } : sg;
-          });
-          const subgraphsChanged = nextSubgraphs.some((sg, i) => sg !== subgraphs[i]);
-          if (!rootChanged && !subgraphsChanged) return;
-          const nextWorkflow = {
-            ...workflow,
-            ...(rootChanged ? { nodes: nextRootNodes } : {}),
-            ...(subgraphsChanged
-              ? {
-                  definitions: {
-                    ...(workflow.definitions ?? {}),
-                    subgraphs: nextSubgraphs,
-                  },
-                }
-              : {}),
-          };
-          set({
-            workflow: nextWorkflow,
-          });
-          return;
         }
-        if (resolved.type !== "subgraph") return;
-        const targetNodes = collectBypassSubgraphTargetNodes(
-          workflow,
-          resolved.subgraphId,
-        );
-        if (targetNodes.length === 0) return;
-        const targetIdsBySubgraph = new Map<string, Set<number>>();
-        for (const target of targetNodes) {
-          if (!target.subgraphId) continue;
-          const targetSet = targetIdsBySubgraph.get(target.subgraphId) ?? new Set<number>();
-          targetSet.add(target.nodeId);
-          targetIdsBySubgraph.set(target.subgraphId, targetSet);
-        }
-        const mode = bypass ? 4 : 0;
-        // In canonical model, subgraph inner nodes are in definitions.subgraphs[i].nodes
-        const subgraphs = workflow.definitions?.subgraphs ?? [];
-        const nextSubgraphs = subgraphs.map((sg) => {
-          const targetIds = targetIdsBySubgraph.get(sg.id);
-          if (!targetIds || targetIds.size === 0) return sg;
-          const nextNodes = (sg.nodes ?? []).map((node) =>
-            targetIds.has(node.id) ? { ...node, mode } : node
-          );
-          const changed = nextNodes.some((n, i) => n !== (sg.nodes ?? [])[i]);
-          return changed ? { ...sg, nodes: nextNodes } : sg;
-        });
-        const subgraphsChanged = nextSubgraphs.some((sg, i) => sg !== subgraphs[i]);
-        if (!subgraphsChanged) return;
-        // Also bypass/unbypass the placeholder node in workflow.nodes
-        const nextNodes = workflow.nodes.map((node) =>
-          node.type === resolved.subgraphId ? { ...node, mode } : node
-        );
-        const nodesChanged = nextNodes.some((n, i) => n !== workflow.nodes[i]);
-
-        const nextWorkflow = {
-          ...workflow,
-          ...(nodesChanged ? { nodes: nextNodes } : {}),
-          definitions: {
-            ...(workflow.definitions ?? {}),
-            subgraphs: nextSubgraphs,
-          },
-        };
-        set({
-          workflow: nextWorkflow,
-        });
+        if (nextWorkflow !== workflow) set({ workflow: nextWorkflow });
       };
       const deleteContainer: WorkflowState["deleteContainer"] = (
         itemKey,
@@ -1352,10 +1328,10 @@ export function createNodeControlActions(set: WorkflowSet, get: WorkflowGet) {
             }
           }
           // Deleting a group's nodes inside a subgraph can orphan boundary
-          // slots whose interior links those nodes carried; the slots go with
-          // them, instance values carried by name.
+          // slots whose interior links those nodes carried; the slots stay,
+          // demoted, instance values carried by name.
           if (targetNodes.length > 0 && subgraphId) {
-            nextWorkflow = pruneOrphanedBoundarySlots(
+            nextWorkflow = demoteOrphanedBoundarySlots(
               workflow,
               nextWorkflow,
               get().nodeTypes,
@@ -1752,13 +1728,15 @@ export function createNodeControlActions(set: WorkflowSet, get: WorkflowGet) {
       };
 
   return {
-    cycleConnectionHighlight,
     setConnectionHighlightMode,
     setItemHidden,
     revealNodeWithParents,
     updateNodeWidget,
     renameSetGetNode,
     updateNodeWidgets,
+    applyNodeEdit,
+    editNodeSlots,
+    replaceMissingNodeType,
     setPowerPuterOutputs,
     updateSubgraphInnerNodeWidget,
     updateNodeProperties,
@@ -1770,6 +1748,8 @@ export function createNodeControlActions(set: WorkflowSet, get: WorkflowGet) {
     showAllHiddenNodes,
     setItemCollapsed,
     bypassAllInContainer,
+    setContainerModes,
+    setNodeModes,
     deleteContainer,
     updateContainerTitle,
     updateWorkflowItemColor,

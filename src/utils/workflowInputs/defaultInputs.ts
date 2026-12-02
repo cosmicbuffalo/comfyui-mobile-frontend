@@ -1,6 +1,8 @@
+import { upperTypeName } from '@/utils/workflowInputs/typeName';
 import type { NodeTypeDefinition } from '@/api/types';
+import { initialSocketType } from '../matchType';
 import { DYNAMIC_COMBO_V3, getComboOptions, getDynamicComboSubInputs, isComboType, isMultiSelectCombo, normalizeComboValue, orderedInputNames } from './comboValues';
-import { isWidgetInputType } from './widgetSlots';
+import { defaultValueControlValues, isWidgetInputType, LOAD3D_BUTTON_VALUES } from './widgetSlots';
 import { isDynamicGroup, groupLimits, getDynamicGroupSubInputs } from './dynamicGroups';
 import { isAutogrow, autogrowInputs } from './autogrow';
 
@@ -17,12 +19,13 @@ const UNSAVED_WIDGET_INITIAL_VALUES: Record<string, () => unknown> = {
 };
 
 /** Stock widgets that hold only editor state: never saved and never sent. */
-const EDITOR_ONLY_WIDGET_TYPES = new Set(['CAMERA_INFO_STATE']);
+const EDITOR_ONLY_WIDGET_TYPES = new Set(['CAMERA_INFO_STATE', 'RESOLUTION_PREVIEW']);
 
 /**
  * The 3D nodes' own viewport (Load 3D, the new 3D previews). Stock saves its
- * slot and sends the viewer's camera when queueing; the node accepts the saved
- * value too, so mobile keeps and sends it but draws no control for it.
+ * slot (starting as "") and sends the viewer's camera when queueing; the node
+ * accepts the saved value too, so mobile keeps and sends it but draws no
+ * control for it. Nodes mobile created before this held it as a plain socket.
  */
 const VIEWPORT_WIDGET_TYPES = new Set(['LOAD_3D', 'LOAD_3D_ADVANCED']);
 
@@ -63,6 +66,7 @@ export function isWidgetBackedInput(
   if (typeOrOptions === 'WEBCAM') return true;
   if (inputOptions?.forceInput === true || inputOptions?.defaultInput === true) return false;
   if (isDynamicGroup(typeOrOptions)) return true;
+  if (isViewportWidgetType(typeOrOptions)) return true;
   if (inputOptions?.socketless === true) return true;
   if (typeof inputOptions?.widgetType === 'string' && inputOptions.widgetType) return true;
   if (isComboType(typeOrOptions) || isWidgetInputType(typeOrOptions)) return true;
@@ -99,8 +103,11 @@ export function getDefaultWidgetValue(
   typeOrOptions: string | unknown[],
   inputOptions?: Record<string, unknown>
 ): unknown {
+  if (inputOptions?.widgetType === 'COMFY_BRANCH_INPUT_NAMES') return [];
+  if (inputOptions?.widgetType === 'COMFY_BRANCH_SELECTOR') return '';
   const declared = inputOptions?.default;
   if (typeOrOptions === 'WEBCAM') return declared ?? '';
+  if (isViewportWidgetType(typeOrOptions)) return '';
   if (isDynamicGroup(typeOrOptions)) return groupLimits(inputOptions).min;
   if (inputOptions?.widgetType === 'CAMERA_ANGLE_VIEW') return 'camera';
   if (isComboType(typeOrOptions)) {
@@ -120,7 +127,7 @@ export function getDefaultWidgetValue(
     }
     return comboOptions[0] ?? '';
   }
-  switch (String(typeOrOptions).toUpperCase()) {
+  switch (upperTypeName(typeOrOptions)) {
     case 'INT': return declared ?? 0;
     case 'FLOAT': return declared ?? 0.0;
     case 'STRING': return declared ?? '';
@@ -138,6 +145,7 @@ export function getDefaultWidgetValue(
 
 export function buildDefaultWidgetValues(
   typeDef: {
+    name?: string;
     input?: {
       required?: Record<string, [string | unknown[], Record<string, unknown>?]>;
       optional?: Record<string, [string | unknown[], Record<string, unknown>?]>;
@@ -156,11 +164,17 @@ export function buildDefaultWidgetValues(
   const optional = typeDef.input?.optional ?? {};
   const values: unknown[] = [];
   const order = orderedInputNames(typeDef);
+  let hasModelFileWidget = false;
 
   const emit = (inputDef: [string | unknown[], Record<string, unknown>?], name: string) => {
     const [typeOrOptions, inputOptions] = inputDef;
     if (!isWidgetBackedInput(typeOrOptions, inputOptions)) return;
     if (isUnsavedWidgetType(typeOrOptions)) return;
+    // Stock adds Load3D's buttons with the viewport once model_file exists.
+    if (typeDef.name === 'Load3D' && isViewportWidgetType(typeOrOptions) && hasModelFileWidget) {
+      values.push(...LOAD3D_BUTTON_VALUES);
+    }
+    if (name === 'model_file') hasModelFileWidget = true;
     const value = getDefaultWidgetValue(typeOrOptions, inputOptions);
     values.push(value);
     if (isDynamicGroup(typeOrOptions)) {
@@ -169,7 +183,7 @@ export function buildDefaultWidgetValues(
     const seedControl = inputOptions?.control_after_generate;
     if (
       emitSeedControl &&
-      String(typeOrOptions).toUpperCase() === 'INT' &&
+      upperTypeName(typeOrOptions) === 'INT' &&
       seedControl !== false &&
       (seedControl !== undefined || name === 'seed' || name === 'noise_seed')
     ) {
@@ -179,9 +193,11 @@ export function buildDefaultWidgetValues(
           : 'randomize',
       );
     }
-    if (String(typeOrOptions).toUpperCase() === DYNAMIC_COMBO_V3) {
+    values.push(...defaultValueControlValues(typeOrOptions, inputOptions));
+    if (upperTypeName(typeOrOptions) === DYNAMIC_COMBO_V3) {
+      // Stock names a child `parent.child`, so its seed/noise_seed convention never matches one.
       for (const sub of getDynamicComboSubInputs(typeOrOptions, inputOptions, value, name)) {
-        emit(sub.inputDef, sub.name);
+        emit(sub.inputDef, sub.qualifiedName);
       }
     }
   };
@@ -222,11 +238,11 @@ function collectDefaultConnectionInputs(
   if (isConnectionSocketInput(typeOrOptions, inputOptions)) {
     result.push({
       name: qualifiedName,
-      type: String(typeOrOptions),
+      type: initialSocketType(inputDef),
       ...(widgetBacked ? { widget: { name: qualifiedName } } : {}),
     });
   }
-  if (String(typeOrOptions).toUpperCase() !== DYNAMIC_COMBO_V3) return;
+  if (upperTypeName(typeOrOptions) !== DYNAMIC_COMBO_V3) return;
   const selected = selectedOverride ?? getDefaultWidgetValue(typeOrOptions, inputOptions);
   for (const sub of getDynamicComboSubInputs(
     typeOrOptions,

@@ -46,7 +46,7 @@ function makeWorkflow(
 
 describe('resolveSubgraphPlaceholderConnectionLabel', () => {
   it('uses node slot label field when present (real-world case matching ComfyUI frontend)', () => {
-    // Mirrors the real base_dasiwa.json structure: node slots have name + label,
+    // Mirrors the real structure: node slots have name + label,
     // where label is the user-authored display name shown in ComfyUI frontend.
     const placeholder = makeNode(911, 'sg-backend', {
       inputs: [

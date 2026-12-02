@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-  buildOutputPreferredViewerImages,
   buildViewerImages,
   ensureViewerImageIdentity,
   fileIdFromAssetUrl,
@@ -45,42 +44,6 @@ describe('buildViewerImages', () => {
     expect(model.displaySrc).toBeUndefined();
   });
 
-  it('can filter to output-only images when requested', () => {
-    const images = buildViewerImages(items, { onlyOutput: true, alt: 'Generation' });
-    expect(images.map((img) => img.filename)).toEqual([
-      'saved-a.png',
-      'saved-b.png',
-    ]);
-  });
-
-  it('prefers output images and skips previews when outputs exist', () => {
-    const images = buildOutputPreferredViewerImages(items, { alt: 'Generation' });
-    expect(images.map((img) => img.filename)).toEqual([
-      'saved-a.png',
-      'saved-b.png',
-    ]);
-  });
-
-  it('falls back to previews when there are no output images', () => {
-    const previewOnlyItems: HistoryImageItem[] = [
-      {
-        outputs: {
-          images: [
-            { filename: 'preview-a.png', subfolder: 'tmp', type: 'temp' },
-            { filename: 'preview-b.png', subfolder: 'tmp', type: 'temp' },
-          ],
-        },
-        prompt: {},
-      },
-    ];
-
-    const images = buildOutputPreferredViewerImages(previewOnlyItems, { alt: 'Generation' });
-    expect(images.map((img) => img.filename)).toEqual([
-      'preview-a.png',
-      'preview-b.png',
-    ]);
-  });
-
   it('preserves execution cache identity in viewer URLs', () => {
     const [image] = buildViewerImages([{
       outputs: {
@@ -99,33 +62,6 @@ describe('buildViewerImages', () => {
     expect(image.file?.fullUrl).toContain('&cb=prompt-new');
   });
 
-  it('applies the output preference per item in a mixed history', () => {
-    const mixedItems: HistoryImageItem[] = [
-      {
-        outputs: {
-          images: [
-            { filename: 'newest-preview.png', subfolder: 'tmp', type: 'temp' },
-          ],
-        },
-        prompt: {},
-      },
-      {
-        outputs: {
-          images: [
-            { filename: 'older-saved.png', subfolder: 'out', type: 'output' },
-            { filename: 'older-preview.png', subfolder: 'tmp', type: 'temp' },
-          ],
-        },
-        prompt: {},
-      },
-    ];
-
-    const images = buildOutputPreferredViewerImages(mixedItems, { alt: 'Generation' });
-    expect(images.map((img) => img.filename)).toEqual([
-      'newest-preview.png',
-      'older-saved.png',
-    ]);
-  });
 });
 
 describe('getHistoryImageFileId', () => {

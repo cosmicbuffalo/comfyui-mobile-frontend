@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { useWorkflowUndoStore } from '@/hooks/useWorkflowUndo';
+import { keyboardOwnedByOverlay } from '@/utils/keyboardOverlay';
 
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -21,6 +22,8 @@ export function useWorkflowUndoShortcuts(visible: boolean) {
         || event.altKey
         || !(event.metaKey || event.ctrlKey)
         || isTypingTarget(event.target)
+        // A modal (the mask editor has its own undo) owns the chord.
+        || keyboardOwnedByOverlay()
       ) {
         return;
       }

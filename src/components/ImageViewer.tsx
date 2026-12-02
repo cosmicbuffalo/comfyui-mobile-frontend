@@ -11,7 +11,8 @@ import { useShowHiddenStore } from '@/hooks/useShowHidden';
 import { HIDDEN_WORKFLOW_EXTRA_DATA_KEY } from '@/utils/workflowHidden';
 import { useOverallProgress } from '@/hooks/useOverallProgress';
 import { useHistoryWorkflowByFileId } from '@/hooks/useHistoryWorkflowByFileId';
-import { buildOutputPreferredViewerImages, buildViewerImages, getHistoryImageFileId, type ViewerImage } from '@/utils/viewerImages';
+import { getHistoryImageFileId, type ViewerImage } from '@/utils/viewerImages';
+import { buildQueueViewerImages } from '@/components/QueuePanel/queueViewerImages';
 import { deleteFile, type FileItem } from '@/api/client';
 import { shareOrDownloadFile } from '@/utils/downloads';
 import { Dialog } from '@/components/modals/Dialog';
@@ -310,8 +311,12 @@ export function ImageViewer({ onClose }: ImageViewerProps) {
   }, [open, followQueueActive, followQueueLiveItems, followQueueFinishedHistoryItems, followFinishOrder, visibleHistory]);
 
   const followQueueViewerImages = useMemo(
-    () => buildOutputPreferredViewerImages(followQueueItems, { alt: t('Generation') }),
-    [followQueueItems, t],
+    () => buildQueueViewerImages(followQueueItems, {
+      previewVisibility,
+      previewVisibilityDefault,
+      alt: t('Generation'),
+    }),
+    [followQueueItems, previewVisibility, previewVisibilityDefault, t],
   );
 
   // The queue panel may expose temp previews for selected cards, so rebuild its
@@ -322,14 +327,14 @@ export function ImageViewer({ onClose }: ImageViewerProps) {
   // what renders), so without the guard every new generation and every history
   // page rebuilt URL objects for the whole loaded history while nothing was on
   // screen to use them.
-  const queueHistoryViewerImages = useMemo(() => open ? visibleHistory.flatMap((item) => {
-    const previewsVisible = item.prompt_id
-      ? previewVisibility[item.prompt_id] ?? previewVisibilityDefault
-      : previewVisibilityDefault;
-    return previewsVisible
-      ? buildViewerImages([item], { alt: t('Generation') })
-      : buildOutputPreferredViewerImages([item], { alt: t('Generation') });
-  }) : [], [open, visibleHistory, previewVisibility, previewVisibilityDefault, t]);
+  const queueHistoryViewerImages = useMemo(() => open ? buildQueueViewerImages(
+    visibleHistory,
+    {
+      previewVisibility,
+      previewVisibilityDefault,
+      alt: t('Generation'),
+    },
+  ) : [], [open, visibleHistory, previewVisibility, previewVisibilityDefault, t]);
 
   const isQueueHistoryViewer = useMemo(
     () => images.some((item) => Boolean(item.promptId)),

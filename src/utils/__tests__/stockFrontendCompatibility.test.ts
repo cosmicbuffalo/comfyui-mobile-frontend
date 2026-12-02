@@ -436,10 +436,11 @@ describe.skipIf(!CORPUS)('workflows we edit still load in the stock frontend', (
     ).toBe(true);
 
     const latest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8')) as CorpusManifest;
-    // Both the 0.40 and 0.42 pinned catalogs were audited. Accept the older
-    // catalog only on an exact match; all unknown drift still uses latest.
-    const legacy = JSON.parse(gunzipSync(fs.readFileSync(path.join(path.dirname(MANIFEST_PATH), 'templateCorpus-0.11.82.manifest.json.gz'))).toString()) as CorpusManifest;
-    const blessed = describeCorpusDrift(corpusDrift(legacy, found)) === '' ? legacy : latest;
+    // The catalogs pinned by core 0.40 (0.11.82) and 0.43.2 (0.11.100) were
+    // audited too. Accept an older catalog only on an exact match; all unknown
+    // drift still uses latest.
+    const legacy = ['0.11.82', '0.11.100'].map((version) => JSON.parse(gunzipSync(fs.readFileSync(path.join(path.dirname(MANIFEST_PATH), `templateCorpus-${version}.manifest.json.gz`))).toString()) as CorpusManifest);
+    const blessed = legacy.find((manifest) => describeCorpusDrift(corpusDrift(manifest, found)) === '') ?? latest;
     const drift = corpusDrift(blessed, found);
 
     // CI has to tell benign churn apart from a change that needs a person, and

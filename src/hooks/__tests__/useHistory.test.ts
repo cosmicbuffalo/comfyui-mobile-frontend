@@ -4,11 +4,15 @@ import { useHistoryStore } from '@/hooks/useHistory';
 import { useMissingMediaStore } from '@/hooks/useMissingMedia';
 import { useQueueStore } from '@/hooks/useQueue';
 import { useWorkflowErrorsStore } from '@/hooks/useWorkflowErrors';
-import { getHistory, setFileState, deleteHistoryItems } from '@/api/client';
+import { FileStateError, getHistory, getHistoryItem, setFileState, deleteHistoryItems, deleteHistoryItem } from '@/api/client';
 import { HIDDEN_WORKFLOW_EXTRA_DATA_KEY } from '@/utils/workflowHidden';
 
-vi.mock('@/api/client', () => ({
+vi.mock('@/api/client', async (importOriginal) => ({
+  FileStateError: (await importOriginal<typeof import('@/api/client')>()).FileStateError,
   getHistory: vi.fn(),
+  // Resolving null is a server without the history-page route: window paging.
+  getHistoryPage: vi.fn().mockResolvedValue(null),
+  getHistoryItem: vi.fn(),
   getHistoryCount: vi.fn().mockResolvedValue(null),
   deleteHistoryItem: vi.fn(),
   clearHistory: vi.fn(),
@@ -49,6 +53,7 @@ beforeEach(() => {
     isLoading: false,
     historyLimit: 10,
     hasMoreHistory: true,
+    pinnedRunId: null,
   });
   // Deleted-output marks are session state, and ingest filters against them;
   // a leftover from one test would hide another's outputs.
@@ -403,6 +408,63 @@ describe('useHistoryStore', () => {
     );
   });
 
+  it('stops asking to hide an output that was deleted after an old run', async () => {
+    vi.useFakeTimers();
+    try {
+      const promptId = 'hidden-workflow-output-deleted';
+      const item = makeHistoryItem(promptId, {
+        status_str: 'success',
+        completed: true,
+        messages: [
+          ['execution_start', { prompt_id: promptId, timestamp: Date.now() - 3_600_000 }],
+          ['execution_success', { prompt_id: promptId, timestamp: Date.now() - 3_500_000 }],
+        ],
+      });
+      item.prompt[3] = { [HIDDEN_WORKFLOW_EXTRA_DATA_KEY]: true } as unknown as Record<string, string>;
+      mockGetHistory.mockResolvedValue({ [promptId]: item });
+      mockSetFileState.mockRejectedValue(new FileStateError('File not found', 404));
+
+      await useHistoryStore.getState().fetchHistory();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await useHistoryStore.getState().fetchHistory();
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect(mockSetFileState).toHaveBeenCalledTimes(1);
+    } finally {
+      mockSetFileState.mockReset().mockResolvedValue(undefined);
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps retrying while a run that just ended has not written its file yet', async () => {
+    vi.useFakeTimers();
+    try {
+      const promptId = 'hidden-workflow-file-not-written';
+      const item = makeHistoryItem(promptId, {
+        status_str: 'success',
+        completed: true,
+        messages: [
+          ['execution_start', { prompt_id: promptId, timestamp: Date.now() - 5_000 }],
+          ['execution_success', { prompt_id: promptId, timestamp: Date.now() - 1_000 }],
+        ],
+      });
+      item.prompt[3] = { [HIDDEN_WORKFLOW_EXTRA_DATA_KEY]: true } as unknown as Record<string, string>;
+      mockGetHistory.mockResolvedValue({ [promptId]: item });
+      mockSetFileState
+        .mockRejectedValueOnce(new FileStateError('File not found', 404))
+        .mockRejectedValueOnce(new FileStateError('File not found', 404))
+        .mockResolvedValue(undefined);
+
+      await useHistoryStore.getState().fetchHistory();
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      expect(mockSetFileState).toHaveBeenCalledTimes(3);
+    } finally {
+      mockSetFileState.mockReset().mockResolvedValue(undefined);
+      vi.useRealTimers();
+    }
+  });
+
   it('retries a hidden-output write when history arrives before the file is ready', async () => {
     vi.useFakeTimers();
     try {
@@ -680,6 +742,38 @@ describe('useHistoryStore', () => {
       expect(useHistoryStore.getState().historyTotal).toBe(1);
     });
 
+    // The prune above is local, and a partially emptied entry is never deleted
+    // server-side — so the next poll used to hand the card its deleted outputs
+    // straight back, as thumbnails that 404.
+    it('does not let the next history fetch resurrect a deleted image', async () => {
+      useHistoryStore.setState({
+        history: [entry('p1', ['a.png', 'b.png'])],
+        historyTotal: 1,
+      });
+
+      await useHistoryStore.getState().removeOutputImages(['output/a.png']);
+
+      // The server still lists both: only the file was deleted, not the run.
+      const item = makeHistoryItem('p1', {
+        status_str: 'success', completed: true, messages: [],
+      });
+      item.outputs = {
+        saver: {
+          images: [
+            { filename: 'a.png', subfolder: '', type: 'output' },
+            { filename: 'b.png', subfolder: '', type: 'output' },
+          ],
+        },
+      };
+      mockGetHistory.mockResolvedValue({ p1: item } satisfies History);
+
+      await useHistoryStore.getState().fetchHistory();
+
+      const refetched = useHistoryStore.getState().history
+        .find((h) => h.prompt_id === 'p1');
+      expect(refetched?.outputs.images.map((i) => i.filename)).toEqual(['b.png']);
+    });
+
     it('deletes the entry (and server-side history) once its last image is gone', async () => {
       useHistoryStore.setState({
         history: [entry('p1', ['a.png']), entry('p2', ['c.png'])],
@@ -819,5 +913,67 @@ describe('useHistoryStore', () => {
       expect(vi.mocked(deleteHistoryItems)).toHaveBeenCalledWith(['video-prompt']);
       expect(useHistoryStore.getState().historyTotal).toBe(0);
     });
+  });
+});
+
+describe('useHistoryStore.showHistoryRun', () => {
+  const done = { status_str: 'success', completed: true, messages: [] } as HistoryItem['status'];
+  const at = (id: string, ts: number): HistoryItem => ({
+    ...makeHistoryItem(id, { ...done!, messages: [['execution_start', { timestamp: ts }]] }),
+  });
+  const ids = () => useHistoryStore.getState().history.map((entry) => entry.prompt_id);
+  const window2: History = { newA: at('newA', 200), newB: at('newB', 190) };
+
+  beforeEach(() => {
+    vi.mocked(getHistoryItem).mockReset();
+    vi.mocked(getHistoryItem).mockImplementation(async (id: string) => ({ [id]: at(id, 10) }));
+  });
+
+  it('lists one older run without widening the window, and keeps it through refetches', async () => {
+    mockGetHistory.mockResolvedValue(window2);
+    await useHistoryStore.getState().fetchHistory(10);
+    expect(await useHistoryStore.getState().showHistoryRun('oldX')).toBe(true);
+    expect(ids()).toEqual(['newA', 'newB', 'oldX']);
+    expect(useHistoryStore.getState().historyLimit).toBe(10);
+
+    mockGetHistory.mockResolvedValue({ ...window2, newC: at('newC', 300) });
+    await useHistoryStore.getState().fetchHistory();
+    expect(mockGetHistory).toHaveBeenLastCalledWith(10);
+    expect(ids()).toEqual(['newC', 'newA', 'newB', 'oldX']);
+  });
+
+  it('replaces the previously pinned run', async () => {
+    mockGetHistory.mockResolvedValue(window2);
+    await useHistoryStore.getState().fetchHistory(10);
+    await useHistoryStore.getState().showHistoryRun('oldX');
+    await useHistoryStore.getState().showHistoryRun('oldY');
+    expect(ids()).toEqual(['newA', 'newB', 'oldY']);
+  });
+
+  it('releases the pin once the window itself holds the run', async () => {
+    mockGetHistory.mockResolvedValue(window2);
+    await useHistoryStore.getState().fetchHistory(10);
+    await useHistoryStore.getState().showHistoryRun('oldX');
+    mockGetHistory.mockResolvedValue({ ...window2, oldX: at('oldX', 10) });
+    await useHistoryStore.getState().fetchHistory(20);
+    expect(ids()).toEqual(['newA', 'newB', 'oldX']);
+    expect(useHistoryStore.getState().pinnedRunId).toBeNull();
+  });
+
+  it('does not bring a deleted pinned run back on the next refetch', async () => {
+    vi.mocked(deleteHistoryItem).mockResolvedValue(undefined as never);
+    mockGetHistory.mockResolvedValue(window2);
+    await useHistoryStore.getState().fetchHistory(10);
+    await useHistoryStore.getState().showHistoryRun('oldX');
+    await useHistoryStore.getState().deleteItem('oldX');
+    mockGetHistory.mockResolvedValue({ ...window2, newC: at('newC', 300) });
+    await useHistoryStore.getState().fetchHistory();
+    expect(ids()).toEqual(['newC', 'newA', 'newB']);
+  });
+
+  it('answers false for a run outside the viewer history', async () => {
+    vi.mocked(getHistoryItem).mockResolvedValue({});
+    expect(await useHistoryStore.getState().showHistoryRun('gone')).toBe(false);
+    expect(useHistoryStore.getState().pinnedRunId).toBeNull();
   });
 });

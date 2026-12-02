@@ -1,30 +1,38 @@
 import type { NodeTypes } from '../types';
 import { useGenerationSettingsStore } from '@/hooks/useGenerationSettings';
 import { getImageCacheToken } from '@/utils/imageCacheBust';
+import { markSelfValidatedInputs, type SelfValidatedAnswer } from '@/utils/selfValidatedInputs';
 
-function getOrCreateClientId(): string {
-  const storageKey = 'comfyui-mobile-client-id';
-  try {
-    const saved = localStorage.getItem(storageKey);
-    if (saved) return saved;
-  } catch {
-    // Storage can be disabled while the rest of the app is usable.
-  }
-  const id = 'mobile-' + Math.random().toString(36).substring(2, 15);
-  try {
-    localStorage.setItem(storageKey, id);
-  } catch {
-    // Keep a stable id for this page even when it cannot survive a reload.
-  }
-  return id;
+export { clientId, rotateClientId, forgetClientId, isClientIdInUse, reconnectDelayMs } from './clientIdentity';
+
+export async function getNodeTypes(signal?: AbortSignal): Promise<NodeTypes> {
+  const response = await fetch(`/api/object_info`, signal ? { signal } : undefined);
+  if (!response.ok) throw new Error('Failed to fetch node types');
+  const types = (await response.json()) as NodeTypes;
+  return markSelfValidatedInputs(types, await getSelfValidatedInputs(Object.keys(types), signal));
 }
 
-export const clientId = getOrCreateClientId();
-
-export async function getNodeTypes(): Promise<NodeTypes> {
-  const response = await fetch(`/api/object_info`);
-  if (!response.ok) throw new Error('Failed to fetch node types');
-  return response.json();
+/**
+ * Which inputs each type checks in its own `VALIDATE_INPUTS`. Best effort: an
+ * older backend without the route, or a failed request, answers nothing, and
+ * the cards then judge those inputs by their option lists as before.
+ */
+async function getSelfValidatedInputs(types: string[], signal?: AbortSignal): Promise<SelfValidatedAnswer> {
+  if (types.length === 0) return {};
+  try {
+    const response = await fetch('/mobile/api/self-validated-inputs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ types }),
+      ...(signal ? { signal } : {}),
+    });
+    if (!response.ok) return {};
+    const body = (await response.json()) as { inputs?: SelfValidatedAnswer };
+    return body.inputs && typeof body.inputs === 'object' ? body.inputs : {};
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return {};
+  }
 }
 
 export function getImageUrl(
@@ -145,18 +153,6 @@ export function getQueueImagePreviewUrl(
   );
 }
 
-// Append the WebP preview param to an existing `/view` URL. Same effect as
-// getImagePreviewUrl, for callers that already hold a full `/view` URL string
-// rather than the filename/subfolder/type parts. Images only — never videos.
-//
-// Honors the user's `webpPreviewEnabled` preference: when opted out, the URL is
-// returned untouched so the original (PNG) is loaded everywhere.
-export function withWebpPreview(viewUrl: string): string {
-  if (useGenerationSettingsStore.getState().lowResourceMode) return withMobilePreview(viewUrl, 1024);
-  if (!useGenerationSettingsStore.getState().webpPreviewEnabled) return viewUrl;
-  return `${viewUrl}&preview=webp;90`;
-}
-
 // Longest edge (in device pixels) worth loading for a fit-to-screen image. We
 // cap it so a 14-megapixel original isn't downloaded/decoded on a phone that can
 // only show ~2-4 MP. Capped at 2560 to bound memory; full-resolution detail is
@@ -199,7 +195,7 @@ export function connectWebSocket(
   onBinaryMessage?: (data: ArrayBuffer) => void,
 ): WebSocket {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const wsUrl = `${protocol}//${window.location.host}/ws?clientId=${clientId}`;
+  const wsUrl = `${protocol}//${window.location.host}/ws?clientId=${encodeURIComponent(clientId)}`;
 
   const ws = new WebSocket(wsUrl);
   ws.binaryType = 'arraybuffer';

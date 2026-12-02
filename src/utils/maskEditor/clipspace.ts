@@ -68,39 +68,37 @@ export function clipspaceRef(filename: string): ImageRef {
   return { filename, subfolder: CLIPSPACE_SUBFOLDER, type: 'input' };
 }
 
+const PATH_ANNOTATION = /\s*\[(input|output|temp)\]\s*$/i;
+
 /**
  * Parse an image widget's value into a ref.
  *
- * Widget values look like `sub/folder/name.png [input]`; the type suffix is
- * optional and defaults to `input`, because that is the only folder LoadImage
- * reads from.
+ * Widget values look like `sub/folder/name.png` or `sub/folder/name.png [output]`;
+ * the type suffix is optional and defaults to `input`, because that is the only
+ * folder LoadImage reads from.
  */
 export function parseImageWidgetValue(value: string): ImageRef {
-  let filename = value.trim();
-  let type = 'input';
-
-  const typeMatch = filename.match(/\s\[([^\]]+)\]$/);
-  if (typeMatch) {
-    type = typeMatch[1];
-    filename = filename.slice(0, filename.length - typeMatch[0].length);
-  }
-
-  filename = filename.replace(/^\/+/, '');
-  const lastSlash = filename.lastIndexOf('/');
-  const subfolder = lastSlash === -1 ? '' : filename.slice(0, lastSlash);
-  return { filename: lastSlash === -1 ? filename : filename.slice(lastSlash + 1), subfolder, type };
+  const match = PATH_ANNOTATION.exec(value);
+  const annotation = match?.[1].toLowerCase();
+  const type = annotation === 'output' || annotation === 'temp' ? annotation : 'input';
+  const path = (match ? value.slice(0, match.index) : value).replaceAll('\\', '/');
+  const slashIndex = path.lastIndexOf('/');
+  return {
+    filename: path.slice(slashIndex + 1),
+    subfolder: path.slice(0, Math.max(slashIndex, 0)),
+    type,
+  };
 }
 
 /**
- * Render a ref back into an image widget value.
- *
- * The `[input]` suffix is emitted for every type: it is what
- * `folder_paths.annotated_filepath` reads to decide which directory to look in,
- * and omitting it makes a clipspace file resolve against the wrong root.
+ * Render a ref back into an image widget value: `subfolder/filename`, with a
+ * ` [type]` annotation only when the root is not `input`. A bare path resolves
+ * against the input directory (`folder_paths.get_annotated_filepath`).
  */
 export function formatImageWidgetValue(ref: ImageRef): string {
   const path = ref.subfolder ? `${ref.subfolder}/${ref.filename}` : ref.filename;
-  return ref.type ? `${path} [${ref.type}]` : path;
+  const type = ref.type ?? 'input';
+  return !PATH_ANNOTATION.test(ref.filename) && type !== 'input' ? `${path} [${type}]` : path;
 }
 
 /**

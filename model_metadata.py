@@ -33,9 +33,11 @@ import io
 import json
 import logging
 import os
+import stat
 import threading
 import time
 import urllib.parse
+import uuid
 
 import folder_paths
 
@@ -266,7 +268,11 @@ def _save_sidecar(model_path, sidecar):
         os.replace(tmp, path)
         # The scanned-list cache now has stale metadata for this model — drop
         # only its prefix's entries (other model types stay cached).
-        invalidate_list_cache(_prefix_for_model_path(model_path))
+        # A file under none of them (a vae, a text encoder) is in no cached
+        # list, so there is nothing to drop.
+        prefix = _prefix_for_model_path(model_path)
+        if prefix is not None:
+            invalidate_list_cache(prefix)
     except OSError as exc:
         logger.warning("Failed to write sidecar %s: %s", path, exc)
         try:
@@ -287,7 +293,15 @@ def _find_preview(model_path):
 def _preview_url(preview_path):
     if not preview_path:
         return ""
-    return PREVIEW_ROUTE + "?path=" + urllib.parse.quote(preview_path, safe="")
+    url = PREVIEW_ROUTE + "?path=" + urllib.parse.quote(preview_path, safe="")
+    # The file's mtime as a version: a refreshed lookup rewrites the preview
+    # under the same name, and a standalone server lets browsers keep a
+    # preview for a day, so without this the old picture would stay.
+    try:
+        url += "&v=" + str(int(os.path.getmtime(preview_path)))
+    except OSError:
+        pass
+    return url
 
 
 def _build_item(model_path, root, default_sub_type, sidecar):
@@ -324,6 +338,8 @@ def _build_item(model_path, root, default_sub_type, sidecar):
         # Not yet looked up. False once CivitAI has said it doesn't know the
         # file, so the frontend stops asking about it.
         "from_civitai": None,
+        # civitai | not_on_civitai | local | missing — see metadata_state().
+        "metadata_state": "missing",
     }
 
     if sidecar:
@@ -348,6 +364,7 @@ def _build_item(model_path, root, default_sub_type, sidecar):
                 and os.path.isfile(stored)
             ):
                 item["preview_url"] = _preview_url(stored)
+        item["metadata_state"] = metadata_state(model_path, sidecar)
 
     return item
 
@@ -484,16 +501,24 @@ def _has_usable_preview(model_path, sidecar):
     )
 
 
-def _needs_fetch(model_path):
-    sidecar = _load_sidecar(model_path)
+def metadata_state(model_path, sidecar):
+    """What is known about a model's metadata, from its sidecar.
+
+    * ``civitai``: identified on CivitAI.
+    * ``not_on_civitai``: looked up, and CivitAI said it has no such file.
+    * ``local``: enriched from another source (e.g. a Lora Manager sidecar
+      with a known base model and a preview it can show).
+    * ``missing``: never looked up. The only state an automatic or "fetch
+      missing" pass hashes; the others need an explicit forced lookup.
+    """
     if not sidecar:
-        return True
+        return "missing"
     civ = sidecar.get("civitai")
     if isinstance(civ, dict) and civ.get("id"):
-        return False
-    # Already hashed and confirmed absent from Civitai — don't keep re-hashing.
-    if sidecar.get("from_civitai") is False and sidecar.get("sha256"):
-        return False
+        return "civitai"
+    # Checked and confirmed absent from Civitai — don't keep re-hashing.
+    if sidecar.get("from_civitai") is False:
+        return "not_on_civitai"
     # Already enriched from another source (e.g. a Lora Manager sidecar): a known
     # base model plus a resolvable preview. Re-hashing (full SHA-256) and
     # re-querying Civitai for these is what makes the force=False refresh slow on
@@ -501,8 +526,33 @@ def _needs_fetch(model_path):
     # clobber a good one on a transient/failed lookup. Treat them as done.
     base_model = (sidecar.get("base_model") or "").strip()
     if base_model and base_model != "Unknown" and _has_usable_preview(model_path, sidecar):
-        return False
-    return True
+        return "local"
+    return "missing"
+
+
+def _needs_fetch(model_path):
+    return metadata_state(model_path, _load_sidecar(model_path)) == "missing"
+
+
+def _reusable_sha256(model_path, sidecar):
+    """A hash already on record for this exact file, or None.
+
+    The sidecar's own hash counts only when the size and mtime it recorded
+    still match the file. Anything else means hashing again.
+    """
+    try:
+        st = os.stat(model_path)
+    except OSError:
+        return None
+    stored = (sidecar or {}).get("sha256")
+    if isinstance(stored, str) and len(stored) == 64:
+        size = (sidecar or {}).get("size")
+        modified = (sidecar or {}).get("modified")
+        if (isinstance(size, int) and size == st.st_size
+                and isinstance(modified, (int, float))
+                and abs(float(modified) - st.st_mtime) < 1e-3):
+            return stored.lower()
+    return None
 
 
 # CivitAI answered that it has no model with this hash. Distinct from None,
@@ -543,7 +593,7 @@ def _select_preview(images):
     )
 
 
-def _optimize_image_to_webp(raw, out_path):
+def _optimize_image_to_webp(raw, out_file):
     from PIL import Image, ImageOps
     image = Image.open(io.BytesIO(raw))
     image = ImageOps.exif_transpose(image)
@@ -552,7 +602,67 @@ def _optimize_image_to_webp(raw, out_path):
     if image.width > PREVIEW_WIDTH:
         height = int(image.height * PREVIEW_WIDTH / image.width)
         image = image.resize((PREVIEW_WIDTH, height), Image.LANCZOS)
-    image.save(out_path, format="WEBP", quality=PREVIEW_QUALITY)
+    image.save(out_file, format="WEBP", quality=PREVIEW_QUALITY)
+
+
+class _DecodeError(Exception):
+    """The response bytes are not a usable image (as opposed to a failed write)."""
+
+
+def _decode_to_webp(raw, handle):
+    try:
+        _optimize_image_to_webp(raw, handle)
+    except OSError as exc:
+        # Pillow's decode failures are OSErrors with no errno; one with an
+        # errno came from writing the file.
+        if exc.errno is not None:
+            raise
+        raise _DecodeError(str(exc)) from exc
+
+
+def _may_write_preview(out):
+    """A preview is only ever written under a known preview extension, and
+    never through a symlink."""
+    if os.path.splitext(out)[1].lower() not in PREVIEW_EXTENSIONS:
+        return False
+    if os.path.islink(out):
+        logger.warning("Preview target %s is a symlink; skipped", out)
+        return False
+    return True
+
+
+def _write_preview(out, write):
+    """Write through a fresh temp file beside `out` and swap it in.
+
+    Opening `out` itself would truncate the inode it shares with any hard link
+    to it, changing that other copy too. Replacing the directory entry leaves
+    the old inode, and every other name for it, untouched.
+    """
+    # A short fixed-length name: one built from `out` would overflow the
+    # filesystem's component limit for a long, but valid, preview name.
+    # Not mkstemp: its 0600 file would make the preview unreadable to the
+    # other accounts and tools that could read the one it replaces.
+    tmp = os.path.join(os.path.dirname(out), f".preview-{uuid.uuid4().hex}.tmp")
+    handle = open(tmp, "xb")  # a failed create is not ours to clean up
+    try:
+        with handle:
+            write(handle)
+        # Re-checked at the write itself, not only when the work was scheduled.
+        if not _may_write_preview(out):
+            raise OSError("preview target is no longer writable")
+        try:
+            # The replacement keeps the access restrictions of what it
+            # replaces; a first preview keeps the umask's.
+            os.chmod(tmp, stat.S_IMODE(os.lstat(out).st_mode))
+        except FileNotFoundError:
+            pass
+        os.replace(tmp, out)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 async def _download_preview(session, url, media_type, model_path, sidecar):
@@ -575,43 +685,63 @@ async def _download_preview(session, url, media_type, model_path, sidecar):
     if is_video:
         ext = ".webm" if bare.endswith(".webm") else ".mp4"
         out = stem + ext
+        if not _may_write_preview(out):
+            return
         try:
-            with open(out, "wb") as handle:
-                handle.write(raw)
+            _write_preview(out, lambda handle: handle.write(raw))
             sidecar["preview_url"] = out.replace("\\", "/")
         except OSError as exc:
             logger.warning("Failed to save video preview %s: %s", out, exc)
         return
 
     out = stem + ".webp"
+    if not _may_write_preview(out):
+        return
     try:
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, _optimize_image_to_webp, raw, out)
+        await loop.run_in_executor(
+            None, _write_preview, out, lambda handle: _decode_to_webp(raw, handle)
+        )
         sidecar["preview_url"] = out.replace("\\", "/")
     except Exception as exc:
-        logger.warning("WebP transcode failed (%s); saving original", exc)
-        ext = os.path.splitext(bare)[1] or ".jpeg"
-        out = stem + ext
-        try:
-            with open(out, "wb") as handle:
-                handle.write(raw)
-            sidecar["preview_url"] = out.replace("\\", "/")
-        except OSError as oserr:
-            logger.warning("Failed to save preview %s: %s", out, oserr)
+        # An undecodable response is not a preview, and its bytes are not
+        # written anywhere: the remote URL's extension is not ours to trust.
+        if isinstance(exc, OSError):
+            logger.warning("Failed to save preview %s: %s", out, exc)
+            return
+        logger.warning("Preview from %s is not a decodable image (%s); skipped", url, exc)
+
+
+def _note_lookup_failed(model_path):
+    """Stamp a failed lookup on the model's sidecar, when it has one. A model
+    without one gets none: a sidecar would read as a lookup that answered."""
+    sidecar = _load_sidecar(model_path)
+    if isinstance(sidecar, dict):
+        sidecar["last_lookup_failed_at"] = time.time()
+        _save_sidecar(model_path, sidecar)
 
 
 async def _populate_model(session, model_path, default_sub_type, sem):
     async with sem:
-        try:
-            sha256 = await _compute_sha256(model_path)
-        except OSError as exc:
-            logger.warning("Hash failed for %s: %s", model_path, exc)
+        # Work queued before the switch went off must not hash or send.
+        if not civitai_enabled():
             return False
+        sha256 = _reusable_sha256(model_path, _load_sidecar(model_path))
+        if sha256 is None:
+            try:
+                sha256 = await _compute_sha256(model_path)
+            except OSError as exc:
+                logger.warning("Hash failed for %s: %s", model_path, exc)
+                _note_lookup_failed(model_path)
+                return False
 
+        if not civitai_enabled():
+            return False
         data = await _civitai_by_hash(session, sha256)
         if data is None:
             # A failed lookup is not an answer. Recording it as a miss would
             # stop every later pass, and the app, from ever asking again.
+            _note_lookup_failed(model_path)
             return False
 
         stem = os.path.splitext(os.path.basename(model_path))[0]
@@ -649,10 +779,11 @@ async def _populate_model(session, model_path, default_sub_type, sem):
             sidecar["sub_type"] = "diffusion_model"
         sidecar["from_civitai"] = True
         sidecar["civitai"] = data
-
         preview = _select_preview(data.get("images") or [])
         if preview and preview[0]:
             url, media_type, nsfw_level = preview
+            if not civitai_enabled():
+                return False
             await _download_preview(session, url, media_type, model_path, sidecar)
             sidecar["preview_nsfw_level"] = nsfw_level
 
@@ -702,13 +833,16 @@ def mark_running(prefix):
     state.update({"running": True, "total": 0, "processed": 0, "updated": 0})
 
 
-async def fetch_all_civitai(prefix, force=False):
+async def fetch_all_civitai(prefix, force=False, may_include=None):
     """Hash + look up every model that needs metadata; write LM-style sidecars.
 
     Concurrency-limited and runs hashing off the event loop. Idempotent: only
     models without Civitai metadata (or, with ``force``, all of them) are
     processed. Intended to be launched as a background task — callers poll
     ``get_fetch_status`` for progress.
+
+    ``may_include(model_path)`` keeps the pass to the models the account that
+    started it may see; the rest are neither hashed, looked up nor counted.
     """
     import aiohttp
 
@@ -728,7 +862,8 @@ async def fetch_all_civitai(prefix, force=False):
     # need fetching" scan runs (which reads every sidecar + preview and can be
     # slow on a large library). Files that already have metadata are skipped
     # cheaply by _needs_fetch; only the few that need it pay the hash + lookup.
-    all_files = list(_iter_model_files(prefix))
+    all_files = [entry for entry in _iter_model_files(prefix)
+                 if may_include is None or may_include(entry[0])]
     state.update({"running": True, "total": len(all_files),
                   "processed": 0, "updated": 0})
 
@@ -787,14 +922,35 @@ def resolve_model_value(prefix, value):
     return None
 
 
-# Automatic lookups waiting or in flight, per prefix: {"pending": {realpath:
-# (model_path, sub_type)}, "task": the drain task}. The request that asks only
-# queues; hashing a multi-GB checkpoint must not hold an HTTP request open.
+# Automatic lookups waiting or in flight, per queue (a prefix): {"pending":
+# {realpath: entry}, "task": the drain task}, where an entry is {"path",
+# "sub_type"}. The request that asks only queues; hashing a multi-GB
+# checkpoint must not hold an HTTP request open.
 _missing_state = {}
 
+def _missing(queue):
+    return _missing_state.setdefault(queue, {"pending": {}, "task": None})
 
-def _missing(prefix):
-    return _missing_state.setdefault(prefix, {"pending": {}, "task": None})
+
+def _enqueue(queue, model_path, sub_type):
+    """Add one model to a queue; True when it was not already waiting.
+
+    A model already waiting keeps its place.
+    """
+    state = _missing(queue)
+    real = os.path.realpath(model_path)
+    entry = state["pending"].get(real)
+    added = entry is None
+    if added:
+        entry = {"path": model_path, "sub_type": sub_type}
+        state["pending"][real] = entry
+    return added
+
+
+def _start_drain(queue):
+    state = _missing(queue)
+    if state["pending"] and (state["task"] is None or state["task"].done()):
+        state["task"] = asyncio.get_running_loop().create_task(_drain_missing(queue))
 
 
 async def fetch_missing(prefix, values):
@@ -824,15 +980,14 @@ async def fetch_missing(prefix, values):
         real = os.path.realpath(model_path)
         if real in state["pending"] or not _needs_fetch(model_path):
             continue
-        state["pending"][real] = (model_path, sub_type)
+        _enqueue(prefix, model_path, sub_type)
         queued += 1
 
     if resolved_any:
         # The frontend asks because its list lacks these files, and the scanned
         # list may predate them by up to the TTL; rescan on the next list call.
         invalidate_list_cache(prefix)
-    if state["pending"] and (state["task"] is None or state["task"].done()):
-        state["task"] = asyncio.get_running_loop().create_task(_drain_missing(prefix))
+    _start_drain(prefix)
     return {"queued": queued, "pending": len(state["pending"])}
 
 
@@ -843,27 +998,28 @@ def missing_status(prefix):
     return {"pending": len(_missing(prefix)["pending"])}
 
 
-def missing_task(prefix):
-    """The running drain for this prefix, or None. For tests to await."""
-    return _missing(prefix)["task"]
+def missing_task(queue):
+    """The running drain for this queue, or None. For tests to await."""
+    return _missing(queue)["task"]
 
 
-async def _drain_missing(prefix):
-    """Work through the prefix's pending lookups, including any queued while
+async def _drain_missing(queue):
+    """Work through the queue's pending lookups, including any queued while
     earlier ones ran. Each leaves the queue when it finishes, whatever happened."""
     import aiohttp
 
-    state = _missing(prefix)
+    state = _missing(queue)
     sem = asyncio.Semaphore(CIVITAI_CONCURRENCY)
     headers = {"User-Agent": "comfyui-mobile-frontend"}
 
-    async def worker(real, model_path, sub_type, session):
+    async def worker(real, entry, session):
         try:
             # The switch can be turned off while the queue is working through.
             if civitai_enabled():
-                await _populate_model_once(session, model_path, sub_type, sem)
+                await _populate_model_once(
+                    session, entry["path"], entry["sub_type"], sem)
         except Exception as exc:
-            logger.warning("Populate failed for %s: %s", model_path, exc)
+            logger.warning("Populate failed for %s: %s", entry["path"], exc)
         finally:
             state["pending"].pop(real, None)
 
@@ -875,10 +1031,10 @@ async def _drain_missing(prefix):
                          if real not in started]
                 if not batch:
                     break
-                started.update(real for real, _ in batch)
+                for real, entry in batch:
+                    started.add(real)
                 await asyncio.gather(*(
-                    worker(real, model_path, sub_type, session)
-                    for real, (model_path, sub_type) in batch
+                    worker(real, entry, session) for real, entry in batch
                 ))
     finally:
         state["pending"].clear()

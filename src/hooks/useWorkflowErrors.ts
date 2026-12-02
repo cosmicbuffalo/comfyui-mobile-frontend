@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
+import { accountLocalStorage } from '@/utils/accountLocalStorage';
 import { t } from '@/i18n';
 
 export interface NodeError {
@@ -48,6 +49,16 @@ interface WorkflowErrorsState {
   // here instead so it doesn't hijack the foreground — it surfaces a warning
   // marker on that tab and is promoted to `error` when the user enters the tab.
   sessionErrors: Record<string, string>;
+  // Validation errors from a run queued by a tab that was not on screen when
+  // the response arrived, kept with that tab and restored when it is entered.
+  sessionNodeErrors: Record<string, {
+    errors: Record<string, NodeError[]>;
+    byItemKey: Record<string, NodeError[]>;
+  }>;
+  setSessionNodeErrors: (
+    sessionId: string,
+    entry: { errors: Record<string, NodeError[]>; byItemKey: Record<string, NodeError[]> } | null,
+  ) => void;
   setError: (message: string | null, kind?: WorkflowErrorKind) => void;
   setNodeErrors: (
     errors: Record<string, NodeError[]>,
@@ -73,6 +84,16 @@ export const useWorkflowErrorsStore = create<WorkflowErrorsState>()(
       errorCycleIndex: 0,
       errorsDismissed: false,
       sessionErrors: {},
+      sessionNodeErrors: {},
+      setSessionNodeErrors: (sessionId, entry) => {
+        set((state) => {
+          if (!entry && !(sessionId in state.sessionNodeErrors)) return state;
+          const next = { ...state.sessionNodeErrors };
+          if (entry) next[sessionId] = entry;
+          else delete next[sessionId];
+          return { sessionNodeErrors: next };
+        });
+      },
       setError: (message, kind) => {
         set({
           error: message,
@@ -152,7 +173,7 @@ export const useWorkflowErrorsStore = create<WorkflowErrorsState>()(
     }),
     {
       name: 'workflow-errors-storage',
-      storage: createJSONStorage(() => localStorage),
+      storage: createJSONStorage(accountLocalStorage),
       partialize: (state) => ({
         error: state.error,
         errorKind: state.errorKind,

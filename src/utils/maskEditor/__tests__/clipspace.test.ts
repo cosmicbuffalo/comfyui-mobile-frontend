@@ -64,16 +64,32 @@ describe('parseImageWidgetValue', () => {
   });
 
   it('round-trips through formatImageWidgetValue', () => {
-    const value = 'clipspace/clipspace-painted-masked-9.png [input]';
+    const value = 'clipspace/clipspace-painted-masked-9.png';
     expect(formatImageWidgetValue(parseImageWidgetValue(value))).toBe(value);
+    expect(formatImageWidgetValue(parseImageWidgetValue('a/b.png [output]'))).toBe('a/b.png [output]');
+  });
+
+  it('reads an annotation case-insensitively and leaves an unknown one in the name', () => {
+    expect(parseImageWidgetValue('x.png [Output]').type).toBe('output');
+    expect(parseImageWidgetValue('x.png [foo]')).toEqual({ filename: 'x.png [foo]', subfolder: '', type: 'input' });
+  });
+
+  it('normalises backslashes in the path', () => {
+    expect(parseImageWidgetValue('a\\b\\c.png')).toEqual({ filename: 'c.png', subfolder: 'a/b', type: 'input' });
   });
 });
 
 describe('formatImageWidgetValue', () => {
-  it('always annotates the type', () => {
-    // `folder_paths.annotated_filepath` reads this suffix to pick a root
-    // directory; without it a clipspace file resolves against the wrong one.
-    expect(formatImageWidgetValue(clipspaceRef('x.png'))).toBe('clipspace/x.png [input]');
+  it('writes an input path bare, as the desktop saver does', () => {
+    // A bare path resolves against input/ (folder_paths.get_annotated_filepath),
+    // so the desktop only annotates the other roots.
+    expect(formatImageWidgetValue(clipspaceRef('x.png'))).toBe('clipspace/x.png');
+    expect(formatImageWidgetValue({ filename: 'x.png', subfolder: '', type: 'input' })).toBe('x.png');
+  });
+
+  it('annotates an output or temp root', () => {
+    expect(formatImageWidgetValue({ filename: 'x.png', subfolder: 'sub', type: 'output' })).toBe('sub/x.png [output]');
+    expect(formatImageWidgetValue({ filename: 'x.png', subfolder: '', type: 'temp' })).toBe('x.png [temp]');
   });
 });
 

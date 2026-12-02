@@ -1,12 +1,15 @@
 """Stable opaque aliases for output filename_prefix widget values."""
 
-import json
-import os
 import secrets
 import threading
 from typing import Any
 
-from json_cache_io import atomic_write_json, now_ms as _now_ms
+from json_cache_io import (
+    atomic_write_json,
+    migrate_legacy_cache as _migrate_legacy_cache,
+    now_ms as _now_ms,
+    read_json_dict,
+)
 
 
 ALIAS_PREFIX = "mp-"
@@ -18,10 +21,8 @@ def _empty_cache() -> dict[str, Any]:
 
 
 def _load(cache_path: str) -> dict[str, Any]:
-    try:
-        with open(cache_path, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    data = read_json_dict(cache_path)
+    if data is None:
         return _empty_cache()
     aliases = data.get("aliases")
     if not isinstance(aliases, dict):
@@ -38,21 +39,8 @@ def _save(cache_path: str, cache: dict[str, Any]) -> None:
 
 
 def migrate_legacy_cache(cache_path: str, legacy_paths: list[str]) -> bool:
-    """Seed the durable cache from a legacy location once, if it doesn't exist yet.
-
-    Runs only while the destination is absent so a later edit can't be clobbered
-    by a stale legacy copy on the next startup.
-    """
-    with _LOCK:
-        if os.path.exists(cache_path):
-            return False
-        for legacy_path in legacy_paths:
-            if not legacy_path or os.path.abspath(legacy_path) == os.path.abspath(cache_path):
-                continue
-            if os.path.isfile(legacy_path):
-                _save(cache_path, _load(legacy_path))
-                return True
-        return False
+    return _migrate_legacy_cache(
+        cache_path, legacy_paths, lock=_LOCK, load=_load, save=_save)
 
 
 def ensure_aliases(cache_path: str, prefixes: list[str]) -> dict[str, str]:

@@ -7,6 +7,7 @@ vi.mock('@/api/client', async (importOriginal) => {
   return {
     ...actual,
     getUserImages: vi.fn(async () => []),
+    getFolderSummary: vi.fn(async () => ({ folderCount: 0, imageCount: 0, videoCount: 0, previews: [] })),
     searchUserImagesByPrompt: vi.fn(async () => []),
     copyFileToInput: vi.fn(async () => ({ name: 'foo.png', subfolder: '', type: 'input' })),
     uploadImageFile: vi.fn(async () => ({ name: 'foo.png', subfolder: '', type: 'input' })),
@@ -151,11 +152,14 @@ describe('InputFilePicker options menu', () => {
     expect(getUserImagesMock.mock.calls.at(-1)?.[6]).toBe(true);
 
     await act(async () => {
-      document.querySelector<HTMLDivElement>('.file-card-grid-item > div')?.click();
+      document
+        .querySelector<HTMLDivElement>('.file-card-grid-item > div')
+        ?.click();
     });
     await flushUntil(() => onPick.mock.calls.length > 0);
 
-    expect(onPick).toHaveBeenCalledWith('.hidden/reference.png [input]', 'input');
+    // Third arg: the file's own hidden flag, captured at pick time.
+    expect(onPick).toHaveBeenCalledWith('.hidden/reference.png [input]', 'input', true);
     const pickedValue = onPick.mock.calls[0]?.[0] as string;
 
     vi.stubGlobal('matchMedia', vi.fn(() => ({
@@ -242,12 +246,99 @@ describe('InputFilePicker options menu', () => {
     expect(copyFileToInputMock).toHaveBeenCalledWith('foo.png', 'output', { overwrite: true });
     expect(uploadImageFileMock).not.toHaveBeenCalled();
     expect(fetchSpy).not.toHaveBeenCalled();
-    expect(onPick).toHaveBeenCalledWith('foo.png', 'output');
+    expect(onPick).toHaveBeenCalledWith('foo.png', 'output', false);
 
     // Restore shared mocks so later tests see the default empty resolution.
     vi.unstubAllGlobals();
     getUserImagesMock.mockReset();
     if (prevGetUserImages) getUserImagesMock.mockImplementation(prevGetUserImages);
+  });
+
+  it('does not keep listing rows from the previous source tappable while the new source loads', async () => {
+    const outputFile: FileItem = {
+      id: 'output/rendered.png',
+      name: 'rendered.png',
+      type: 'image',
+      fullUrl: '/view?filename=rendered.png&type=output',
+    };
+    getUserImagesMock.mockReset();
+    getUserImagesMock.mockImplementation(async (source) => (source === 'output' ? [outputFile] : new Promise<FileItem[]>(() => {})));
+    const onPick = vi.fn();
+
+    await act(async () => {
+      root.render(<InputFilePicker open defaultSource="output" onClose={() => {}} onPick={onPick} />);
+    });
+    await flushUntil(() => document.querySelector('.file-card-grid-item > div') !== null);
+
+    const inputsTab = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('.input-picker-source-toggle button'),
+    ).find((button) => button.textContent === 'Inputs');
+    await act(async () => {
+      inputsTab?.click();
+    });
+
+    expect(document.querySelector('.file-card-grid-item')).toBeNull();
+    expect(onPick).not.toHaveBeenCalled();
+
+    getUserImagesMock.mockReset();
+    getUserImagesMock.mockImplementation(async () => []);
+  });
+
+  it('does not keep the previous source\'s rows tappable after closing and reopening on another source', async () => {
+    const outputFile: FileItem = {
+      id: 'output/rendered.png',
+      name: 'rendered.png',
+      type: 'image',
+      fullUrl: '/view?filename=rendered.png&type=output',
+    };
+    getUserImagesMock.mockReset();
+    getUserImagesMock.mockImplementation(async (source) => (source === 'output' ? [outputFile] : new Promise<FileItem[]>(() => {})));
+    const onPick = vi.fn();
+
+    await act(async () => {
+      root.render(<InputFilePicker open defaultSource="output" onClose={() => {}} onPick={onPick} />);
+    });
+    await flushUntil(() => document.querySelector('.file-card-grid-item > div') !== null);
+    await act(async () => {
+      root.render(<InputFilePicker open={false} defaultSource="input" onClose={() => {}} onPick={onPick} />);
+    });
+    await act(async () => {
+      root.render(<InputFilePicker open defaultSource="input" onClose={() => {}} onPick={onPick} />);
+    });
+
+    expect(document.querySelector('.file-card-grid-item')).toBeNull();
+    expect(onPick).not.toHaveBeenCalled();
+
+    getUserImagesMock.mockReset();
+    getUserImagesMock.mockImplementation(async () => []);
+  });
+
+  it('lists a fresh set of rows after closing and reopening on the same source', async () => {
+    const inputFile: FileItem = {
+      id: 'input/photo.png',
+      name: 'photo.png',
+      type: 'image',
+      fullUrl: '/view?filename=photo.png&type=input',
+    };
+    getUserImagesMock.mockReset();
+    getUserImagesMock.mockImplementation(async () => [inputFile]);
+
+    await act(async () => {
+      root.render(<InputFilePicker open defaultSource="input" onClose={() => {}} onPick={() => {}} />);
+    });
+    await flushUntil(() => document.querySelector('.file-card-grid-item > div') !== null);
+    await act(async () => {
+      root.render(<InputFilePicker open={false} defaultSource="input" onClose={() => {}} onPick={() => {}} />);
+    });
+    await act(async () => {
+      root.render(<InputFilePicker open defaultSource="input" onClose={() => {}} onPick={() => {}} />);
+    });
+    await flushUntil(() => document.querySelector('.file-card-grid-item > div') !== null);
+
+    expect(document.querySelector('.file-card-grid-item')).not.toBeNull();
+
+    getUserImagesMock.mockReset();
+    getUserImagesMock.mockImplementation(async () => []);
   });
 
   it('lists the whole tree recursively when the favorites filter is on', async () => {
@@ -314,6 +405,19 @@ describe('InputFilePicker options menu', () => {
     });
     getUserImagesMock.mockReset();
     if (prevGetUserImages) getUserImagesMock.mockImplementation(prevGetUserImages);
+  });
+
+  it('covers the Run bar and keeps its search toolbar under the list', async () => {
+    await act(async () => {
+      root.render(<InputFilePicker open onClose={() => {}} onPick={() => {}} layer="over" />);
+    });
+    const modal = document.querySelector<HTMLElement>('.fullscreen-widget-modal')!;
+    expect(modal.dataset.layer).toBe('over');
+    const toolbar = document.querySelector<HTMLElement>('.input-picker-toolbar')!;
+    expect(toolbar.style.bottom).toBe('-1rem');
+    expect(toolbar.classList.contains('sticky')).toBe(true);
+    // Nothing of the picker renders after the toolbar.
+    expect(toolbar.nextElementSibling).toBeNull();
   });
 
   it('uses an opaque fullscreen background', async () => {
@@ -459,10 +563,67 @@ describe('InputFilePicker options menu', () => {
 
     // The value committed is the held file, and the viewer stands down for it.
     // Same value the grid's own tap commits, annotation and all.
-    expect(onPick).toHaveBeenCalledWith('reference/candidate.png [input]', 'input');
+    expect(onPick).toHaveBeenCalledWith('reference/candidate.png [input]', 'input', false);
     expect(useImageViewerStore.getState().viewerOpen).toBe(false);
     // The offer belongs to that viewing session and must not outlive it.
     expect(useImageViewerStore.getState().viewerPickAction).toBeNull();
+  });
+
+  it('tells the viewer which item is the one already committed', async () => {
+    // The grid rings the committed file; the viewer has to be able to say the
+    // same thing, or paging onto it reads as just another candidate.
+    getUserImagesMock.mockClear();
+    const held: FileItem = {
+      id: 'input/reference/candidate.png',
+      name: 'candidate.png',
+      type: 'image',
+      fullUrl: '/view?filename=candidate.png&subfolder=reference&type=input',
+    };
+    const other: FileItem = {
+      id: 'input/reference/other.png',
+      name: 'other.png',
+      type: 'image',
+      fullUrl: '/view?filename=other.png&subfolder=reference&type=input',
+    };
+    getUserImagesMock.mockResolvedValueOnce([held, other]);
+
+    await act(async () => {
+      root.render(
+        <InputFilePicker
+          open
+          onClose={() => {}}
+          onPick={() => {}}
+          selectedValue="reference/candidate.png [input]"
+        />,
+      );
+    });
+    await flushUntil(() => document.querySelector('.file-card-grid-item > div') !== null);
+    const card = document.querySelector<HTMLElement>('.file-card-grid-item > div');
+
+    vi.useFakeTimers();
+    const pointerDown = new MouseEvent('pointerdown', {
+      bubbles: true,
+      button: 0,
+      clientX: 10,
+      clientY: 10,
+    });
+    Object.defineProperties(pointerDown, {
+      pointerId: { value: 1 },
+      isPrimary: { value: true },
+    });
+    await act(async () => {
+      card?.dispatchEvent(pointerDown);
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    vi.useRealTimers();
+
+    const pick = useImageViewerStore.getState().viewerPickAction;
+    expect(pick?.selectedLabel).toBe('Keep selected');
+    const images = useImageViewerStore.getState().viewerImages;
+    const shownHeld = images.find((image) => image.filename === 'candidate.png')!;
+    const shownOther = images.find((image) => image.filename === 'other.png')!;
+    expect(pick?.isSelected?.(shownHeld)).toBe(true);
+    expect(pick?.isSelected?.(shownOther)).toBe(false);
   });
 
   it('shows favourite and reject marks the listing reports', async () => {

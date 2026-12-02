@@ -89,6 +89,7 @@ describe('boundary edit actions', () => {
   beforeEach(() => {
     useWorkflowStore.setState({
       workflow: null,
+      nodeTypes: null,
       scopeStack: [{ type: 'root' }],
       itemKeyByPointer: {},
       pointerByHierarchicalKey: {},
@@ -174,6 +175,20 @@ describe('boundary edit actions', () => {
     expect(def?.nodes.find((n) => n.id === 2)?.outputs[0]?.links).toBeNull();
     expect(def?.nodes.find((n) => n.id === 4)?.outputs[0]?.links).toEqual([10]);
     expect(def?.outputs?.[0]?.linkIds).toEqual([10]);
+  });
+
+  it('boundary links carry the inner slot type, as stock SubgraphInput/SubgraphOutput.connect write', () => {
+    enterScope(makeSubgraphWorkflow({
+      inputs: [{ id: 'i1', name: 'any', type: '*', linkIds: [7] }],
+      outputs: [{ id: 'o1', name: 'any', type: '*', linkIds: [9] }],
+    }));
+
+    useWorkflowStore.getState().connectBoundaryInput(0, [{ nodeKey: innerKey(3), inputSlot: 0 }]);
+    useWorkflowStore.getState().connectBoundaryOutput(0, { nodeKey: innerKey(4), outputSlot: 0 });
+
+    const links = currentDef()?.links ?? [];
+    expect(links.find((l) => l.origin_id === -10)?.type).toBe('CLIP');
+    expect(links.find((l) => l.target_id === -20)?.type).toBe('IMAGE');
   });
 
   it('connectBoundaryOutput(null) disconnects the slot', () => {

@@ -1,5 +1,7 @@
 import type { Workflow, WorkflowNode, NodeTypes, NodeTypeDefinition } from '@/api/types';
 import { buildDefaultConnectionInputs } from '@/utils/workflowInputs';
+import { isNodeTypeShownInSearch } from '@/utils/nodeTypeSearch';
+import { matchTypeOutputSearchTypes } from '@/utils/matchType';
 
 function normalizeTypeTokens(value: unknown): string[] {
   if (value == null) return [];
@@ -97,6 +99,25 @@ export function areTypesCompatible(typeA: unknown, typeB: unknown): boolean {
 }
 
 /**
+ * The type a new link carries: stock `commonType` (litegraph utils/type.ts),
+ * which connectSlots uses as `commonType(input, output) || input || output`.
+ */
+export function commonSlotType(...types: unknown[]): string | undefined {
+  const keys = types.map((type) => (Array.isArray(type) ? type.join(',') : type));
+  if (!keys.every((key): key is string => typeof key === 'string')) return undefined;
+  const withoutWildcards = keys.filter((key) => key !== '*');
+  if (withoutWildcards.length === 0) return '*';
+  const counts: Record<string, number> = {};
+  for (const list of withoutWildcards.map((type) => type.split(','))) {
+    for (const item of new Set(list)) counts[item] = (counts[item] ?? 0) + 1;
+  }
+  const combined = Object.entries(counts)
+    .filter(([, count]) => count === withoutWildcards.length)
+    .map(([key]) => key);
+  return combined.length === 0 ? undefined : combined.join(',');
+}
+
+/**
  * Check if two types are compatible but ONLY via the "*" wildcard token.
  * Returns true when at least one side has "*", types are compatible,
  * and there is no concrete type overlap.
@@ -157,9 +178,11 @@ export function findCompatibleNodeTypesForInput(
   const results: Array<{ typeName: string; def: NodeTypeDefinition; outputIndex: number }> = [];
 
   for (const [typeName, def] of Object.entries(nodeTypes)) {
+    if (!isNodeTypeShownInSearch(def)) continue;
     const outputs = def.output ?? [];
+    const matchTypes = matchTypeOutputSearchTypes(def);
     for (let i = 0; i < outputs.length; i++) {
-      if (areTypesCompatible(outputs[i], inputType)) {
+      if (areTypesCompatible(matchTypes[i] ?? outputs[i], inputType)) {
         results.push({ typeName, def, outputIndex: i });
         break; // Only include first compatible output per type
       }
@@ -191,6 +214,7 @@ export function findCompatibleNodeTypesForOutput(
   const results: Array<{ typeName: string; def: NodeTypeDefinition; inputIndex: number; inputName: string; inputType: string }> = [];
 
   for (const [typeName, def] of Object.entries(nodeTypes)) {
+    if (!isNodeTypeShownInSearch(def)) continue;
     const connectableInputs = getConnectableInputSlots(def);
     for (const input of connectableInputs) {
       if (areTypesCompatible(outputType, input.inputType)) {

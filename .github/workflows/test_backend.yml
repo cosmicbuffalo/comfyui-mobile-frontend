@@ -2,7 +2,7 @@ name: Backend Tests
 
 on:
   push:
-    branches: [main, 'release-*']
+    branches: [main, dev, 'release-*']
   pull_request:
   # Called by release.yml, which publishes only after this passes.
   workflow_call:
@@ -24,5 +24,5 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install pytest pillow
+      - run: pip install pytest pillow pytest-asyncio aiohttp
       - run: python -m pytest -v

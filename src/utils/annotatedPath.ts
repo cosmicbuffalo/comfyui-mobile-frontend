@@ -17,8 +17,9 @@
  *    top-level input files anyway (`os.listdir(input_dir)`), so anything in a
  *    subfolder could never appear in the list.
  *
- * The mask editor produces exactly this shape:
- * `clipspace/clipspace-painted-masked-<ts>.png [input]`.
+ * Mask editor saves made before 3.5.0 have exactly this shape:
+ * `clipspace/clipspace-painted-masked-<ts>.png [input]`; current ones, like the
+ * desktop's, are bare (see isServerResolvedPath).
  */
 
 const PATH_ANNOTATION = /\s\[(input|output|temp)\]$/;
@@ -70,7 +71,7 @@ export function isAnnotatedPath(value: string): boolean {
  * Annotating states the directory outright, which is how ComfyUI itself
  * addresses such a file: `folder_paths.get_annotated_filepath` resolves it, and
  * `LoadImage.VALIDATE_INPUTS` checks `exists_annotated_filepath` rather than
- * combo membership. It is the shape the mask editor already writes.
+ * combo membership.
  *
  * Top-level files are left bare — they ARE in the option list, and bare is what
  * desktop ComfyUI writes for them.
@@ -79,4 +80,23 @@ export function annotateInputPath(path: string): string {
   if (!path || isAnnotatedPath(path)) return path;
   const hasSubfolder = path.replace(/\\/g, '/').includes('/');
   return hasSubfolder ? `${path} [input]` : path;
+}
+
+const MEDIA_UPLOAD_FLAGS = ['image_upload', 'animated_image_upload', 'video_upload', 'audio_upload'] as const;
+
+/** A combo the node fills from an upload picker, i.e. one whose values are input media files. */
+export function isMediaUploadCombo(inputOptions: Record<string, unknown> | undefined): boolean {
+  return MEDIA_UPLOAD_FLAGS.some((flag) => Boolean(inputOptions?.[flag]));
+}
+
+/**
+ * True when a combo value is resolved by path on the server rather than by
+ * option-list membership: any annotated value, or, on a media-upload combo, an
+ * input path with a subfolder. object_info lists top-level input files only,
+ * so the desktop missing-media scan leaves a subfolder path unflagged whether
+ * or not it carries `[input]` -- and the desktop mask editor writes it bare.
+ */
+export function isServerResolvedPath(value: string, inputOptions: Record<string, unknown> | undefined): boolean {
+  if (isAnnotatedPath(value)) return true;
+  return isMediaUploadCombo(inputOptions) && value.replace(/\\/g, '/').includes('/');
 }

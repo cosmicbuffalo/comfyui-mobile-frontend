@@ -69,6 +69,19 @@ def test_long_cache_only_with_a_cache_bust_token(output_dir):
     assert busted.headers['Cache-Control'] == 'private, max-age=86400'
 
 
+def test_account_scoped_video_is_not_stored(output_dir, monkeypatch):
+    async def allow_read(*_args):
+        return False
+
+    monkeypatch.setattr(routes._mobile_auth, 'is_enabled', lambda: True)
+    monkeypatch.setattr(routes, '_read_denied_async', allow_read)
+
+    response = _get({'filename': 'clip.mp4', 'cb': 'abc123'})
+
+    assert response.kind == 'file'
+    assert response.headers['Cache-Control'] == 'private, no-store'
+
+
 @pytest.mark.parametrize(
     'query, expected',
     [

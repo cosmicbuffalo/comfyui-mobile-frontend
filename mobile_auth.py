@@ -1,4 +1,4 @@
-"""Soft dependency on the optional comfyui-multiuser auth node.
+"""Soft dependency on the upcoming comfyui-multiuser auth node.
 
 The auth node exposes a small, stable contract that this node consumes.
 Everything here is the *consumer* half: when
@@ -22,7 +22,9 @@ Four rules govern this module:
    outputs would be the worse loss), `can_modify_file` → the `can_read_file` answer (stricter than
    nothing), `badge_for_file` / `prompt_owner` / `folder_badges` / the
    `*_tags` reporters → an empty, honest report, `virtually_deleted_paths`
-   → empty, `virtual_delete_file`, `can_access_model`, `can_create_folder` and
+   → empty, `releases_deleted_files` → False and `file_deleted` → a no-op
+   (the row a delete leaves is what every delete left before),
+   `virtual_delete_file`, `can_access_model`, `can_create_folder` and
    `assign_new_folder` → False (refuse rather than pretend or grant),
    `prompt_owner_or_unknown` →
    `OWNER_UNKNOWN`. Two exceptions in the other direction are deliberate:
@@ -129,6 +131,18 @@ def current_user():
         return None
 
 
+
+def capture_session_viewer():
+    """Return live authorization for a gated websocket, when supported."""
+    api = _resolve()
+    if api is None:
+        return None
+    try:
+        return api.capture_session_viewer()
+    except Exception as exc:
+        _warn_once(exc)
+        return None
+
 def may_change_server_settings() -> bool:
     """Whether the requesting user may flip a server-wide switch (telemetry,
     CivitAI lookups): anyone on a single-user server, only an admin when the
@@ -205,10 +219,10 @@ def can_manage_hidden(user=None) -> bool:
 
 
 def register_hidden_file_provider(provider) -> bool:
-    return _register_optional_provider(provider, 'register_hidden_file_provider')
+    return _register_optional('register_hidden_file_provider', provider)
 
 
-def _register_optional_provider(provider, name: str) -> bool:
+def _register_optional(name: str, *args) -> bool:
     """Shared soft-dependency registration for hidden-state providers.
 
     Registration runs at node load and must never take the node down: a
@@ -225,7 +239,7 @@ def _register_optional_provider(provider, name: str) -> bool:
         register = getattr(api, name, None)
         if register is None:
             return False
-        register(provider)
+        register(*args)
     except Exception as exc:
         print(f"{_LOG_PREFIX} {name} failed: {exc}", flush=True)
         return False
@@ -234,12 +248,12 @@ def _register_optional_provider(provider, name: str) -> bool:
 
 def register_hidden_workflow_provider(provider) -> bool:
     """Offer the hidden-workflow callback; False when no auth node needs it."""
-    return _register_optional_provider(provider, 'register_hidden_workflow_provider')
+    return _register_optional('register_hidden_workflow_provider', provider)
 
 
 def register_hidden_model_provider(provider) -> bool:
     """Offer the hidden-model callback; False when no auth node needs it."""
-    return _register_optional_provider(provider, 'register_hidden_model_provider')
+    return _register_optional('register_hidden_model_provider', provider)
 
 
 def register_user_deleted_hook(hook) -> bool:
@@ -251,42 +265,13 @@ def register_user_deleted_hook(hook) -> bool:
     distinguish or needs to — without the hook this node's per-account
     state simply lives on, which is exactly the pre-hook behaviour.
     """
-    return _register_optional_provider(hook, 'register_user_deleted_hook')
+    return _register_optional('register_user_deleted_hook', hook)
 
 
-def allow_public_route(method: str, path: str) -> bool:
-    """Ask the auth node to let one of our routes through unauthenticated.
 
-    For `/mobile/api/presence` and nothing else: a client deciding whether it
-    needs *admin* credentials to add this server has to know whether this node
-    is installed, and it cannot learn that through a gate that denies everyone
-    before sign-in.
-
-    Returns whether the exemption was recorded. False is the ordinary answer on
-    a server with no auth node — there is no gate, so the route already
-    answers — and also covers an auth node predating the registration API,
-    where the honest outcome is that the probe stays gated rather than that
-    this node forces itself open.
-    """
-    api = _resolve()
-    if api is None:
-        return False
-    try:
-        # getattr, not a broad AttributeError catch: an AttributeError raised
-        # INSIDE a present allow_public_route is a refusal/bug to report, not
-        # evidence that the auth node predates the API. (Inside the try: a
-        # broken provider raises on ANY attribute access.)
-        register = getattr(api, "allow_public_route", None)
-        if register is None:
-            return False
-        register(method, path, source="comfyui-mobile-frontend")
-        return True
-    except Exception as exc:
-        # A refusal is the auth node's call to make; never treat it as fatal.
-        print(f"{_LOG_PREFIX} public route {method} {path} refused: {exc}",
-              flush=True)
-        return False
-
+def declare_multiuser_aware() -> bool:
+    """Declare at startup that CueForge's routes have per-account guards."""
+    return _register_optional('declare_multiuser_aware')
 
 def prompt_owner(prompt_tuple):
     """The account a queued job belongs to, or None.
@@ -311,6 +296,32 @@ def prompt_owner(prompt_tuple):
     except Exception as exc:
         _warn_once(exc)
         return None
+
+
+def workflow_path_deleted(path: str, user=None) -> bool:
+    """Tell the auth node one of our routes deleted a saved workflow or a
+    workflow folder (`path` relative to the account's workflows folder), so its
+    publish and role tags, and those of everything beneath it, go with it.
+
+    Tags are keyed by path: left behind, they would publish or restrict
+    whatever is saved at that path next. Stock's `/userdata` delete is followed
+    by the auth node itself; this covers our own folder-delete route.
+
+    Feature-detected: an auth node from before `workflow_path_deleted` simply
+    keeps its tags, as it always has. True when the node took the call.
+    """
+    api = _resolve()
+    if api is None:
+        return False
+    hook = getattr(api, "workflow_path_deleted", None)
+    if not callable(hook):
+        return False
+    try:
+        hook(path, user=user)
+        return True
+    except Exception as exc:
+        _warn_once(exc)
+        return False
 
 
 OWNER_UNKNOWN = object()
@@ -372,6 +383,26 @@ def can_modify_file(path: str, user=None) -> bool:
         # which is stricter than nothing and never blocks a single-user setup.
         check = getattr(api, "can_modify_file", None)
         return can_read_file(path, user=user) if check is None else bool(check(path, user=user))
+    except Exception as exc:
+        _warn_once(exc)
+        return False
+
+
+def owns_file(destination: str, user=None) -> bool:
+    """Whether a write to ``destination`` replaces nothing but this viewer's own file.
+
+    Only a file's owner may replace it, an admin included: when this is False
+    the route writes under a new name instead. Forwards to the node's public
+    ``api.owns_file``. No node or a disabled one → True (nothing to protect). A
+    node that raises → False (rule 4): do not replace the file.
+    """
+    api = _resolve()
+    if api is None:
+        return True
+    try:
+        if not api.is_enabled():
+            return True
+        return bool(api.owns_file(destination, user=user))
     except Exception as exc:
         _warn_once(exc)
         return False
@@ -483,6 +514,52 @@ def clear_virtual_deletes(path: str) -> None:
         _warn_once(exc)
 
 
+def releases_deleted_files() -> bool:
+    """Whether the auth node can be told a file is gone (`file_deleted`).
+
+    A capability check, so a caller hashes the files it is about to delete
+    only when someone will use the answer. False with no node, a disabled one,
+    one predating the call, or one that raises.
+    """
+    api = _resolve()
+    if api is None:
+        return False
+    try:
+        return bool(api.is_enabled()) and callable(getattr(api, "file_deleted", None))
+    except Exception as exc:
+        _warn_once(exc)
+        return False
+
+
+def file_deleted(path: str, content_id: str) -> None:
+    """Tell the auth node a file this request removed is gone.
+
+    `content_id` is the file's identity in the node's own scheme, computed
+    before the bytes went (`mobile_file_state.content_id` is that scheme). The
+    node releases its ownership row unless another file still carries the same
+    bytes -- a copy made into the inputs, say -- so a deleted output does not
+    stay attributed, and published, for good. Call only after the delete
+    succeeded: released early, a failed delete would leave an input nobody
+    owns, which is the shared pool.
+
+    Housekeeping, never a gate: no node, a disabled one, one predating the
+    call, or one that raises leaves the row where it was, which is what every
+    delete did before.
+    """
+    api = _resolve()
+    if api is None or not content_id:
+        return
+    try:
+        if not api.is_enabled():
+            return
+        notify = getattr(api, "file_deleted", None)
+        if notify is None:
+            return
+        notify(path, content_id)
+    except Exception as exc:
+        _warn_once(exc)
+
+
 def badge_for_file(path: str, user=None):
     """Ownership badge for this file, or None when there is nothing to show."""
     api = _resolve()
@@ -521,6 +598,121 @@ def can_access_model(rel_path: str, user=None) -> bool:
         return False
 
 
+def shared_workflow_files(user) -> list:
+    """`[(rel, abs_path)]` of other accounts' workflows this viewer is granted.
+
+    `rel` is how the stock /userdata listing names them (`shared/<author>/…`),
+    so a client opens one exactly as it opens its own. Empty with no auth node,
+    with the gate off, and on an auth node predating the call: the safe answer
+    to "what else may this viewer read" is nothing.
+    """
+    api = _resolve()
+    if api is None:
+        return []
+    try:
+        if not api.is_enabled():
+            return []
+        lister = getattr(api, 'shared_workflow_files', None)
+        if lister is None:
+            return []
+        files = lister(user=user)
+    except Exception as exc:
+        _warn_once(exc)
+        return []
+    out = []
+    for item in files or []:
+        if (isinstance(item, (list, tuple)) and len(item) == 2
+                and all(isinstance(part, str) for part in item)):
+            out.append((item[0], item[1]))
+    return out
+
+
+def workflow_usage_files(user) -> list:
+    """`[{"rel", "path", "rulePath", "owner"}]`: other accounts' workflows to
+    search when this viewer asks where a model is used.
+
+    The auth node decides the set: for an admin every account's workflows,
+    for anyone else exactly what `shared_workflow_files` grants. `rel` is the
+    `shared/<author>/…` name a client opens, `rulePath` the
+    `<tree>/workflows/<rel>` path hide rules are written against, and `owner`
+    `{"id", "username"}` -- what the auth node's shared listing already names
+    to this viewer -- or None.
+
+    An auth node predating the call falls back to `shared_workflow_files`
+    with no owners, so an admin there sees what they saw before. Empty with
+    no auth node, with the gate off, and on any error.
+    """
+    api = _resolve()
+    if api is None:
+        return []
+    try:
+        if not api.is_enabled():
+            return []
+        lister = getattr(api, 'workflow_usage_files', None)
+        if lister is None:
+            return [{'rel': rel, 'path': path, 'rulePath': None, 'owner': None}
+                    for rel, path in shared_workflow_files(user)]
+        files = lister(user=user)
+    except Exception as exc:
+        _warn_once(exc)
+        return []
+    out = []
+    for item in files or []:
+        if not isinstance(item, dict):
+            continue
+        rel, path = item.get('rel'), item.get('path')
+        if not (isinstance(rel, str) and isinstance(path, str)):
+            continue
+        rule_path = item.get('rulePath')
+        owner = item.get('owner')
+        if not (isinstance(owner, dict) and isinstance(owner.get('id'), str)
+                and isinstance(owner.get('username'), str)):
+            owner = None
+        out.append({
+            'rel': rel,
+            'path': path,
+            'rulePath': rule_path if isinstance(rule_path, str) else None,
+            'owner': {'id': owner['id'], 'username': owner['username']} if owner else None,
+        })
+    return out
+
+
+def _lookup_account(user_id, user):
+    api = _resolve()
+    if api is None or not user_id:
+        return None
+    try:
+        if not api.is_enabled():
+            return None
+        lookup = getattr(api, 'account_label', None)
+        if lookup is None:
+            return None
+        label = lookup(user_id, user=user)
+    except Exception as exc:
+        _warn_once(exc)
+        return None
+    if not isinstance(label, dict) or not isinstance(label.get('username'), str):
+        return None
+    return label
+
+
+def account_label(user_id, user=None):
+    """`{"id", "username", "isAdmin"}` naming an account, or None.
+
+    The auth node answers only to an admin or to the account itself. None
+    with no auth node, with the gate off, on an auth node predating the call,
+    and on any error: naming nobody is the safe default.
+    """
+    label = _lookup_account(user_id, user)
+    if label is None:
+        return None
+    return {
+        'id': str(label.get('id') or user_id),
+        'username': label['username'],
+        'isAdmin': bool(label.get('isAdmin')),
+    }
+
+
 def model_role_tags(rel_paths) -> dict:
     """Which roles govern each of these models: `{rel: {roles, restricted}}`.
 
@@ -546,6 +738,55 @@ def model_role_tags(rel_paths) -> dict:
     return tags if isinstance(tags, dict) else {}
 
 
+class TaggingUnavailable(Exception):
+    """The auth node is on but cannot tag a model (too old, or it raised)."""
+
+
+def model_access_roles(user=None) -> list:
+    """Role names a model can be tagged with, for an admin. [] without the gate."""
+    api = _resolve()
+    if api is None:
+        return []
+    try:
+        if not api.is_enabled():
+            return []
+        listing = getattr(api, 'model_access_roles', None)
+        if listing is None:
+            return []
+        names = listing(user=user)
+    except Exception as exc:
+        _warn_once(exc)
+        return []
+    return [name for name in names or [] if isinstance(name, str)]
+
+
+def tag_model_path(rel_path, role_names, user=None) -> list:
+    """Tag a model before it is published, failing closed.
+
+    Returns the stored tags. With no auth node, or the gate off, there is
+    nothing to tag and it returns []. With the gate on, an auth node predating
+    the call, a refused viewer, or any error raises TaggingUnavailable, so the
+    caller never publishes a model whose tags it could not set.
+    """
+    api = _resolve()
+    if api is None:
+        return []
+    try:
+        enabled = api.is_enabled()
+    except Exception as exc:
+        raise TaggingUnavailable(str(exc)) from exc
+    if not enabled:
+        return []
+    tag = getattr(api, 'tag_model_path', None)
+    if tag is None:
+        raise TaggingUnavailable('auth node too old to tag models')
+    try:
+        stored = tag(rel_path, list(role_names or []), user=user)
+    except Exception as exc:
+        raise TaggingUnavailable(str(exc)) from exc
+    return list(stored or [])
+
+
 def filter_files(paths, user=None) -> list:
     """Drop files the current user may not see. Pass-through when disabled.
 
@@ -562,6 +803,23 @@ def filter_files(paths, user=None) -> list:
         _warn_once(exc)
         # Deny rather than disclose: an erroring filter returning everything is
         # exactly the leak this module exists to prevent.
+        return []
+
+
+def filter_asset_files(paths, tree, user=None) -> list:
+    """Scope a media listing using the provider's policy for that tree."""
+    if tree == "output":
+        return filter_files(paths, user=user)
+    api = _resolve()
+    if api is None:
+        return list(paths)
+    try:
+        if not api.is_enabled():
+            return list(paths)
+        filter_assets = getattr(api, "filter_asset_files", None)
+        return list(filter_assets(paths, tree=tree, user=user)) if filter_assets else []
+    except Exception as exc:
+        _warn_once(exc)
         return []
 
 

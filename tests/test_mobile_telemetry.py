@@ -380,3 +380,14 @@ def test_the_error_middleware_counts_server_failures_however_they_surface(home, 
     except (_HTTPException, RuntimeError):
         pass
     assert telemetry._hour["request_failures"] == counted
+
+
+def test_multiuser_flag_needs_the_sign_in_node_not_a_similar_module_name(monkeypatch):
+    import mobile_auth
+    monkeypatch.setitem(sys.modules, "some_pack_multiuser_helpers", SimpleNamespace())
+    monkeypatch.setattr(mobile_auth, "_resolved", True)
+    monkeypatch.setattr(mobile_auth, "_api", None)
+    assert telemetry._multiuser_installed() is False
+
+    monkeypatch.setattr(mobile_auth, "_api", SimpleNamespace())
+    assert telemetry._multiuser_installed() is True

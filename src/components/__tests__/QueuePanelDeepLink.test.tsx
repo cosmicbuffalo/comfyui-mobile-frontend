@@ -5,6 +5,7 @@ import { QueuePanel } from '@/components/QueuePanel';
 import { resetHistoryModuleState, useHistoryStore } from '@/hooks/useHistory';
 import { resetQueueModuleState } from '@/hooks/useQueue';
 import { useNavigationStore } from '@/hooks/useNavigation';
+import { useOutputsStore } from '@/hooks/useOutputs';
 import {
   useNotificationDeepLinkListeners,
   useNotificationDeepLinkStore,
@@ -83,9 +84,13 @@ describe('QueuePanel prompt_id deep link', () => {
       if (url.includes('/queue')) {
         return emptyJson({ queue_running: [], queue_pending: [] });
       }
+      if (url.startsWith('/mobile/api/files/state?')) {
+        return emptyJson({ favorite: [], reject: [], hidden: [] });
+      }
       return emptyJson({});
     }));
     useHistoryStore.setState({ history: [] });
+    useOutputsStore.setState({ hiddenIds: [] });
     useNavigationStore.setState({ currentPanel: 'workflow' });
     useNotificationDeepLinkStore.setState({ pendingPromptId: null });
     // Both hooks memoise at module scope — an in-flight fetch and a signature of
@@ -118,13 +123,16 @@ describe('QueuePanel prompt_id deep link', () => {
     let historyAttempts = 0;
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.startsWith('/api/history')) {
+      if (url.startsWith('/mobile/api/history-page')) {
         historyAttempts += 1;
         if (historyAttempts === 1) throw new TypeError('Load failed');
-        return emptyJson({});
+        return emptyJson({ history: {}, has_more: false, cursor_found: true });
       }
       if (url.includes('/queue')) {
         return emptyJson({ queue_running: [], queue_pending: [] });
+      }
+      if (url.startsWith('/mobile/api/files/state?')) {
+        return emptyJson({ favorite: [], reject: [], hidden: [] });
       }
       return emptyJson({});
     }));
@@ -168,9 +176,14 @@ describe('QueuePanel prompt_id deep link', () => {
     ]));
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.startsWith('/api/history')) return emptyJson(rawHistory);
+      if (url.startsWith('/mobile/api/history-page')) {
+        return emptyJson({ history: rawHistory, has_more: false, cursor_found: true });
+      }
       if (url.includes('/queue')) {
         return emptyJson({ queue_running: [], queue_pending: [] });
+      }
+      if (url.startsWith('/mobile/api/files/state?')) {
+        return emptyJson({ favorite: [], reject: [], hidden: [] });
       }
       return emptyJson({});
     }));

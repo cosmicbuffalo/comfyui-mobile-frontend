@@ -4,16 +4,15 @@ import { useNodeWorkflow } from '@/hooks/useNodeWorkflow';
 import type { HistoryOutputImage, WorkflowInput, WorkflowNode, WorkflowOutput } from '@/api/types';
 import { useWildcards } from '@/hooks/useWildcards';
 import {
-  appendWildcard,
+  insertPickerFor,
   buildWildcardOptions,
   decorateWildcardPromptWidgets,
   isWildcardSelectWidget,
   isWildcardTargetWidget,
-  WILDCARD_SELECT_SENTINEL,
 } from '@/utils/wildcardWidgets';
 import { useWorkflowStore, getWidgetDefinitions, getInputWidgetDefinitions, getWidgetIndexForInput, findSeedWidgetIndex, findSeedControlWidgetIndex, resolveSubgraphPlaceholderWidgetDefs, resolveSubgraphPlaceholderInputWidgetDefs, resolveSubgraphProxyWidgetDefs, resolveSubgraphProxyInputWidgetDefs, resolveSubgraphBoundaryWidgetDefs, resolveSubgraphBoundaryInputWidgetDefs, isPlaceholderPromotedConnection } from '@/hooks/useWorkflow';
 import type { LinkedWidgetRoute, ProxyWidgetRoute } from '@/utils/widgetDefinitions';
-import { getInstanceNumber, getMobileDefMeta, isSubgraphPlaceholder, resolveCurrentScope } from '@/utils/canonicalWorkflowOps';
+import { getInstanceNumber, getMobileDefMeta, isSubgraphPlaceholder, resolveCurrentScope, findSubgraph } from '@/utils/canonicalWorkflowOps';
 import { getNodeDeletionOptions } from '@/utils/nodeDeletionOptions';
 import {
   collectInstancePromotedValues,
@@ -55,18 +54,19 @@ import {
   getPlayableVideoUrl,
 } from '@/api/client';
 import { getMediaType } from '@/utils/media';
+import { getHistoryImageFileId } from '@/utils/viewerImages';
 import { NodeCardMenu } from './NodeCard/Menu';
 import { SelectionCheckbox } from '@/components/buttons/SelectionCheckbox';
 import { useWorkflowSelectionStore } from '@/hooks/useWorkflowSelection';
 import { NodeCardErrorPopover } from './NodeCard/ErrorPopover';
 import { NodeCardNote } from './NodeCard/Note';
 import { MarkdownContent } from './NodeCard/MarkdownContent';
+import { KjPreview } from './NodeCard/KjPreview';
 import { NodeCardOutputPreview } from './NodeCard/OutputPreview';
 import { isModelOutput } from '@/utils/model3d';
 import { ModelOutputPreview } from '@/components/ThreeView/ModelOutputPreview';
 import { buildViewerImages } from '@/utils/viewerImages';
 import { NodeCardImageComparer } from './NodeCard/ImageComparer';
-import { DenoVideoCompare } from './NodeCard/DenoVideoCompare';
 import { isGetNode, isSetGetNode, isSetNode } from '@/utils/setGetNodes';
 import { savedTextPreview } from '@/utils/savedTextPreview';
 import { isUseEverywhereNode } from '@/utils/useEverywhere';
@@ -79,7 +79,7 @@ import { DeleteNodeModal } from '@/components/modals/DeleteNodeModal';
 import { ErrorHighlightBadge } from './NodeCard/ErrorHighlightBadge';
 import { NodeCardConnectionsSection } from './NodeCard/ConnectionsSection';
 import { NodeCardParameters } from './NodeCard/Parameters';
-import { resolveLoadImagePreview } from '@/utils/loadImagePreview';
+import { findMaskEditorAdapter } from '@/components/shared/maskEditorAdapters';
 import { useMaskEditorStore } from '@/hooks/useMaskEditor';
 import {
   getRevealFrontendPreviewUpdate,
@@ -93,6 +93,12 @@ import { resolveWorkflowColor, themeColors } from '@/theme/colors';
 import { supportsPinnedWidgetEditor } from '@/utils/pinnedWidgetSupport';
 import { BookmarkIconSvg, BookmarkOutlineIcon } from '@/components/icons';
 import { getPopOutTerminalKind } from '@/utils/popNodeOutOfSubgraph';
+import { DesktopPanelSlot } from '@/components/DesktopPanels/DesktopPanelSlot';
+import { useDomHostHiddenWidgets, useDomHostPanelShown, domHostPending, useDomHostStore } from '@/domHost/store';
+import { widgetOrderPending } from '@/domHost/orderPending';
+import { useCardBody } from './useCardBody';
+import { LoadingSpinner } from '@/components/LoadingSpinner';
+import { useWidgetOrdersVersion } from '@/hooks/useWidgetOrdersVersion';
 import { collectPromotableWidgets } from '@/utils/promotableWidgets';
 
 /**
@@ -174,8 +180,10 @@ export const NodeCard = memo(function NodeCard({
   const convertImageOutputNode = useWorkflowStore((s) => s.convertImageOutputNode);
   const setItemCollapsed = useWorkflowStore((s) => s.setItemCollapsed);
   const setItemHidden = useWorkflowStore((s) => s.setItemHidden);
-  const collapsedItems = useWorkflowStore((s) => s.collapsedItems);
   const nodeHierarchicalKey = requireHierarchicalKey(node.itemKey, `node ${node.id}`);
+  // Only this card's flag: the whole map changes identity whenever any card
+  // folds, which re-rendered every card.
+  const isCollapsed = useWorkflowStore((s) => Boolean(s.collapsedItems[nodeHierarchicalKey]));
   // Select mode: replace the kebab menu with a selection checkbox for this node.
   const selectionMode = useWorkflowSelectionStore((s) => s.selectionMode);
   const isNodeSelected = useWorkflowSelectionStore((s) =>
@@ -196,6 +204,7 @@ export const NodeCard = memo(function NodeCard({
   const nodeMedia = useWorkflowStore((s) => s.nodeOutputs[String(node.id)]);
   const nodeImages = useMemo(() => nodeMedia?.filter(output => !isModelOutput(output)), [nodeMedia]);
   const modelOutputs = useMemo(() => nodeMedia?.filter(isModelOutput) ?? [], [nodeMedia]);
+  const kjPreview = useWorkflowStore((s) => s.nodeKjPreviews?.[nodeHierarchicalKey]);
   const comparerOutput = useWorkflowStore((s) => s.nodeComparerOutputs[String(node.id)]);
   const latentPreviewUrl = useWorkflowStore((s) =>
     s.latentPreviews[nodeHierarchicalKey] ?? null
@@ -290,7 +299,7 @@ export const NodeCard = memo(function NodeCard({
   const currentSubgraphDefinition = useMemo(() => {
     const frame = scopeStack[scopeStack.length - 1];
     if (frame?.type !== 'subgraph') return null;
-    return workflow?.definitions?.subgraphs?.find((definition) => definition.id === frame.id) ?? null;
+    return findSubgraph(workflow, frame.id) ?? null;
   }, [scopeStack, workflow]);
   const popOutTerminalKind = useMemo(
     () => getPopOutTerminalKind(currentSubgraphDefinition, node.id),
@@ -384,6 +393,11 @@ export const NodeCard = memo(function NodeCard({
   }, [latestKey, previewKey, latestImage, latestOutputIsVideo]);
 
   const typeDef = nodeTypes?.[node.type];
+  const cardBody = useCardBody(
+    nodeHierarchicalKey,
+    node.type,
+    Math.max(node.inputs?.length ?? 0, (node.widgets_values as unknown[] | undefined)?.length ?? 0) + (node.outputs?.length ?? 0),
+  );
   const isPlaceholder = useMemo(
     () => workflow != null && isSubgraphPlaceholder(node, workflow),
     [node, workflow],
@@ -393,7 +407,7 @@ export const NodeCard = memo(function NodeCard({
   }, [node]);
   const placeholderDef = useMemo(() => {
     if (!isPlaceholder || !workflow) return null;
-    return workflow.definitions?.subgraphs?.find((s) => s.id === node.type) ?? null;
+    return findSubgraph(workflow, node.type) ?? null;
   }, [isPlaceholder, workflow, node.type]);
   const placeholderSubgraphName = useMemo(() => {
     const name = placeholderDef?.name ?? null;
@@ -473,18 +487,42 @@ export const NodeCard = memo(function NodeCard({
   }, [placeholderDef, node]);
   const displayName: string = nodeTitle || placeholderSubgraphName || typeDef?.display_name || node.type;
   // A node whose custom-node type isn't installed on the server — outline it in
-  // red and badge it, mirroring desktop; the MissingNodesDialog lists them all.
-  const isMissingNode = useMemo(
-    () => !isPlaceholder && isUninstalledNodeType(node, nodeTypes),
-    [isPlaceholder, node, nodeTypes],
+  // red and badge it, mirroring desktop; the needs sheet lists them all.
+  // A frontend-only type a desktop extension registered stops being missing
+  // once the extension host has built it.
+  const hostedVirtual = useDomHostStore((s) => s.virtualTypes[node.type] === true);
+  const looksUninstalled = useMemo(
+    () => !isPlaceholder && !hostedVirtual && isUninstalledNodeType(node, nodeTypes),
+    [isPlaceholder, hostedVirtual, node, nodeTypes],
   );
+  // A type no server definition covers may be one a pack registers client-side.
+  // The extension host finds that out, so while it is still working on this
+  // load the card waits instead of announcing a missing node.
+  // Only a card that would be called missing listens, so the host finishing
+  // does not redraw every card.
+  const loadedAtForPending = useWorkflowStore((s) => (looksUninstalled ? s.workflowLoadedAt : null));
+  const hostPending = useDomHostStore((s) => looksUninstalled && domHostPending(s, loadedAtForPending));
+  const isMissingNode = looksUninstalled && !hostPending;
+  const typePending = looksUninstalled && hostPending;
   const isKSampler = node.type === 'KSampler';
   const isLoraManagerNode = isLoraManagerNodeType(node.type);
   const isFastGroupsBypasser = /fast\s+groups/i.test(node.type) && /\(rgthree\)/i.test(node.type);
   // rgthree's Image Comparer, and core's Compare Images (`ImageCompare`), which
   // reports its two sides the same way (a_images / b_images).
   const isImageComparer = /image\s*comparer/i.test(node.type) || node.type === 'ImageCompare';
-  const isDenoVideoCompare = node.type === 'DenoVideoCompare';
+  // A comparer whose pack draws its own (in its settings panel)
+  // shows that one, not a second slider here.
+  const panelShown = useDomHostPanelShown(nodeHierarchicalKey);
+  // Values are read in the order desktop saves them once the host knows it.
+  const widgetOrders = useWidgetOrdersVersion();
+  // A custom node's values wait for it: until the host reads the order it
+  // saves them in, the card cannot say which value is which.
+  const hostState = useDomHostStore((s) => s.hostState);
+  const orderPending = useMemo(
+    () => Boolean(workflow && nodeTypes && widgetOrderPending(workflow, nodeTypes, node)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- read through the saved widget order
+    [workflow, nodeTypes, node, widgetOrders, hostState],
+  );
   // SetNode/GetNode (KJNodes wireless relays) render a compact relay control in
   // place of their parameters; their real slots still use the connections section.
   const isSetGet = isSetGetNode(node);
@@ -492,17 +530,17 @@ export const NodeCard = memo(function NodeCard({
   // synthesized below because the node type declares no outputs at all.
   const isUseEverywhere = isUseEverywhereNode(node);
   const isBypassed = node.mode === 4;
-  const isCollapsed = Boolean(collapsedItems[nodeHierarchicalKey]);
   const expandConnectionsSection = useConnectionSectionFoldsStore((s) => s.expand);
   // Bumped when the card is unfolded, to reset any nested in-Parameters folds
   // (e.g. CR-LoRA groups) back to open so unfolding reveals everything.
   const startEditSetGetName = useSetGetNameEditStore((s) => s.startEdit);
   const expandParametersSection = useParameterSectionFoldsStore((s) => s.expand);
-  const isLoadImageNode = /LoadImage/i.test(node.type);
-  const resolvedInputImage = useMemo(() => {
-    if (!isLoadImageNode || !workflow || !nodeTypes) return null;
-    return resolveLoadImagePreview(workflow, nodeTypes, node);
-  }, [isLoadImageNode, node, nodeTypes, workflow]);
+  const maskAdapter = findMaskEditorAdapter(node);
+  const maskEditorSource = useMemo(() => {
+    if (!maskAdapter || !workflow || !nodeTypes) return null;
+    return maskAdapter.resolveSource({ workflow, nodeTypes, node, itemKey: node.itemKey ?? nodeHierarchicalKey });
+  }, [maskAdapter, node, nodeTypes, workflow, nodeHierarchicalKey]);
+  const resolvedInputImage = maskEditorSource?.filename ? maskEditorSource : null;
   // Re-uploading under the same name keeps this preview's URL; the revision
   // makes it a new one. See useInputFileRevisions.
   const inputFileRevision = useInputFileRevisions((s) => (resolvedInputImage
@@ -519,24 +557,22 @@ export const NodeCard = memo(function NodeCard({
       : resolvedInputImage),
     [resolvedInputImage, inputFileRevision],
   );
-  // A LoadImage-style node's preview is its input, so masking it edits the
-  // workflow. That is the only place the mask editor is offered: a result --
-  // on a card or in the viewer -- has no node to write a mask back to.
   const openMaskEditor = useMaskEditorStore((s) => s.open);
   const handleEditMask = useMemo(() => {
-    if (!inputImagePreview || !node.itemKey) return undefined;
+    if (!maskAdapter || !maskEditorSource || !node.itemKey) return undefined;
     const ref = {
-      filename: inputImagePreview.filename,
-      subfolder: inputImagePreview.subfolder,
-      type: inputImagePreview.type,
+      filename: maskEditorSource.filename,
+      subfolder: maskEditorSource.subfolder,
+      type: maskEditorSource.type,
     };
     return () => openMaskEditor({
+      adapterKey: maskAdapter.key,
       itemKey: node.itemKey!,
       nodeId: node.id,
       nodeTitle: displayName,
       ref,
     });
-  }, [inputImagePreview, node.itemKey, node.id, displayName, openMaskEditor]);
+  }, [maskAdapter, maskEditorSource, node.itemKey, node.id, displayName, openMaskEditor]);
 
   const frontendMediaPreview = useMemo(
     () => workflow
@@ -627,8 +663,9 @@ export const NodeCard = memo(function NodeCard({
         ...boundaryPromoted,
       ]);
     }
-    return getWidgetDefinitions(nodeTypes, node);
-  }, [nodeTypes, node, isPlaceholder, workflow, instanceHint]);
+    return getWidgetDefinitions(nodeTypes, node, workflow);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- read through the saved widget order
+  }, [nodeTypes, node, isPlaceholder, workflow, instanceHint, widgetOrders]);
 
   const widgets = useMemo(() => {
     return allResolvedWidgets.filter((widget) => {
@@ -656,7 +693,8 @@ export const NodeCard = memo(function NodeCard({
       ]);
     }
     return getInputWidgetDefinitions(nodeTypes, node);
-  }, [nodeTypes, node, isPlaceholder, workflow, instanceHint]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- read through the saved widget order
+  }, [nodeTypes, node, isPlaceholder, workflow, instanceHint, widgetOrders]);
   // Widgets this node has promoted to the enclosing subgraph's boundary. The
   // link to the boundary makes them read as "connected", but a promotion moves
   // where the value is STORED, not what the control is — so they keep drawing
@@ -714,7 +752,7 @@ export const NodeCard = memo(function NodeCard({
   // entering the scope; the row labels themselves stay boundary-only.
   const boundaryTargetNames = useMemo(() => {
     if (!isPlaceholder || !workflow) return {};
-    const definition = workflow.definitions?.subgraphs?.find((sg) => sg.id === node.type);
+    const definition = findSubgraph(workflow, node.type);
     if (!definition) return {};
     return Object.fromEntries(
       (definition.inputs ?? []).map((_slot, index) => [
@@ -743,22 +781,32 @@ export const NodeCard = memo(function NodeCard({
     },
     [editablePromotedWidgets],
   );
+  const panelHiddenWidgets = useDomHostHiddenWidgets(nodeHierarchicalKey);
+  // Stock never draws a widget whose input spec says `hidden: true` (the node's
+  // own UI owns it, e.g. a JSON state string); its value is still saved.
+  const isSpecHidden = (widget: { options?: unknown; name?: string; inputName?: string }) =>
+    (widget.options as { hidden?: unknown } | undefined)?.hidden === true
+    // A desktop extension's panel draws (or deliberately hides) this one.
+    || panelHiddenWidgets.includes(widget.inputName ?? widget.name ?? '');
   const visibleInputWidgets = useMemo(
     () => inputWidgets
       .filter((inputWidget) => (
         (!inputWidget.connected || editablePromotedWidgets.has(inputWidget.widgetIndex)) &&
+        !isSpecHidden(inputWidget) &&
         !['video_oasis_ui', 'ltx23_oasis_ui'].includes(
           inputWidget.name.split(': ').pop() ?? inputWidget.name,
         )
       ))
       .map(withPromotedValue),
-    [inputWidgets, editablePromotedWidgets, withPromotedValue]
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- isSpecHidden reads panelHiddenWidgets
+    [inputWidgets, editablePromotedWidgets, withPromotedValue, panelHiddenWidgets]
   );
   const visibleWidgets = useMemo(
     () => widgets
-      .filter((widget) => !widget.connected || editablePromotedWidgets.has(widget.widgetIndex))
+      .filter((widget) => (!widget.connected || editablePromotedWidgets.has(widget.widgetIndex)) && !isSpecHidden(widget))
       .map(withPromotedValue),
-    [widgets, editablePromotedWidgets, withPromotedValue]
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- isSpecHidden reads panelHiddenWidgets
+    [widgets, editablePromotedWidgets, withPromotedValue, panelHiddenWidgets]
   );
 
   // A widget can be promoted only from inside a subgraph. Regular node widgets
@@ -786,6 +834,16 @@ export const NodeCard = memo(function NodeCard({
     if (!target) return null;
     return { selectorIndex: selector.widgetIndex, targetIndex: target.widgetIndex,
              targetName: target.inputName };
+  }, [visibleInputWidgets, visibleWidgets]);
+
+  // Every "Select … to add to the text" menu on the node, wildcard or not.
+  const insertRoutes = useMemo(() => {
+    const target = visibleWidgets.find(isWildcardTargetWidget);
+    if (!target) return new Map<number, { targetIndex: number; targetName?: string; placeholder: string; insert: (current: unknown, value: string) => string }>();
+    return new Map(visibleInputWidgets.flatMap((widget) => {
+      const picker = insertPickerFor(widget.options);
+      return picker ? [[widget.widgetIndex, { targetIndex: target.widgetIndex, targetName: target.inputName, ...picker }] as const] : [];
+    }));
   }, [visibleInputWidgets, visibleWidgets]);
 
   const wildcards = useWildcards(wildcardRoute !== null);
@@ -1039,8 +1097,7 @@ export const NodeCard = memo(function NodeCard({
 
   const showComparer = Boolean(
     comparerOutput && (
-      isDenoVideoCompare && comparerOutput.video ||
-      isImageComparer && (comparerOutput.a.length > 0 || comparerOutput.b.length > 0)
+      isImageComparer && !panelShown && (comparerOutput.a.length > 0 || comparerOutput.b.length > 0)
     ),
   );
   // Executed media descriptors are stronger evidence than a node's declared
@@ -1085,13 +1142,13 @@ export const NodeCard = memo(function NodeCard({
         : [];
     return list.map((img) => {
       const { filename, subfolder, type } = img;
-      const src = getImageUrl(filename, subfolder, type, img.cacheToken);
+      const src = getImageUrl(img.filename, img.subfolder, img.type, img.cacheToken);
       const filePath = subfolder ? `${subfolder}/${filename}` : filename;
       const mediaType = getMediaType(filename);
       return {
         src,
         displaySrc: mediaType === 'image'
-          ? getImagePreviewUrl(filename, subfolder, type, img.cacheToken)
+          ? getImagePreviewUrl(img.filename, img.subfolder, img.type, img.cacheToken)
           : undefined,
         alt: displayName,
         filename,
@@ -1111,29 +1168,27 @@ export const NodeCard = memo(function NodeCard({
     if (!isBatchOutput) return null;
     return resolvedImages.map((img) => {
       const mediaType = getMediaType(img.filename);
+      // Only a result that exists on the server can be favorited or rejected.
+      // Same test the queue card uses for its own outputs, so one image gets
+      // the same affordances in both places.
+      const fileId = img.type === 'output' || img.type === 'temp'
+        ? getHistoryImageFileId(img)
+        : undefined;
       if (mediaType === 'video') {
         const src = getImageUrl(img.filename, img.subfolder, img.type, img.cacheToken);
         return {
           displaySrc: getPlayableVideoUrl(src),
-          poster: getMediaThumbnailUrl(
-            img.filename,
-            img.subfolder,
-            img.type,
-            img.cacheToken,
-          ),
+          poster: getMediaThumbnailUrl(img.filename, img.subfolder, img.type, img.cacheToken),
           mediaType,
           alt: displayName,
+          fileId,
         };
       }
       return {
-        displaySrc: getImagePreviewUrl(
-          img.filename,
-          img.subfolder,
-          img.type,
-          img.cacheToken,
-        ),
+        displaySrc: getImagePreviewUrl(img.filename, img.subfolder, img.type, img.cacheToken),
         mediaType: 'image' as const,
         alt: displayName,
+        fileId,
       };
     });
   }, [isBatchOutput, resolvedImages, displayName]);
@@ -1205,7 +1260,7 @@ export const NodeCard = memo(function NodeCard({
       if (!workflow) return null;
       const nodes = route.subgraphId == null
         ? workflow.nodes
-        : workflow.definitions?.subgraphs?.find((sg) => sg.id === route.subgraphId)?.nodes;
+        : findSubgraph(workflow, route.subgraphId)?.nodes;
       return nodes?.find((candidate) =>
         candidate.id === route.nodeId ||
         Boolean(route.itemKey && candidate.itemKey === route.itemKey)
@@ -1268,7 +1323,7 @@ export const NodeCard = memo(function NodeCard({
     (widgetIndex: number): unknown => {
       const proxy = proxyRoutes.get(widgetIndex);
       if (proxy && workflow) {
-        const sg = workflow.definitions?.subgraphs?.find((s) => s.id === proxy.subgraphId);
+        const sg = findSubgraph(workflow, proxy.subgraphId);
         const innerNode = sg?.nodes?.find((n) => n.id === proxy.innerNodeId);
         if (innerNode) {
           const values = Array.isArray(innerNode.widgets_values) ? innerNode.widgets_values : [];
@@ -1297,15 +1352,11 @@ export const NodeCard = memo(function NodeCard({
       let index = widgetIndex;
       let nextValue = value;
       let name = widgetName;
-      if (
-        wildcardRoute
-        && widgetIndex === wildcardRoute.selectorIndex
-        && typeof value === 'string'
-        && value !== WILDCARD_SELECT_SENTINEL
-      ) {
-        index = wildcardRoute.targetIndex;
-        nextValue = appendWildcard(resolveWidgetValue(index), value);
-        name = wildcardRoute.targetName;
+      const insertRoute = insertRoutes.get(widgetIndex);
+      if (insertRoute && typeof value === 'string' && value !== insertRoute.placeholder) {
+        index = insertRoute.targetIndex;
+        nextValue = insertRoute.insert(resolveWidgetValue(index), value);
+        name = insertRoute.targetName;
       }
 
       const proxy = proxyRoutes.get(index);
@@ -1333,7 +1384,7 @@ export const NodeCard = memo(function NodeCard({
       updateLinkedSourceWidget,
       updateNodeWidget,
       updateSubgraphInnerNodeWidget,
-      wildcardRoute,
+      insertRoutes,
     ]
   );
 
@@ -1450,6 +1501,9 @@ export const NodeCard = memo(function NodeCard({
   return (
     <div
       id={`node-card-wrapper-${node.id}`}
+      ref={cardBody.outerRef}
+      data-card-body-key={cardBody.bodyKey}
+      data-card-item-key={cardBody.itemKey}
       className="relative node-card-outer"
     >
       <div id={`node-anchor-${node.id}`} className="absolute -top-3 left-0 right-0 h-0 node-scroll-anchor" />
@@ -1472,6 +1526,8 @@ export const NodeCard = memo(function NodeCard({
 
       <div
         id={`node-card-${node.id}`}
+        // Right-clicking the card opens its ⋯ menu on desktop.
+        data-object-menu-target="node"
         className={`
         node-card-inner
         ${inGroup ? `rounded-lg shadow-sm ${isCollapsed && isBypassed ? 'pt-1 pb-0' : 'py-1'}` : `rounded-xl shadow-md px-2 ${isCollapsed && isBypassed ? 'pt-1 pb-0' : 'py-1'} mb-3`}
@@ -1527,6 +1583,7 @@ export const NodeCard = memo(function NodeCard({
         overallProgress={overallProgress}
         hasErrors={hasErrors}
         isMissing={isMissingNode}
+        isApiNode={typeDef?.api_node === true}
         errorIconRef={errorIconRef}
         errorPopoverOpen={errorPopoverOpen}
         setErrorPopoverOpen={setErrorPopoverOpen}
@@ -1655,13 +1712,18 @@ export const NodeCard = memo(function NodeCard({
             isCollapsed ? "opacity-0" : "opacity-100"
           }`}
         >
-          <div id={`node-content-${node.id}`} className={`node-expanded-content ${isBypassed ? 'opacity-60 grayscale' : ''}`}>
+          <div id={`node-content-${node.id}`} ref={cardBody.bodyRef} className={`node-expanded-content ${isBypassed ? 'opacity-60 grayscale' : ''}`}>
             {isMissingNode ? (
               <div className="missing-node-body px-2 py-3 text-center">
                 <div className="text-sm font-semibold text-red-300">{t('Missing Node')}</div>
                 <div className="mt-0.5 font-mono text-xs text-slate-400 [overflow-wrap:anywhere]">{node.type}</div>
                 <div className="mt-1 text-xs text-slate-500">{t('Not installed — tap the red icon to install.')}</div>
               </div>
+            ) : typePending ? (
+              <div role="status" aria-label={t('Loading')} className="node-card-type-loading mx-2 my-3 flex h-10 items-center justify-center"><LoadingSpinner size="md" color="gray" /></div>
+            ) : !cardBody.mounted ? (
+              // Built when the card comes near the screen (utils/cardBodies).
+              <div className="node-card-body-pending" style={{ height: cardBody.placeholderHeight }} />
             ) : (
             <>
             <NodeCardConnectionsSection
@@ -1675,7 +1737,8 @@ export const NodeCard = memo(function NodeCard({
             />
 
             <AutogrowControls node={node} itemKey={nodeHierarchicalKey} disabled={isBypassed} />
-            {!isSetGet && <NodeCardParameters
+            {orderPending && <div role="status" aria-label={t('Loading')} className="node-card-order-loading mx-2 my-3 flex h-10 items-center justify-center"><LoadingSpinner size="md" color="gray" /></div>}
+            {!isSetGet && !orderPending && <NodeCardParameters
               node={node}
               isBypassed={isBypassed}
               isKSampler={isKSampler}
@@ -1730,7 +1793,7 @@ export const NodeCard = memo(function NodeCard({
                 // Only worth asking when the instances actually disagree: one
                 // instance, or several holding the same value, lose nothing.
                 const values = workflow
-                  ? collectInstancePromotedValues(workflow, node.type, slotIndex)
+                  ? collectInstancePromotedValues(workflow, node.type, slotIndex, nodeTypes)
                   : [];
                 // Only instances holding something OTHER than this one's value
                 // lose anything, so they are the whole reason to ask.
@@ -1762,7 +1825,9 @@ export const NodeCard = memo(function NodeCard({
                 Boolean(revealFrontendPreviewUpdate)
               }
             />}
-            {noteText && (
+            <DesktopPanelSlot itemKey={nodeHierarchicalKey} disabled={isBypassed} />
+            {/* A frontend-only node whose desktop panel is showing has its text there. */}
+            {noteText && !(hostedVirtual && panelShown) && (
               <NodeCardNote
                 noteText={noteText}
                 noteBody={noteBody}
@@ -1797,26 +1862,16 @@ export const NodeCard = memo(function NodeCard({
             )}
 
             {showComparer && comparerOutput && (
-              isDenoVideoCompare && comparerOutput.video ? (
-                <DenoVideoCompare
-                  output={comparerOutput}
-                  displayName={displayName}
-                  onWidgetChange={(widgetName, value) => {
-                    const widgetIndex = handleGetWidgetIndexForInput(widgetName);
-                    if (widgetIndex === null) return;
-                    handleUpdateNodeWidget(widgetIndex, value, widgetName);
-                  }}
-                />
-              ) : (
-                <NodeCardImageComparer
-                  show={showComparer}
-                  aImages={comparerOutput.a}
-                  bImages={comparerOutput.b}
-                  displayName={displayName}
-                  onOpenViewer={onImageClick}
-                />
-              )
+              <NodeCardImageComparer
+                show={showComparer}
+                aImages={comparerOutput.a}
+                bImages={comparerOutput.b}
+                displayName={displayName}
+                onOpenViewer={onImageClick}
+              />
             )}
+
+            {node.type === 'ModelPreviewOverrideKJ' && kjPreview && <KjPreview key={kjPreview.sample} preview={kjPreview} />}
 
             <NodeCardOutputPreview
               show={showImagePreview || showTextPreview || !!latentPreviewUrl || isBatchOutput || modelOutputs.length > 0}
@@ -1833,6 +1888,7 @@ export const NodeCard = memo(function NodeCard({
               onImageClick={() => onImageClick?.(previewList, 0, !inputImagePreview)}
               onPreviewImageClick={(i) => onImageClick?.(previewList, i, !inputImagePreview)}
               onEditMask={handleEditMask}
+              editMaskLabel={maskAdapter?.label(t)}
               isExecuting={Boolean(isExecuting)}
               overallProgress={overallProgress}
               displayNodeProgress={displayNodeProgress}
@@ -1863,9 +1919,9 @@ export const NodeCard = memo(function NodeCard({
         nodeType={node.type}
         onInstall={() => {
           resetErrorPopover();
-          // Open the manager filtered to Missing AND searched for this exact node
+          // The manager on this workflow's packs, searched for this exact node
           // type, so the pack that installs it is front and center.
-          openCustomNodesManager('Missing', node.type);
+          openCustomNodesManager({ tab: 'workflow', search: node.type });
         }}
         anchorRef={errorIconRef}
         onClose={resetErrorPopover}

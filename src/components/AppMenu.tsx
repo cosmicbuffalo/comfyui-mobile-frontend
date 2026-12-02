@@ -11,9 +11,10 @@ import { PasteJsonPanel } from './AppMenu/PasteJsonPanel';
 import { SaveWorkflowPanel } from './AppMenu/SaveWorkflowPanel';
 import { useUserWorkflowList } from '@/hooks/useUserWorkflowList';
 import { getDisplayName } from './AppMenu/userWorkflowHelpers';
+import { flushDomHosts } from '@/domHost/bridge';
 import { isWorkflowModified, useWorkflowStore } from '@/hooks/useWorkflow';
 import { getWorkflowForPersistence } from '@/utils/workflowPersistence';
-import { useGenerationSettingsStore } from '@/hooks/useGenerationSettings';
+import { useGenerationSettingsStore, jumpScrollBehavior } from '@/hooks/useGenerationSettings';
 import { obfuscateWorkflowInputPaths } from '@/utils/inputPathAliases';
 import { readWorkflowFromFile } from '@/utils/workflowFromFile';
 import { useNoWorkflowImageModal } from '@/hooks/useNoWorkflowImageModal';
@@ -186,13 +187,13 @@ export function AppMenu({
     const current = menuSectionsOpen;
 
     if (!prev.load && current.load) {
-      setTimeout(() => loadSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 100);
+      setTimeout(() => loadSectionRef.current?.scrollIntoView({ behavior: jumpScrollBehavior(), block: 'nearest' }), 100);
     } else if (!prev.save && current.save) {
-      setTimeout(() => saveSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 100);
+      setTimeout(() => saveSectionRef.current?.scrollIntoView({ behavior: jumpScrollBehavior(), block: 'nearest' }), 100);
     } else if (!prev.server && current.server) {
-      setTimeout(() => serverSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 100);
+      setTimeout(() => serverSectionRef.current?.scrollIntoView({ behavior: jumpScrollBehavior(), block: 'nearest' }), 100);
     } else if (!prev.info && current.info) {
-      setTimeout(() => infoSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 100);
+      setTimeout(() => infoSectionRef.current?.scrollIntoView({ behavior: jumpScrollBehavior(), block: 'nearest' }), 100);
     }
 
     prevMenuSectionsOpen.current = current;
@@ -270,7 +271,8 @@ export function AppMenu({
   // missing-nodes dialog asks to open it pre-filtered to "Missing").
   useEffect(() => {
     if (!customNodesRequest) return;
-    setCustomNodesInitialFilter(customNodesRequest.filter);
+    // The request names a 4.0.0 manager tab; this manager opens on a filter.
+    setCustomNodesInitialFilter(customNodesRequest.tab === 'workflow' ? 'Missing' : '');
     setCustomNodesInitialSearch(customNodesRequest.search ?? '');
     setCustomNodesOpen(true);
     consumeCustomNodesRequest();
@@ -378,7 +380,13 @@ export function AppMenu({
     }
   };
 
+  // Panel edits still in their debounce are written before the menu reads
+  // whether the workflow changed, and before any payload is built.
+  useEffect(() => { if (open) flushDomHosts(); }, [open]);
+
   const performSave = async (filename: string) => {
+    flushDomHosts();
+    const workflow = useWorkflowStore.getState().workflow;
     if (!workflow) return;
 
     const finalFilename = filename.endsWith('.json')
@@ -400,7 +408,7 @@ export function AppMenu({
         workflowForPersistence = await obfuscateWorkflowInputPaths(workflowForPersistence, nodeTypes);
       }
       await saveUserWorkflow(finalFilename, workflowForPersistence);
-      setSavedWorkflow(workflow, finalFilename); // Update saved state
+      setSavedWorkflow(workflow, finalFilename, savingId, workflow); // Update saved state
       setError(null);
       onClose();
       vibrate(10);
@@ -438,6 +446,8 @@ export function AppMenu({
   };
 
   const handleDownload = async () => {
+    flushDomHosts();
+    const workflow = useWorkflowStore.getState().workflow;
     if (!workflow) return;
 
     let workflowForPersistence = getWorkflowForPersistence(workflow);

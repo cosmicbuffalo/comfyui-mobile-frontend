@@ -6,6 +6,15 @@ import {
 
 export const HIDDEN_WORKFLOW_EXTRA_DATA_KEY = 'mobile_hidden_workflow';
 
+/** Whether a queued prompt's `extra_data` marks it as a run of a hidden
+ *  workflow. The marker is written at enqueue time and travels with the prompt
+ *  into history, so it's the same test on either side of a run. */
+export function isHiddenPromptExtraData(
+  extra: Record<string, unknown> | null | undefined,
+): boolean {
+  return extra?.[HIDDEN_WORKFLOW_EXTRA_DATA_KEY] === true;
+}
+
 let currentHiddenWorkflowPaths: readonly string[] = [];
 
 export function setCurrentHiddenWorkflowPaths(paths: readonly string[]): void {

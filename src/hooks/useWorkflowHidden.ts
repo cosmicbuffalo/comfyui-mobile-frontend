@@ -1,11 +1,18 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
+import { accountLocalStorage } from '@/utils/accountLocalStorage';
 import {
   loadWorkflowHiddenFromServer,
   saveWorkflowHiddenToServer,
 } from '@/api/client';
 import { isPathAtOrUnder, remapRenamedPath } from '@/utils/pathPrefix';
 import { setCurrentHiddenWorkflowPaths } from '@/utils/workflowHidden';
+import { rebasePathListEdits } from '@/utils/pathListEdit';
+import {
+  accountSyncAllowed,
+  createOwnedPersist,
+  registerHydratedAccountSync,
+} from '@/utils/accountSync';
 
 /**
  * Server-synced "hidden" marks for saved workflows and folders, keyed by the
@@ -14,6 +21,12 @@ import { setCurrentHiddenWorkflowPaths } from '@/utils/workflowHidden';
  */
 interface WorkflowHiddenState {
   hidden: string[];
+  /**
+   * The list as last received from (or confirmed by) the server, or null
+   * when there is none. Saves are sent as an edit of this, so a mark another
+   * admin made on the shared list since is kept rather than overwritten.
+   */
+  serverBase: string[] | null;
   serverSynced: boolean;
   serverDirty: boolean;
   toggleHidden: (path: string) => void;
@@ -27,10 +40,17 @@ interface WorkflowHiddenState {
 
 let serverSyncPromise: Promise<void> | null = null;
 
+const owned = createOwnedPersist((state: WorkflowHiddenState) => ({
+  hidden: state.hidden,
+  serverBase: state.serverBase,
+  serverDirty: state.serverDirty,
+}));
+
 export const useWorkflowHiddenStore = create<WorkflowHiddenState>()(
   persist(
     (set, get) => ({
       hidden: [],
+      serverBase: null,
       serverSynced: false,
       serverDirty: false,
 
@@ -64,6 +84,13 @@ export const useWorkflowHiddenStore = create<WorkflowHiddenState>()(
       },
 
       syncFromServer: async () => {
+        if (!accountSyncAllowed()) return;
+        // Local state another account left behind is not this account's to
+        // push: start from the server's copy instead.
+        if (owned.hydratedForeign()) {
+          set({ hidden: [], serverBase: null, serverDirty: false, serverSynced: false });
+        }
+        owned.settle();
         if (get().serverDirty) {
           set({ serverSynced: true });
           await get().syncToServer();
@@ -87,23 +114,33 @@ export const useWorkflowHiddenStore = create<WorkflowHiddenState>()(
           return;
         }
 
-        set({ hidden: remote, serverSynced: true, serverDirty: false });
+        set({ hidden: remote, serverBase: remote, serverSynced: true, serverDirty: false });
       },
 
       syncToServer: async () => {
-        if (!get().serverSynced) return;
+        if (!get().serverSynced || !accountSyncAllowed()) return;
         if (serverSyncPromise) return serverSyncPromise;
 
         serverSyncPromise = (async () => {
-          while (get().serverSynced && get().serverDirty) {
+          while (get().serverSynced && get().serverDirty && accountSyncAllowed()) {
             const hidden = get().hidden;
+            let merged: string[] | undefined;
             try {
-              await saveWorkflowHiddenToServer(hidden);
+              merged = await saveWorkflowHiddenToServer(hidden, get().serverBase);
             } catch {
               // Keep the dirty flag so the next panel open/startup retries.
               return;
             }
-            if (get().hidden === hidden) set({ serverDirty: false });
+            if (merged === undefined) return;
+            const result = merged;
+            const now = get().hidden;
+            if (now === hidden) {
+              set({ hidden: result, serverBase: result, serverDirty: false });
+            } else {
+              // Edited again while saving: carry those edits onto the merged
+              // list, and send them next time round against it.
+              set({ hidden: rebasePathListEdits(hidden, now, result), serverBase: result });
+            }
           }
         })().finally(() => {
           serverSyncPromise = null;
@@ -113,11 +150,9 @@ export const useWorkflowHiddenStore = create<WorkflowHiddenState>()(
     }),
     {
       name: 'workflow-hidden-storage',
-      storage: createJSONStorage(() => localStorage),
-      partialize: (state) => ({
-        hidden: state.hidden,
-        serverDirty: state.serverDirty,
-      }),
+      storage: createJSONStorage(accountLocalStorage),
+      partialize: owned.partialize,
+      merge: (persisted, current) => ({ ...current, ...owned.accept(persisted) }),
     },
   ),
 );
@@ -127,19 +162,8 @@ useWorkflowHiddenStore.subscribe((state) => {
   setCurrentHiddenWorkflowPaths(state.hidden);
 });
 
-function syncAfterHydration() {
-  void useWorkflowHiddenStore.getState().syncFromServer();
-}
-
-// Unit tests call synchronization explicitly and often replace the API barrel
-// with narrow mocks, so avoid startup network side effects in that environment.
-if (import.meta.env.MODE !== 'test') {
-  if (useWorkflowHiddenStore.persist.hasHydrated()) {
-    syncAfterHydration();
-  } else {
-    const unsubscribe = useWorkflowHiddenStore.persist.onFinishHydration(() => {
-      unsubscribe();
-      syncAfterHydration();
-    });
-  }
-}
+// Started by useAuth once the browser is reconciled with the signed-in
+// account, never at module load: see accountSync.ts.
+registerHydratedAccountSync(useWorkflowHiddenStore.persist, () =>
+  useWorkflowHiddenStore.getState().syncFromServer(),
+);

@@ -1,13 +1,19 @@
+import { isHostedVirtualNode } from '@/utils/missingNodes';
 import type { Workflow, WorkflowNode, NodeTypes } from '@/api/types';
-import { ueSlotKey, type UeLinkMap } from '@/utils/useEverywhere';
-import { extractLoraList, findLoraListIndex, isLoraList, isPowerLoraLoaderNodeType } from '@/utils/loraManager';
+import { BOUNDARY_VALUE_NODE, getBoundaryLinkType } from '@/utils/boundaryLinkTypes';
+import { branchInputNames } from '../branchNode';
+import { extractLoraList, findLoraListIndex, isLoraList, isLoraManagerNodeType, isPowerLoraLoaderNodeType } from '@/utils/loraManager';
 import { isPowerPuterNodeType, readPowerPuterWidgets, toPowerPuterOutputsValue, POWER_PUTER_CODE_WIDGET, POWER_PUTER_OUTPUTS_WIDGET } from '@/utils/powerPuter';
 import { extractTriggerWordList, extractTriggerWordListLoose, isTriggerWordList, extractTriggerWordMessage, findTriggerWordListIndex, findTriggerWordMessageIndex, isTriggerWordToggleNodeType } from '@/utils/triggerWordToggle';
 import { getComboOptions, isComboType, isMultiSelectCombo, normalizeWidgetValue, sentComboValue } from './comboValues';
 import { getActiveNodeInputDefinitions } from './dynamicComboRebuild';
 import { getDefaultWidgetValue, isOmittedFromPrompt, isUnsavedWidgetType, unsavedWidgetInitialValue } from './defaultInputs';
-import { finalizeInputValue } from './textReplacements';
+import { applyTextReplacements, finalizeInputValue } from './textReplacements';
 import { processDynamicPrompt } from '@/utils/dynamicPrompts';
+import { appendVhsBatchManagerInputs } from '@/utils/packAfterQueued';
+import { appendMxSliderInputs } from '@/utils/mxSlider';
+import { LORA_TEXT_SYNC_TYPES, applyLoraValuesToText } from '@/utils/loraSyntax';
+import { EASY_SET_NODE, PASS_THROUGH_VIRTUAL_NODES, getSetGetName, isGetNode, isSetNode } from '@/utils/setGetNodes';
 import { getPrimitiveInlineValue, getWidgetValue, isRecord } from './widgetSlots';
 
 /**
@@ -67,12 +73,26 @@ function findBypassInputSlot(
   return compatible === -1 ? null : compatible;
 }
 
+/** A node output, or (`widgetInfo`) the value of a subgraph's host widget. */
+export interface ResolvedSource {
+  nodeId: number;
+  slotIndex: number;
+  widgetInfo?: { value: unknown };
+}
+
+/**
+ * Ports ExecutableNodeDTO.resolveInput / resolveOutput. `targetType` is the
+ * type a bypassed source is matched against: the consuming input's type, kept
+ * across virtual hops, reset to the chosen input's type on a bypass hop and to
+ * the SubgraphNode input's type where a link enters a subgraph.
+ */
 export function resolveSource(
   workflow: Workflow,
   linkId: number,
   visitedLinkIds: Set<number> = new Set(),
-  promptKeyMap?: Map<number, string>
-): { nodeId: number; slotIndex: number } | null {
+  promptKeyMap?: Map<number, string>,
+  targetType?: string
+): ResolvedSource | null {
   if (visitedLinkIds.has(linkId)) return null;
   visitedLinkIds.add(linkId);
 
@@ -85,14 +105,23 @@ export function resolveSource(
 
   if (!sourceNode) return null;
 
+  const type = getBoundaryLinkType(link)
+    ?? targetType
+    ?? String(workflow.nodes.find((n) => n.id === link[3])?.inputs?.[link[4]]?.type ?? link[5] ?? '');
+  const follow = (nextLinkId: number | null | undefined) =>
+    nextLinkId == null ? null : resolveSource(workflow, nextLinkId, visitedLinkIds, promptKeyMap, type);
+
   // A muted node produces no output at all — ComfyUI's ExecutableNodeDTO
   // .resolveOutput returns early on LGraphEventMode.NEVER, and the consuming
   // input is simply left out of the prompt.
   if (sourceNode.mode === 2) return null;
+  if (sourceNode.type === BOUNDARY_VALUE_NODE) {
+    return { nodeId: sourceNodeId, slotIndex: sourceSlotIndex, widgetInfo: { value: (sourceNode.widgets_values as unknown[])[0] } };
+  }
 
   // Stock checks modes before virtual links: a bypassed getter can only
   // forward a physical input, so an inputless getter supplies nothing.
-  if (sourceNode.mode === 4 || sourceNode.type === 'Reroute') {
+  if (sourceNode.mode === 4) {
     const outputDef = sourceNode.outputs[sourceSlotIndex];
     if (!outputDef) return null;
 
@@ -100,7 +129,7 @@ export function resolveSource(
       sourceNode,
       sourceSlotIndex,
       String(outputDef.type),
-      String(link[5] ?? ''),
+      type,
     );
     const bypassLink = bypassSlot === null ? null : sourceNode.inputs[bypassSlot]?.link;
     if (bypassLink != null) {
@@ -109,38 +138,27 @@ export function resolveSource(
     return null;
   }
 
-  if (sourceNode.type === 'GetNode') {
-    const getterName = getKJSetGetNodeName(sourceNode);
-    if (!getterName) return null;
-
-    const setterNode = findKJSetterNode(workflow, sourceNode, getterName, promptKeyMap);
-    const setterInputLink = setterNode?.inputs?.[0]?.link;
-    if (setterInputLink == null) return null;
-
-    return resolveSource(workflow, setterInputLink, visitedLinkIds, promptKeyMap);
+  // LGraphNode.getInputLink: a virtual node passes output N through input N.
+  // A PrimitiveNode has none; its value reaches only the widgets it feeds.
+  if (PASS_THROUGH_VIRTUAL_NODES.has(sourceNode.type) || sourceNode.type === 'PrimitiveNode') {
+    return follow(sourceNode.inputs?.[sourceSlotIndex]?.link);
   }
 
-  if (sourceNode.type === 'SetNode') {
-    const setterInputLink = sourceNode.inputs?.[0]?.link;
-    if (setterInputLink == null) return null;
+  if (isGetNode(sourceNode)) {
+    const getterName = getSetGetName(sourceNode);
+    if (!getterName) return null;
 
-    return resolveSource(workflow, setterInputLink, visitedLinkIds, promptKeyMap);
+    const setterNode = sourceNode.type === 'GetNode'
+      ? findKJSetterNode(workflow, sourceNode, getterName, promptKeyMap)
+      : findEasySetterNode(workflow, sourceNode, getterName, promptKeyMap);
+    return follow(setterNode?.inputs?.[0]?.link);
+  }
+
+  if (isSetNode(sourceNode)) {
+    return follow(sourceNode.inputs?.[0]?.link);
   }
 
   return { nodeId: sourceNodeId, slotIndex: sourceSlotIndex };
-}
-
-function getKJSetGetNodeName(node: WorkflowNode): string | null {
-  const values = node.widgets_values;
-  if (Array.isArray(values)) {
-    const value = values[0];
-    return typeof value === 'string' && value ? value : null;
-  }
-  if (isRecord(values)) {
-    const value = values[0] ?? values.value ?? values.name;
-    return typeof value === 'string' && value ? value : null;
-  }
-  return null;
 }
 
 function getPromptScope(promptKey: string | undefined): string | null {
@@ -167,7 +185,7 @@ function findKJSetterNode(
   promptKeyMap?: Map<number, string>
 ): WorkflowNode | undefined {
   const candidates = workflow.nodes.filter(
-    (node) => node.type === 'SetNode' && getKJSetGetNodeName(node) === getterName
+    (node) => node.type === 'SetNode' && getSetGetName(node) === getterName
   );
 
   const getterScope = getPromptScope(promptKeyMap?.get(getterNode.id));
@@ -186,6 +204,19 @@ function findKJSetterNode(
   return inReach.length === 1 ? inReach[0] : undefined;
 }
 
+// easy-use's findSetter: the first easy setNode of that name in its own graph.
+function findEasySetterNode(
+  workflow: Workflow,
+  getterNode: WorkflowNode,
+  getterName: string,
+  promptKeyMap?: Map<number, string>
+): WorkflowNode | undefined {
+  const getterScope = getPromptScope(promptKeyMap?.get(getterNode.id));
+  return workflow.nodes.find((node) => node.type === EASY_SET_NODE
+    && getSetGetName(node) === getterName
+    && (getterScope === null || getPromptScope(promptKeyMap?.get(node.id)) === getterScope));
+}
+
 /**
  * In a prompt, an array is a `[node_id, slot]` link. Stock therefore wraps
  * every array widget value as `{ __value__: [...] }` (graphToPrompt), and the
@@ -198,6 +229,35 @@ function wrapArrayWidgetValues(inputs: Record<string, unknown>, linkKeys: Set<st
   }
 }
 
+/**
+ * Stock's graphToPrompt sends a `curve` widget (the CURVE input type) as
+ * `{ __type__: 'CURVE', __value__: <curve> }`; the backend unwraps it.
+ */
+function wrapCurveWidgetValue(typeOrOptions: string | unknown[], value: unknown): unknown {
+  if (typeof typeOrOptions !== 'string' || typeOrOptions.toUpperCase() !== 'CURVE' || value == null) return value;
+  if (typeof value === 'object' && !Array.isArray(value) && (value as Record<string, unknown>).__type__ === 'CURVE') return value;
+  return { __type__: 'CURVE', __value__: value };
+}
+
+// Stock serializes a node the server has no class for with no class_type: its
+// saved widget values under LiteGraph's placeholder names (UNKNOWN, UNKNOWN_1, …),
+// anything but a string, number or boolean as JSON text (errorNodeWidgets.ts),
+// and then its links. The server then rejects the prompt, as it does stock's.
+export function buildMissingNodePromptInputs(
+  workflow: Workflow,
+  nodeTypes: NodeTypes,
+  node: WorkflowNode,
+  allowedNodeIds: Set<number>,
+  promptKeyMap?: Map<number, string>
+): Record<string, unknown> {
+  const inputs: Record<string, unknown> = {};
+  (Array.isArray(node.widgets_values) ? node.widgets_values : []).forEach((value, index) => {
+    const scalar = typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean';
+    inputs[index ? `UNKNOWN_${index}` : 'UNKNOWN'] = scalar ? value : JSON.stringify(value);
+  });
+  return { ...inputs, ...buildWorkflowPromptInputs(workflow, nodeTypes, node, node.type, allowedNodeIds, null, undefined, promptKeyMap) };
+}
+
 export function buildWorkflowPromptInputs(
   workflow: Workflow,
   nodeTypes: NodeTypes,
@@ -206,8 +266,7 @@ export function buildWorkflowPromptInputs(
   allowedNodeIds: Set<number>,
   widgetIndexMap: Record<string, number> | null,
   seedOverrides?: Record<number, number>,
-  promptKeyMap?: Map<number, string>,
-  ueLinks?: UeLinkMap
+  promptKeyMap?: Map<number, string>
 ): Record<string, unknown> {
   const inputs: Record<string, unknown> = {};
   const linkKeys = new Set<string>();
@@ -215,23 +274,33 @@ export function buildWorkflowPromptInputs(
   // resolves, so a widget whose link leads nowhere (a muted source) keeps its
   // own value.
   const deadLinks = new Set<string>();
+  // PrimitiveNode.applyToGraph runs in any mode and writes its value into each
+  // widget it feeds directly, which then serializes like a saved value; the
+  // link itself resolves to nothing.
+  const primitiveValues = new Map<string, unknown>();
+  const context = { nodeTypes, seedOverrides };
 
-  for (const [slotIndex, input] of node.inputs.entries()) {
-    // An input with no link may still be fed by a Use Everywhere broadcast. UE
-    // is resolved rather than drawn, so the source has to be looked up instead
-    // of followed — see `useEverywhere.ts`.
-    if (input.link == null) {
-      const broadcast = ueLinks?.get(ueSlotKey(node.id, slotIndex));
-      if (!broadcast) continue;
-      if (!allowedNodeIds.has(broadcast.originId)) continue;
-      const nodeKey = promptKeyMap?.get(broadcast.originId) ?? String(broadcast.originId);
-      inputs[input.name] = [nodeKey, broadcast.originSlot];
-      linkKeys.add(input.name);
+  for (const input of node.inputs) {
+    if (input.link == null) continue;
+    const directLink = workflow.links.find((l) => l[0] === input.link);
+    const directSource = directLink ? workflow.nodes.find((n) => n.id === directLink[1]) : undefined;
+    if (directSource?.type === 'PrimitiveNode') {
+      let value = getPrimitiveInlineValue(directSource);
+      if (value && typeof value === 'string' && directSource.properties?.['Run widget replace on values']) {
+        value = applyTextReplacements(workflow, value, context);
+      }
+      if (value !== undefined) primitiveValues.set(input.widget?.name ?? input.name, value);
+      deadLinks.add(input.name);
       continue;
     }
     const resolved = resolveSource(workflow, input.link, new Set(), promptKeyMap);
     if (!resolved) {
       deadLinks.add(input.name);
+      continue;
+    }
+    if (resolved.widgetInfo) {
+      if (resolved.widgetInfo.value !== undefined) inputs[input.name] = resolved.widgetInfo.value;
+      else deadLinks.add(input.name);
       continue;
     }
     if (allowedNodeIds.has(resolved.nodeId)) {
@@ -242,33 +311,28 @@ export function buildWorkflowPromptInputs(
     }
     const sourceNode = workflow.nodes.find((n) => n.id === resolved.nodeId);
     if (!sourceNode) continue;
-    const value = getPrimitiveInlineValue(sourceNode);
-    if (value !== undefined) {
-      // Stock copies a PrimitiveNode's value into the target widget before
-      // serializing it, so the target's dynamicPrompts applies to it too. The
-      // target may be a DynamicCombo child, named by its qualified name.
-      const typeDef = nodeTypes[classType];
-      const targetOptions = typeDef
-        ? getActiveNodeInputDefinitions(typeDef, node, widgetIndexMap)
-          .find((definition) => definition.qualifiedName === input.name)?.inputDef[1]
-        : undefined;
-      inputs[input.name] = targetOptions?.dynamicPrompts === true && typeof value === 'string'
-        ? processDynamicPrompt(value)
-        : value;
-    } else {
-      console.warn(
-        `[workflowInputs] Missing source node for input '${input.name}' on node ${node.id} (${node.type}).`,
-        {
-          sourceNodeId: resolved.nodeId,
-          sourceNodeType: sourceNode.type,
-          sourceAllowed: false
-        }
-      );
+    // A frontend-only node a desktop extension runs (PresetText) is not in the
+    // prompt: its applyToGraph already wrote what it sends into this widget.
+    if (isHostedVirtualNode(sourceNode)) {
+      deadLinks.add(input.name);
+      continue;
     }
+    console.warn(
+      `[workflowInputs] Missing source node for input '${input.name}' on node ${node.id} (${node.type}).`,
+      {
+        sourceNodeId: resolved.nodeId,
+        sourceNodeType: sourceNode.type,
+        sourceAllowed: false
+      }
+    );
   }
 
+  const withPrimitiveValues = () => {
+    for (const [name, value] of primitiveValues) if (!(name in inputs)) inputs[name] = value;
+  };
   const typeDef = nodeTypes[classType];
   if (!typeDef?.input) {
+    withPrimitiveValues();
     // Power Puter's widgets are invisible to the schema walk below, so they are
     // appended unconditionally rather than being lost to this early return.
     appendPowerPuterInputs(node, classType, inputs);
@@ -286,9 +350,10 @@ export function buildWorkflowPromptInputs(
       if (isOmittedFromPrompt(typeOrOptions, inputOptions)) continue;
       // No widgets_values slot to read, but stock still sends its value.
       const linked = connected && !deadLinks.has(qualifiedName);
+      const fed = primitiveValues.has(qualifiedName);
       if (isUnsavedWidgetType(typeOrOptions)) {
         if (!linked && !(qualifiedName in inputs)) {
-          inputs[qualifiedName] = unsavedWidgetInitialValue(typeOrOptions);
+          inputs[qualifiedName] = fed ? primitiveValues.get(qualifiedName) : unsavedWidgetInitialValue(typeOrOptions);
         }
         continue;
       }
@@ -297,6 +362,7 @@ export function buildWorkflowPromptInputs(
       // Apply the seed override for either conventional seed name. Dynamic seed
       // children submit under their qualified key just like every other child.
       if (
+        !fed &&
         (name === 'seed' || name === 'noise_seed') &&
         seedOverrides?.[node.id] !== undefined
       ) {
@@ -304,7 +370,9 @@ export function buildWorkflowPromptInputs(
         continue;
       }
 
-      let promptValue = value;
+      let promptValue = fed
+        ? primitiveValues.get(qualifiedName)
+        : inputOptions?.widgetType === 'COMFY_BRANCH_INPUT_NAMES' ? branchInputNames(node) : value;
       // A widget with no saved slot (the node is older than the input) still
       // serializes the value stock creates it with.
       if (promptValue === undefined) {
@@ -320,7 +388,7 @@ export function buildWorkflowPromptInputs(
       if (inputOptions?.dynamicPrompts === true && typeof promptValue === 'string') {
         promptValue = processDynamicPrompt(promptValue);
       }
-      inputs[qualifiedName] = finalizeInputValue(workflow, qualifiedName, promptValue);
+      inputs[qualifiedName] = wrapCurveWidgetValue(typeOrOptions, finalizeInputValue(workflow, classType, qualifiedName, promptValue, context));
     } catch (e) {
       console.error(`Error processing input '${qualifiedName}' for node ${node.id} (${node.type}):`, e);
     }
@@ -333,16 +401,19 @@ export function buildWorkflowPromptInputs(
     for (const [name, index] of Object.entries(widgetIndexMap)) {
       const definition = activeInputDefinitions.find(input => input.qualifiedName === name);
       if (definition && isOmittedFromPrompt(definition.inputDef[0], definition.inputDef[1])) continue;
+      if (!(name in inputs) && primitiveValues.has(name)) {
+        inputs[name] = finalizeInputValue(workflow, classType, name, primitiveValues.get(name), context);
+      }
       if (!(name in inputs) && widgetValuesArray && index < widgetValuesArray.length) {
         const value = widgetValuesArray[index];
         if (value !== undefined && value !== null) {
-          inputs[name] = finalizeInputValue(workflow, name, value);
+          inputs[name] = finalizeInputValue(workflow, classType, name, value, context);
         }
       }
       if (!(name in inputs) && !widgetValuesArray) {
         const value = getWidgetValue(node, name, index);
         if (value !== undefined && value !== null) {
-          inputs[name] = finalizeInputValue(workflow, name, value);
+          inputs[name] = finalizeInputValue(workflow, classType, name, value, context);
         }
       }
     }
@@ -352,8 +423,11 @@ export function buildWorkflowPromptInputs(
   // We ensure all widgets that look like Lora objects are included in the prompt inputs.
   if (isPowerLoraLoaderNodeType(classType) || isPowerLoraLoaderNodeType(node.type)) {
     if (widgetValuesArray) {
+      // rgthree names each row lora_1, lora_2, … as it rebuilds them on load.
+      let row = 0;
       widgetValuesArray.forEach((val, idx) => {
         if (typeof val === 'object' && val !== null && 'lora' in val) {
+          row += 1;
           // Check if this index was already added under any name
           const alreadyAdded = Object.values(widgetIndexMap || {}).some(index => index === idx) ||
             (widgetIndexMap === null && activeInputDefinitions.some(
@@ -361,12 +435,14 @@ export function buildWorkflowPromptInputs(
             ));
           
           if (!alreadyAdded) {
-            const name = `lora_${idx}`;
+            const name = `lora_${row}`;
             if (!(name in inputs)) {
-              // For rgthree nodes, if strengthTwo is missing but expected, we might want to provide it,
-              // but the node's serializeValue handles it by deleting it if not in separate mode.
-              // Our widget value already contains what it needs.
-              inputs[name] = val;
+              // PowerLoraLoaderWidget.serializeValue: strengthTwo only travels
+              // in "Separate Model & Clip" mode, defaulting to 1.
+              const { strengthTwo, ...rest } = val as Record<string, unknown>;
+              inputs[name] = node.properties?.['Show Strengths'] === 'Separate Model & Clip'
+                ? { ...rest, strengthTwo: strengthTwo ?? 1 }
+                : rest;
             }
           }
         }
@@ -383,11 +459,33 @@ export function buildWorkflowPromptInputs(
   }
 
   appendLoraManagerInputs(node, inputs, widgetValuesArray, widgetIndexMap);
+  appendLoraManagerAutocompleteMeta(node, typeDef, inputs, widgetValuesArray, widgetIndexMap);
   appendTriggerWordToggleInputs(node, inputs, widgetValuesArray, widgetIndexMap);
   appendPowerPuterInputs(node, classType, inputs);
+  appendVhsBatchManagerInputs(workflow, nodeTypes, node, classType, inputs);
+  appendMxSliderInputs(node, classType, inputs);
+  appendCustomComboInputs(node, classType, inputs);
   wrapArrayWidgetValues(inputs, linkKeys);
 
   return inputs;
+}
+
+/**
+ * Core's Custom Combo is built by the frontend (extensions/core/customWidgets.ts):
+ * widgets_values is [choice, index, option1, option2, …], every option a string
+ * widget the prompt carries, and the hidden index widget sends where the choice
+ * sits among the options (-1 when it is none of them). A choice fed by a node
+ * output is not resolved there, so the saved choice is matched instead.
+ */
+function appendCustomComboInputs(node: WorkflowNode, classType: string, inputs: Record<string, unknown>) {
+  // Stock always saves at least the trailing empty option1.
+  if (classType !== 'CustomCombo' || !Array.isArray(node.widgets_values) || node.widgets_values.length < 3) return;
+  const options = node.widgets_values.slice(2);
+  options.forEach((value, index) => {
+    inputs[`option${index + 1}`] = value;
+  });
+  const choice = Array.isArray(inputs.choice) ? node.widgets_values[0] : inputs.choice;
+  inputs.index = options.findIndex((value) => value === choice);
 }
 
 /**
@@ -450,9 +548,18 @@ function appendLoraManagerInputs(
   widgetIndexMap: Record<string, number> | null
 ) {
   if ('loras' in inputs) {
-    if (isLoraList(inputs.loras)) inputs.loras = asDomWidgetValue(inputs.loras);
+    if (isLoraList(inputs.loras)) {
+      if (LORA_TEXT_SYNC_TYPES.has(node.type) && typeof inputs.text === 'string') {
+        inputs.text = applyLoraValuesToText(inputs.text, inputs.loras);
+      }
+      inputs.loras = asDomWidgetValue(inputs.loras);
+    }
     return;
   }
+  // Only Lora Manager's own nodes carry the list. Searching any node's values
+  // took an empty array (an Image Comparer's images, a box list) for one and
+  // sent a `loras` input stock never sends.
+  if (!isLoraManagerNodeType(node.type)) return;
 
   const mappedIndex = widgetIndexMap?.loras;
   const listIndex = mappedIndex !== undefined ? mappedIndex : findLoraListIndex(node);
@@ -462,6 +569,38 @@ function appendLoraManagerInputs(
   const loraList = extractLoraList(rawValue);
   if (loraList) {
     inputs.loras = asDomWidgetValue(loraList);
+  }
+}
+
+// LoRA Manager (web/comfyui/vue-widgets createAutocompleteTextWidgetFactory)
+// puts a hidden `__lm_autocomplete_meta_<name>` widget before each autocomplete
+// text widget; its serializeValue sends the saved object, else the default,
+// with the session-only lastAccepted stripped.
+function appendLoraManagerAutocompleteMeta(
+  node: WorkflowNode,
+  typeDef: NodeTypes[string] | undefined,
+  inputs: Record<string, unknown>,
+  widgetValuesArray: unknown[] | null,
+  widgetIndexMap: Record<string, number> | null,
+) {
+  for (const sect of ['required', 'optional'] as const) {
+    for (const [name, def] of Object.entries(typeDef?.input?.[sect] ?? {})) {
+      if (typeof def?.[0] !== 'string' || !def[0].toUpperCase().includes('AUTOCOMPLETE_TEXT_')) continue;
+      const key = `__lm_autocomplete_meta_${name}`;
+      // The pack restores widget values by the names it saves in
+      // __lm_widget_ids, this hidden widget's among them.
+      const widgetIds = node.properties?.__lm_widget_ids;
+      const savedAt = Array.isArray(widgetIds) ? widgetIds.indexOf(key) : -1;
+      const index = widgetIndexMap?.[key] ?? (savedAt >= 0 ? savedAt : undefined);
+      const saved = index === undefined ? undefined : widgetValuesArray?.[index];
+      if (isRecord(saved)) {
+        const value = { ...saved };
+        delete value.lastAccepted;
+        inputs[key] = value;
+      } else {
+        inputs[key] = { version: 1, textWidgetName: name };
+      }
+    }
   }
 }
 

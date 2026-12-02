@@ -55,12 +55,12 @@ describe('NodeCardParameters seed controls', () => {
     vi.restoreAllMocks();
   });
 
-  const renderFirstWidget = async (type: string) => {
+  const renderFirstWidget = async (type: string, nodeType = 'TestNode') => {
     const firstValue = type === 'POWER_LORA_HEADER' ? true : 'value';
     const node: WorkflowNode = {
       id: 21,
       itemKey: 'node:21',
-      type: 'TestNode',
+      type: nodeType,
       pos: [0, 0],
       size: [320, 200],
       flags: {},
@@ -639,7 +639,7 @@ describe('NodeCardParameters seed controls', () => {
     });
   });
 
-  it('keeps the instance seed controls on an inner node after widget promotion', async () => {
+  it('shows the inner node\'s own control for a seed promoted to the boundary, as the placeholder does', async () => {
     const setSeedMode = vi.fn();
     const node: WorkflowNode = {
       id: 1836,
@@ -654,6 +654,74 @@ describe('NodeCardParameters seed controls', () => {
       outputs: [],
       properties: {},
       widgets_values: [1120826007, 'randomize'],
+    };
+    useSeedStore.setState({ seedModes: { 1774: 'increment' }, seedLastValues: {} });
+
+    await act(async () => {
+      root.render(
+        <NodeCardParameters
+          node={node}
+          isBypassed={false}
+          isKSampler={false}
+          workflowExists
+          nodeTypesExists
+          visibleInputWidgets={[]}
+          visibleWidgets={[{
+            widgetIndex: 0,
+            name: 'seed',
+            inputName: 'seed',
+            inputIndex: 0,
+            type: 'INT',
+            value: 777,
+            connected: true,
+          }]}
+          errorInputNames={new Set()}
+          onUpdateNodeWidget={vi.fn()}
+          onUpdateNodeWidgets={vi.fn()}
+          getWidgetIndexForInput={() => null}
+          findSeedWidgetIndex={() => 0}
+          findSeedControlWidgetIndex={() => null}
+          promotedSeedModeNodeId={1774}
+          setSeedMode={setSeedMode}
+          isWidgetPinned={() => false}
+          toggleWidgetPin={vi.fn()}
+          resolveWidgetValue={(index) => index === 0 ? 777 : (node.widgets_values as unknown[])[index]}
+          showFastGroupConfig={false}
+          setShowFastGroupConfig={vi.fn()}
+        />,
+      );
+    });
+
+    expect(container.querySelector<HTMLInputElement>('.number-input-field-seed')?.value).toBe('777');
+    expect(
+      container.querySelector('[data-widget-control="Seed control"]')
+        ?.getAttribute('data-widget-value'),
+    ).toBe('randomize');
+    expect(container.querySelector('.number-input-field-seed')?.className).toContain('border-pink-500');
+
+    const randomize = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.includes('Randomize each time'),
+    );
+    // The placeholder-held mode's shortcuts are not drawn: the mode is this node's control.
+    expect(randomize).toBeUndefined();
+    expect(setSeedMode).not.toHaveBeenCalled();
+  });
+
+  it('keeps the mode of a promoted seed with the placeholder when the inner node has no control of its own', async () => {
+    const setSeedMode = vi.fn();
+    const node: WorkflowNode = {
+      id: 1836,
+      itemKey: 'root/subgraph:video/node:1836',
+      type: 'GIMMVFI_interpolate',
+      pos: [0, 0],
+      size: [320, 200],
+      flags: {},
+      order: 0,
+      mode: 0,
+      inputs: [{ name: 'seed', type: 'INT', widget: { name: 'seed' }, link: 1397 }],
+      outputs: [],
+      properties: {},
+      widgets_values: [1120826007],
     };
     useSeedStore.setState({ seedModes: { 1774: 'increment' }, seedLastValues: {} });
 

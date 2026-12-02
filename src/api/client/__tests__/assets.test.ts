@@ -43,13 +43,21 @@ describe('loadFileState', () => {
     expect(fetchMock).toHaveBeenCalledWith('/mobile/api/files/state?source=output');
   });
 
-  it('coerces a missing/malformed field to an empty array', async () => {
-    mockFetch({ jsonBody: { favorite: ['a.png'] } });
+  it('allows a restricted viewer to receive no hidden list', async () => {
+    mockFetch({ jsonBody: { favorite: ['a.png'], reject: [] } });
 
     const result = await loadFileState('input');
 
     expect(result).toEqual({ favorite: ['a.png'], reject: [], hidden: [] });
   });
+
+  it.each([{}, { favorite: [], reject: [], hidden: null }, { favorite: [123], reject: [] }])(
+    'rejects an invalid successful response (%j)',
+    async (jsonBody) => {
+      mockFetch({ jsonBody });
+      await expect(loadFileState('output')).rejects.toThrow('Invalid file state response');
+    },
+  );
 
   it('throws with the server error message on a non-ok response', async () => {
     mockFetch({ ok: false, status: 500, jsonBody: { error: 'boom' } });
@@ -112,6 +120,18 @@ describe('moveFiles', () => {
     await expect(rejection).rejects.toThrow('boom');
     await expect(rejection).rejects.not.toHaveProperty('conflicts');
   });
+});
+
+it('maps recursive folder type counts and leaves missing counts absent', async () => {
+  mockFetch({ jsonBody: { files: [
+    { name: 'photos', path: 'photos', type: 'dir', date: 123, count: 4, imageCount: 3, videoCount: 0 },
+    { name: 'projected', path: 'projected', type: 'dir', date: 123 },
+  ] } });
+  const [photos, projected] = await getUserImages('output');
+  expect(photos).toMatchObject({ type: 'folder', count: 4, imageCount: 3, videoCount: 0 });
+  expect(projected.count).toBeUndefined();
+  expect(projected.imageCount).toBeUndefined();
+  expect(projected.videoCount).toBeUndefined();
 });
 
 describe('getUserImages media cache identity', () => {

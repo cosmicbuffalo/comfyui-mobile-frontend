@@ -2,7 +2,6 @@ import type { RefObject } from 'react';
 import { useMemo } from 'react';
 import { useQueueStore } from '@/hooks/useQueue';
 import { useHistoryStore } from '@/hooks/useHistory';
-import { QUEUE_REJECT_SOURCES, rejectedIdsForSources } from '@/utils/deleteRejectedOutputs';
 import { useOutputsStore } from '@/hooks/useOutputs';
 import { CancelCircleIcon, CaretDownIcon, CaretRightIcon, ClockIcon, DocumentLinesIcon, EyeIcon, EyeOffIcon, InfoIcon, ArrowRightIcon, QueueStackIcon, TrashIcon } from '@/components/icons';
 import { ContextMenuButton } from '@/components/buttons/ContextMenuButton';
@@ -21,6 +20,8 @@ interface QueueTopBarMenuProps {
   onOpenClearHistoryConfirm: () => void;
   onOpenCancelPendingConfirm: () => void;
   onOpenDeleteRejectedConfirm: () => void;
+  /** False while a source's reject index has not loaded; hides the action. */
+  deleteRejectedAvailable?: boolean;
 }
 
 export function QueueTopBarMenu({
@@ -32,16 +33,13 @@ export function QueueTopBarMenu({
   onGoToWorkflow,
   onOpenClearHistoryConfirm,
   onOpenCancelPendingConfirm,
-  onOpenDeleteRejectedConfirm
+  onOpenDeleteRejectedConfirm,
+  deleteRejectedAvailable = true
 }: QueueTopBarMenuProps) {
   const { t } = useI18n();
   const showHidden = useShowHiddenStore((s) => s.showHidden);
   const toggleShowHidden = useShowHiddenStore((s) => s.toggleShowHidden);
-  // Scoped to what the QUEUE shows — generated output/temp media. An input the
-  // user rejected while browsing uploads is not this menu's to delete.
-  const rejectedCount = useOutputsStore(
-    (s) => rejectedIdsForSources(s.rejected, QUEUE_REJECT_SOURCES).length,
-  );
+  const rejectedCount = useOutputsStore((s) => s.rejected.length);
   const setQueueItemExpanded = useQueueStore((s) => s.setQueueItemExpanded);
   const setQueueItemUserToggled = useQueueStore((s) => s.setQueueItemUserToggled);
   const queueItemExpanded = useQueueStore((s) => s.queueItemExpanded);
@@ -278,7 +276,7 @@ export function QueueTopBarMenu({
                 icon: <TrashIcon className="w-4 h-4" />,
                 onClick: handleDeleteRejectedClick,
                 color: 'danger',
-                hidden: rejectedCount === 0
+                hidden: rejectedCount === 0 || !deleteRejectedAvailable
               },
               {
                 key: 'clear-empty',

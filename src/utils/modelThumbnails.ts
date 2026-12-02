@@ -1,6 +1,8 @@
 import { useEffect, useState, type RefObject } from 'react';
 import type { FileItem } from '@/api/client';
 import { useGenerationSettingsStore } from '@/hooks/useGenerationSettings';
+import { persistedWritesSuspended } from '@/utils/idbStorage';
+import { legacyStorageMigrated } from '@/utils/legacyStorageMigration';
 
 /**
  * Outputs-grid thumbnails for 3D files, rendered in this browser and kept in
@@ -32,8 +34,8 @@ let database: Promise<IDBDatabase> | null = null;
 let rendering: { id: string; controller: AbortController } | null = null;
 
 function openDatabase(): Promise<IDBDatabase> {
-  database ??= new Promise((resolve, reject) => {
-    const request = indexedDB.open('comfyui-mobile-model-thumbnails', 1);
+  database ??= legacyStorageMigrated.then(() => new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open('cueforge-model-thumbnails', 1);
     request.onupgradeneeded = () => request.result.createObjectStore(STORE);
     request.onsuccess = () => {
       const db = request.result;
@@ -43,7 +45,7 @@ function openDatabase(): Promise<IDBDatabase> {
       resolve(db);
     };
     request.onerror = () => reject(request.error);
-  });
+  }));
   return database;
 }
 
@@ -122,6 +124,15 @@ export function forgetModelThumbnails(ids: string[]) {
   }
 }
 
+/** Renders of the previous account's files must not outlive an account switch. */
+export async function clearModelThumbnails(): Promise<void> {
+  try {
+    await withStore<undefined>('readwrite', store => store.clear());
+  } catch {
+    // Unavailable/private-mode IndexedDB: nothing was stored.
+  }
+}
+
 /** The cached thumbnail URL, unless the file has changed since it was rendered. */
 function currentUrl(file: Pick<FileItem, 'id' | 'cacheToken'>): string | null {
   const thumbnail = thumbnails.get(file.id);
@@ -137,6 +148,7 @@ export function saveModelThumbnail(file: Pick<FileItem, 'id' | 'cacheToken'>, bl
   const token = file.cacheToken;
   if (!token) return;
   remember(file.id, blob, token);
+  if (persistedWritesSuspended()) return;
   // Private browsing can refuse IndexedDB; the thumbnail still lasts the session.
   void writeStored(file.id, { blob, token, savedAt: Date.now() }).then(pruneStored).catch(() => {});
 }

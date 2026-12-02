@@ -1,0 +1,115 @@
+{
+  "initial": {
+    "widgets_values": [
+      "Squire 1024x1024",
+      1024,
+      1024,
+      ""
+    ],
+    "widgetRange": {
+      "width": {
+        "min": 128,
+        "max": 4096,
+        "step": 1280,
+        "step2": 128
+      },
+      "height": {
+        "min": 128,
+        "max": 4096,
+        "step": 1280,
+        "step2": 128
+      }
+    },
+    "inputs": {
+      "preset": "Squire 1024x1024",
+      "width": 1024,
+      "height": 1024
+    }
+  },
+  "preset": {
+    "widgets_values": [
+      "16:9 1920x1080",
+      1920,
+      1080,
+      ""
+    ],
+    "widgetRange": {
+      "width": {
+        "min": 128,
+        "max": 4096,
+        "step": 1,
+        "step2": 1
+      },
+      "height": {
+        "min": 128,
+        "max": 4096,
+        "step": 1,
+        "step2": 1
+      }
+    },
+    "inputs": {
+      "preset": "16:9 1920x1080",
+      "width": 1920,
+      "height": 1080
+    }
+  },
+  "edited": {
+    "widgets_values": [
+      "Custom",
+      2048,
+      1080,
+      ""
+    ],
+    "widgetRange": {
+      "width": {
+        "min": 128,
+        "max": 4096,
+        "step": 1,
+        "step2": 1
+      },
+      "height": {
+        "min": 128,
+        "max": 4096,
+        "step": 1,
+        "step2": 1
+      }
+    },
+    "inputs": {
+      "preset": "Custom",
+      "width": 2048,
+      "height": 1080
+    }
+  },
+  "dragged": {
+    "widgets_values": [
+      "Custom",
+      2048,
+      1024,
+      ""
+    ],
+    "widgetRange": {
+      "width": {
+        "min": 128,
+        "max": 4096,
+        "step": 128,
+        "step2": 128
+      },
+      "height": {
+        "min": 128,
+        "max": 4096,
+        "step": 128,
+        "step2": 128
+      }
+    },
+    "inputs": {
+      "preset": "Custom",
+      "width": 2048,
+      "height": 1024
+    }
+  },
+  "prompt": {
+    "preset": "Custom",
+    "width": 2048,
+    "height": 1080
+  }
+}

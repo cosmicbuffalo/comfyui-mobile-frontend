@@ -95,3 +95,47 @@ describe('live progress snapshots', () => {
     });
   });
 });
+
+describe('foreign busy marker', () => {
+  beforeEach(() => useLiveProgressStore.getState().reset());
+
+  it('raises the flag on a sanitized busy frame and holds no snapshot for it', () => {
+    useLiveProgressStore.getState().applyMessage({
+      prompt_id: null, value: 0, max: 0,
+      nodes_total: 0, nodes_done: 0, node_name: null,
+      foreign_busy: true,
+    });
+    const state = useLiveProgressStore.getState();
+    expect(state.foreignBusy).toBe(true);
+    // The frame is idle-shaped on purpose: nothing of the job leaks through,
+    // so there is no snapshot to render either.
+    expect(state.snapshot).toBeNull();
+  });
+
+  it('clears the flag on any frame without the marker', () => {
+    useLiveProgressStore.getState().applyMessage({
+      prompt_id: null, value: 0, max: 0,
+      nodes_total: 0, nodes_done: 0, node_name: null,
+      foreign_busy: true,
+    });
+    // The viewer's own job starting (or the cleared idle frame after the
+    // foreign run finishes) both arrive without the marker.
+    useLiveProgressStore.getState().applyMessage({
+      prompt_id: 'mine', value: 1, max: 4,
+      nodes_total: 2, nodes_done: 0, node_name: 'KSampler',
+    });
+    const state = useLiveProgressStore.getState();
+    expect(state.foreignBusy).toBe(false);
+    expect(state.snapshot?.promptId).toBe('mine');
+  });
+
+  it('is not disturbed by control frames', () => {
+    useLiveProgressStore.getState().applyMessage({
+      prompt_id: null, value: 0, max: 0,
+      nodes_total: 0, nodes_done: 0, node_name: null,
+      foreign_busy: true,
+    });
+    useLiveProgressStore.getState().applyMessage({ type: 'hello_ack' });
+    expect(useLiveProgressStore.getState().foreignBusy).toBe(true);
+  });
+});

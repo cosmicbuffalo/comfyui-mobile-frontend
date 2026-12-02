@@ -1,4 +1,5 @@
 import type {
+  NodeTypes,
   Workflow,
   WorkflowInput,
   WorkflowLink,
@@ -7,7 +8,7 @@ import type {
   WorkflowSubgraphDefinition,
   WorkflowSubgraphLink,
 } from '@/api/types';
-import { buildSlotMap } from '@/utils/expandWorkflowSubgraphs';
+import { buildOutputSlotMap, buildSlotMap } from '@/utils/expandWorkflowSubgraphs';
 import { getSubgraphBoundaryWidgetIndexForSlot } from '@/utils/widgetDefinitions';
 import { migrateProxyWidgets } from '@/utils/migrateProxyWidgets';
 
@@ -32,14 +33,14 @@ import { migrateProxyWidgets } from '@/utils/migrateProxyWidgets';
  * Runs at load, before the dirty-check baseline is snapshotted, so a normalized
  * workflow does not read as modified.
  */
-export function normalizeSubgraphPlaceholders(input: Workflow): Workflow {
+export function normalizeSubgraphPlaceholders(input: Workflow, nodeTypes: NodeTypes | null = null): Workflow {
   // `properties.proxyWidgets` is the legacy widget list, and stock retires it on
   // load by turning each entry into a real boundary input. Doing the same here,
   // before anything reads the boundary, leaves ONE order for promoted widgets
   // instead of two that have to be kept in agreement. Idempotent: a workflow
   // with no proxy list comes straight back out, so this is free on every later
   // call.
-  const workflow = migrateProxyWidgets(input).workflow;
+  const workflow = migrateProxyWidgets(input, nodeTypes).workflow;
   const definitions = workflow.definitions?.subgraphs;
   if (!definitions?.length) return workflow;
 
@@ -216,7 +217,7 @@ function normalizeScope(
       ? buildSlotMap(oldInputs, definition.inputs)
       : identityMap(oldInputs.length);
     const outputMap = definition.outputs
-      ? buildSlotMap(oldOutputs, definition.outputs)
+      ? buildOutputSlotMap(oldOutputs, definition.outputs)
       : identityMap(oldOutputs.length);
 
     const newInputs = definition.inputs

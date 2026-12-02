@@ -4,6 +4,7 @@ import type {
   WorkflowSubgraphDefinition,
   WorkflowSubgraphLink,
 } from "@/api/types";
+import { withBranchConnectionEdits } from '@/utils/branchNode';
 import {
   SUBGRAPH_INPUT_NODE_ID,
   SUBGRAPH_OUTPUT_NODE_ID,
@@ -11,6 +12,7 @@ import {
   resolveNodeByHierarchicalKey,
   updateNodeInScope,
   type ScopeContext,
+  findSubgraph,
 } from "@/utils/canonicalWorkflowOps";
 import { rebuildDefinitionLinkIds } from "@/utils/workflowValidator";
 import { reindexBoundaryLinks } from "@/utils/pruneOrphanedBoundarySlots";
@@ -21,6 +23,7 @@ import {
   reconcileInstanceWidgetValues,
 } from "@/utils/instanceWidgetValues";
 import {
+  getSubgraphDefinitionsMap,
   getInputWidgetDefinitions,
   getSubgraphBoundaryWidgetIndexForSlot,
   getSubgraphBoundaryWidgetSlots,
@@ -41,6 +44,7 @@ import {
   getInstanceSlotLabels,
   slotLabelKey,
 } from "@/utils/boundarySlotLabels";
+import { fillWidgetValueGap } from "@/utils/widgetValueGap";
 import type { WorkflowGet, WorkflowSet, WorkflowState } from "./state";
 
 // Boundary (subgraph input/output slot) link editing. A subgraph's own input
@@ -202,19 +206,20 @@ function appendPromotedWidgetToInstances(
   subgraphId: string,
   boundaryName: string,
   value: unknown,
+  nodeTypes: WorkflowState["nodeTypes"],
 ): Workflow {
-  const definition = (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === subgraphId);
+  const definition = findSubgraph(workflow, subgraphId);
   if (!definition) return workflow;
-  const widgetIndex = getSubgraphBoundaryWidgetSlots(definition)
+  const widgetIndex = getSubgraphBoundaryWidgetSlots(definition, nodeTypes, getSubgraphDefinitionsMap(workflow))
     .findIndex(({ boundarySlot }) => (definition.inputs ?? [])[boundarySlot]?.name === boundaryName);
   if (widgetIndex < 0) return workflow;
 
   const patchInstance = (node: WorkflowNode): WorkflowNode => {
     if (node.type !== subgraphId) return node;
-    const values = Array.isArray(node.widgets_values) ? [...node.widgets_values] : [];
     // A short array is normal — trailing widgets that hold no value are not
-    // serialized — so pad up to the slot this widget owns before placing it.
-    while (values.length < widgetIndex) values.push(null);
+    // serialized — so fill the slots below this one with the values they run.
+    const base = Array.isArray(node.widgets_values) ? node : { ...node, widgets_values: [] };
+    const values = [...(fillWidgetValueGap(base, widgetIndex, { workflow, nodeTypes }).widgets_values as unknown[])];
     values.splice(widgetIndex, 0, value);
     return { ...node, widgets_values: values };
   };
@@ -232,7 +237,8 @@ function appendPromotedWidgetToInstances(
   };
 }
 
-export function createBoundaryEditActions(set: WorkflowSet, get: WorkflowGet) {
+export function createBoundaryEditActions(rawSet: WorkflowSet, get: WorkflowGet) {
+  const set = withBranchConnectionEdits(rawSet);
 
 const connectBoundaryInput: WorkflowState["connectBoundaryInput"] = (slotIndex, targets) => {
   const { workflow, scopeStack } = get();
@@ -242,9 +248,10 @@ const connectBoundaryInput: WorkflowState["connectBoundaryInput"] = (slotIndex, 
   // The order an instance's values were written against, needed to read them
   // back by name once the boundary has changed under them.
   const previousBoundaryNames = boundaryWidgetNames(
-    (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === scope.subgraphId),
+    findSubgraph(workflow, scope.subgraphId),
+    get().nodeTypes, workflow,
   );
-  const def = (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === scope.subgraphId);
+  const def = findSubgraph(workflow, scope.subgraphId);
   const boundarySlot = def?.inputs?.[slotIndex];
   if (!boundarySlot) return;
 
@@ -282,7 +289,7 @@ const connectBoundaryInput: WorkflowState["connectBoundaryInput"] = (slotIndex, 
       origin_slot: slotIndex,
       target_id: node.id,
       target_slot: inputSlot,
-      type: boundarySlot.type ?? node.inputs[inputSlot]?.type ?? "*",
+      type: node.inputs[inputSlot]?.type ?? boundarySlot.type ?? "*",
     });
   }
 
@@ -327,9 +334,10 @@ const connectBoundaryOutput: WorkflowState["connectBoundaryOutput"] = (slotIndex
   // The order an instance's values were written against, needed to read them
   // back by name once the boundary has changed under them.
   const previousBoundaryNames = boundaryWidgetNames(
-    (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === scope.subgraphId),
+    findSubgraph(workflow, scope.subgraphId),
+    get().nodeTypes, workflow,
   );
-  const def = (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === scope.subgraphId);
+  const def = findSubgraph(workflow, scope.subgraphId);
   const boundarySlot = def?.outputs?.[slotIndex];
   if (!boundarySlot) return;
 
@@ -359,7 +367,7 @@ const connectBoundaryOutput: WorkflowState["connectBoundaryOutput"] = (slotIndex
       origin_slot: source.outputSlot,
       target_id: SUBGRAPH_OUTPUT_NODE_ID,
       target_slot: slotIndex,
-      type: boundarySlot.type ?? sourceNode.outputs[source.outputSlot]?.type ?? "*",
+      type: sourceNode.outputs[source.outputSlot]?.type ?? boundarySlot.type ?? "*",
     });
     const sourceNodeId = sourceNode.id;
     nextNodes = nextNodes.map((n) => {
@@ -403,7 +411,8 @@ const disconnectBoundaryLink: WorkflowState["disconnectBoundaryLink"] = (
   // The order an instance's values were written against, needed to read them
   // back by name once the boundary has changed under them.
   const previousBoundaryNames = boundaryWidgetNames(
-    (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === scope.subgraphId),
+    findSubgraph(workflow, scope.subgraphId),
+    get().nodeTypes, workflow,
   );
 
   const link = scope.links.find((l) =>
@@ -452,9 +461,10 @@ const addBoundaryInput: WorkflowState["addBoundaryInput"] = (target) => {
   // The order an instance's values were written against, needed to read them
   // back by name once the boundary has changed under them.
   const previousBoundaryNames = boundaryWidgetNames(
-    (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === scope.subgraphId),
+    findSubgraph(workflow, scope.subgraphId),
+    get().nodeTypes, workflow,
   );
-  const def = (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === scope.subgraphId);
+  const def = findSubgraph(workflow, scope.subgraphId);
   if (!def) return;
 
   const node = resolveNodeByHierarchicalKey(scope.nodes, target.nodeKey);
@@ -542,11 +552,10 @@ const promoteWidget: WorkflowState["promoteWidget"] = (target, options) => {
   // The order an instance's values were written against, needed to read them
   // back by name once the boundary has changed under them.
   const previousBoundaryNames = boundaryWidgetNames(
-    (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === scope.subgraphId),
+    findSubgraph(workflow, scope.subgraphId),
+    get().nodeTypes, workflow,
   );
-  const definition = (workflow.definitions?.subgraphs ?? []).find(
-    (candidate) => candidate.id === scope.subgraphId,
-  );
+  const definition = findSubgraph(workflow, scope.subgraphId);
   if (!definition) return false;
 
   const node = resolveNodeByHierarchicalKey(scope.nodes, target.nodeKey);
@@ -630,6 +639,7 @@ const promoteWidget: WorkflowState["promoteWidget"] = (target, options) => {
         scope.subgraphId,
         boundaryName,
         target.value,
+        get().nodeTypes,
       )
     : withSlot;
   set({
@@ -672,11 +682,10 @@ const moveBoundarySlot: WorkflowState["moveBoundarySlot"] = (
   // The order an instance's values were written against, needed to read them
   // back by name once the boundary has changed under them.
   const previousBoundaryNames = boundaryWidgetNames(
-    (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === scope.subgraphId),
+    findSubgraph(workflow, scope.subgraphId),
+    get().nodeTypes, workflow,
   );
-  const definition = (workflow.definitions?.subgraphs ?? []).find(
-    (candidate) => candidate.id === scope.subgraphId,
-  );
+  const definition = findSubgraph(workflow, scope.subgraphId);
   if (!definition) return false;
 
   const slots = (direction === "input" ? definition.inputs : definition.outputs) ?? [];
@@ -723,7 +732,7 @@ const moveBoundarySlot: WorkflowState["moveBoundarySlot"] = (
   ) =>
     entries.flatMap((slot, index) =>
       !slot.name
-        || getSubgraphBoundaryWidgetIndexForSlot(definitionForWidgets, index) === null
+        || getSubgraphBoundaryWidgetIndexForSlot(definitionForWidgets, index, get().nodeTypes, getSubgraphDefinitionsMap(workflow)) === null
         ? []
         : [slot.name],
     );
@@ -737,9 +746,7 @@ const moveBoundarySlot: WorkflowState["moveBoundarySlot"] = (
   let next = withRebuiltLinkIds(withOrder, scope.subgraphId);
   let movedValuesAlready = false;
   if (direction === "input") {
-    const nextDefinition = (next.definitions?.subgraphs ?? []).find(
-      (candidate) => candidate.id === scope.subgraphId,
-    );
+    const nextDefinition = findSubgraph(next, scope.subgraphId);
     if (nextDefinition) {
       next = reorderInstancePromotedValues(next, scope.subgraphId, {
         oldWidgetNames: widgetNamesFor(slots, definition),
@@ -781,9 +788,7 @@ function resolvePromotedTarget(
   nodeTypes: WorkflowState["nodeTypes"],
   target: { nodeKey: string; inputName: string },
 ) {
-  const definition = (workflow.definitions?.subgraphs ?? []).find(
-    (candidate) => candidate.id === scope.subgraphId,
-  );
+  const definition = findSubgraph(workflow, scope.subgraphId);
   const node = resolveNodeByHierarchicalKey(scope.nodes, target.nodeKey);
   const widgetName = target.inputName.trim();
   if (!definition || !node || !widgetName) return null;
@@ -825,7 +830,8 @@ const setPromotedWidgetForm: WorkflowState["setPromotedWidgetForm"] = (target, f
   // The order an instance's values were written against, needed to read them
   // back by name once the boundary has changed under them.
   const previousBoundaryNames = boundaryWidgetNames(
-    (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === scope.subgraphId),
+    findSubgraph(workflow, scope.subgraphId),
+    get().nodeTypes, workflow,
   );
   const resolved = resolvePromotedTarget(workflow, scope, nodeTypes, target);
   if (!resolved) return false;
@@ -837,10 +843,10 @@ const setPromotedWidgetForm: WorkflowState["setPromotedWidgetForm"] = (target, f
 
   // Read the widgets_values index while the definition still describes the old
   // form: it is derived from the inner slot this call is about to rewrite.
-  const previousWidgetIndex = getSubgraphBoundaryWidgetIndexForSlot(definition, slot.boundarySlot);
+  const previousWidgetIndex = getSubgraphBoundaryWidgetIndexForSlot(definition, slot.boundarySlot, get().nodeTypes, getSubgraphDefinitionsMap(workflow));
   const promotedValue = previousWidgetIndex == null
     ? undefined
-    : readInstancePromotedValue(workflow, scope.subgraphId, instanceNodeId, slot.boundarySlot, parentDefinitionId(scopeStack));
+    : readInstancePromotedValue(workflow, scope.subgraphId, instanceNodeId, slot.boundarySlot, parentDefinitionId(scopeStack), get().nodeTypes);
 
   const nextNodes = scope.nodes.map((candidate) => {
     if (candidate.id !== node.id) return candidate;
@@ -852,7 +858,7 @@ const setPromotedWidgetForm: WorkflowState["setPromotedWidgetForm"] = (target, f
     const next = { ...candidate, inputs };
     // Carry the placeholder's value home before the slot that held it goes.
     return form === "input" && promotedValue !== undefined
-      ? setInnerWidgetValue(next, widgetName, innerWidgetIndex, promotedValue)
+      ? setInnerWidgetValue(next, widgetName, innerWidgetIndex, promotedValue, { workflow, nodeTypes })
       : next;
   });
 
@@ -896,16 +902,14 @@ function demoteBoundarySlot(
 ): boolean {
   const { workflow, nodeTypes } = get();
   if (!workflow) return false;
-  const definition = (workflow.definitions?.subgraphs ?? []).find(
-    (candidate) => candidate.id === scope.subgraphId,
-  );
+  const definition = findSubgraph(workflow, scope.subgraphId);
   if (!definition || !definition.inputs?.[boundarySlot]) return false;
   if (!resolvePromotedInstance(workflow, scope.subgraphId, instanceNodeId, parentSubgraphId)) return false;
   // Read the value while the definition still describes the promotion: the
   // widgets_values index is derived from the boundary this is about to drop.
-  const promotedValue = getSubgraphBoundaryWidgetIndexForSlot(definition, boundarySlot) == null
+  const promotedValue = getSubgraphBoundaryWidgetIndexForSlot(definition, boundarySlot, get().nodeTypes, getSubgraphDefinitionsMap(workflow)) == null
     ? undefined
-    : readInstancePromotedValue(workflow, scope.subgraphId, instanceNodeId, boundarySlot, parentSubgraphId);
+    : readInstancePromotedValue(workflow, scope.subgraphId, instanceNodeId, boundarySlot, parentSubgraphId, get().nodeTypes);
 
   const interior = (definition.links ?? []).filter(
     (link) => link.origin_id === SUBGRAPH_INPUT_NODE_ID && link.origin_slot === boundarySlot,
@@ -942,7 +946,7 @@ function demoteBoundarySlot(
               ?? getInputWidgetDefinitions(nodeTypes, next).find(byName(widgetName)))?.widgetIndex
             : undefined)
           ?? null;
-        next = setInnerWidgetValue(next, widgetName, innerWidgetIndex, promotedValue);
+        next = setInnerWidgetValue(next, widgetName, innerWidgetIndex, promotedValue, { workflow, nodeTypes });
       }
       // Restore socket-form widgets only when this node actually owns one.
       // A boundary can also fan out to link-only inputs of the same type.
@@ -996,16 +1000,16 @@ const demoteWidget: WorkflowState["demoteWidget"] = (target) => runUndoTransacti
   const resolved = resolvePromotedTarget(workflow, scope, nodeTypes, target);
   if (!resolved) return false;
   const { definition, node, widgetName, slot, innerWidgetIndex } = resolved;
-  const previousBoundaryNames = boundaryWidgetNames(definition);
+  const previousBoundaryNames = boundaryWidgetNames(definition, get().nodeTypes, workflow);
 
   const currentFrame = scopeStack[scopeStack.length - 1];
   const instanceNodeId = currentFrame?.type === "subgraph" ? currentFrame.placeholderNodeId : null;
   // removeBoundarySlot below reconciles the instances; this index is only for
   // reading the value being carried home, before any of that happens.
-  const widgetIndex = getSubgraphBoundaryWidgetIndexForSlot(definition, slot.boundarySlot);
+  const widgetIndex = getSubgraphBoundaryWidgetIndexForSlot(definition, slot.boundarySlot, get().nodeTypes, getSubgraphDefinitionsMap(workflow));
   const promotedValue = widgetIndex == null
     ? undefined
-    : readInstancePromotedValue(workflow, scope.subgraphId, instanceNodeId, slot.boundarySlot, parentDefinitionId(scopeStack));
+    : readInstancePromotedValue(workflow, scope.subgraphId, instanceNodeId, slot.boundarySlot, parentDefinitionId(scopeStack), get().nodeTypes);
 
   // Bring the value home first: removeBoundarySlot reads the definition it is
   // about to change, so it has to run against a workflow that still describes
@@ -1015,7 +1019,7 @@ const demoteWidget: WorkflowState["demoteWidget"] = (target) => runUndoTransacti
       if (candidate.id !== node.id) return candidate;
       const withWidget = promotedValue === undefined
         ? candidate
-        : setInnerWidgetValue(candidate, widgetName, innerWidgetIndex, promotedValue);
+        : setInnerWidgetValue(candidate, widgetName, innerWidgetIndex, promotedValue, { workflow, nodeTypes });
       // A socket-form promotion left the slot without widget metadata; restore
       // it so the widget draws again once the link is gone.
       const inputs = [...withWidget.inputs];
@@ -1031,9 +1035,7 @@ const demoteWidget: WorkflowState["demoteWidget"] = (target) => runUndoTransacti
   // otherwise removeBoundarySlot would silently unpromote everyone else's
   // widget along with this one.
   const current = get().workflow;
-  const currentDefinition = (current?.definitions?.subgraphs ?? []).find(
-    (candidate) => candidate.id === scope.subgraphId,
-  );
+  const currentDefinition = findSubgraph(current, scope.subgraphId);
   const siblingLinks = (currentDefinition?.links ?? []).filter(
     (link) =>
       link.origin_id === SUBGRAPH_INPUT_NODE_ID
@@ -1096,9 +1098,10 @@ const addBoundaryOutput: WorkflowState["addBoundaryOutput"] = (source) => {
   // The order an instance's values were written against, needed to read them
   // back by name once the boundary has changed under them.
   const previousBoundaryNames = boundaryWidgetNames(
-    (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === scope.subgraphId),
+    findSubgraph(workflow, scope.subgraphId),
+    get().nodeTypes, workflow,
   );
-  const def = (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === scope.subgraphId);
+  const def = findSubgraph(workflow, scope.subgraphId);
   if (!def) return;
 
   const node = resolveNodeByHierarchicalKey(scope.nodes, source.nodeKey);
@@ -1186,9 +1189,10 @@ const removeBoundarySlot: WorkflowState["removeBoundarySlot"] = (
   // The order an instance's values were written against, needed to read them
   // back by name once the boundary has changed under them.
   const previousBoundaryNames = boundaryWidgetNames(
-    (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === scope.subgraphId),
+    findSubgraph(workflow, scope.subgraphId),
+    get().nodeTypes, workflow,
   );
-  const def = (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === scope.subgraphId);
+  const def = findSubgraph(workflow, scope.subgraphId);
   const slots = (direction === "input" ? def?.inputs : def?.outputs) ?? [];
   if (!def || !slots[slotIndex]) return;
 
@@ -1252,7 +1256,7 @@ const setBoundarySlotLabel: WorkflowState["setBoundarySlotLabel"] = (
   // route a silent no-op — the modal saved nothing and closed.
   const subgraphId = options?.subgraphId ?? (top?.type === "subgraph" ? top.id : null);
   if (!subgraphId) return;
-  const def = (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === subgraphId);
+  const def = findSubgraph(workflow, subgraphId);
   const slot = (direction === "input" ? def?.inputs : def?.outputs)?.[slotIndex];
   if (!def || !slot) return;
   const trimmed = label.trim();

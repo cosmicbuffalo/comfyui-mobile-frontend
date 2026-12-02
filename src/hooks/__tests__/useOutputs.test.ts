@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { flushFileStateMutations, useOutputsStore } from '../useOutputs';
+import {
+  flushFileStateMutations,
+  useOutputsStore,
+} from '../useOutputs';
 import { useShowHiddenStore } from '../useShowHidden';
 import {
   getUserImages,
@@ -65,6 +68,9 @@ beforeEach(async () => {
     selectionActionOpen: false,
     isLoading: false,
     error: null,
+    actionError: null,
+    tabViews: {},
+    promptSearchPendingQuery: null,
   });
 });
 
@@ -507,6 +513,24 @@ describe('hiding from the outputs panel', () => {
   });
 });
 
+describe('unchanged Outputs refresh', () => {
+  it('preserves the listing, state arrays and sorted view when the server returns the same data', async () => {
+    mockLoadFileState.mockResolvedValue({ favorite: ['a.png'], reject: [], hidden: [] });
+    mockGetUserImages.mockImplementation(async () => [makeFile({ id: 'output/a.png', favorite: true })]);
+    useOutputsStore.setState({ migratedFavoriteSources: ['output'] });
+    await useOutputsStore.getState().fetchFiles();
+    const before = useOutputsStore.getState();
+    const displayed = before.getDisplayedFiles();
+    await before.fetchFiles({ quiet: true });
+    const after = useOutputsStore.getState();
+    expect(after.files).toBe(before.files);
+    expect(after.favorites).toBe(before.favorites);
+    expect(after.rejected).toBe(before.rejected);
+    expect(after.hiddenIds).toBe(before.hiddenIds);
+    expect(after.getDisplayedFiles()).toBe(displayed);
+  });
+});
+
 describe('favorite/reject mutual exclusivity', () => {
   const ID = 'output/a.png';
 
@@ -750,6 +774,94 @@ describe('fetchFiles server-state hydration', () => {
   });
 });
 
+describe('a listing requested before the user changed a file mark', () => {
+  const id = 'output/a.png';
+
+  async function startListingThenChange(
+    listed: Partial<FileItem>,
+    change: () => void | Promise<void>,
+  ) {
+    let resolveListing!: (files: FileItem[]) => void;
+    mockGetUserImages.mockReturnValueOnce(new Promise((resolve) => { resolveListing = resolve; }));
+    const request = useOutputsStore.getState().fetchFiles({ quiet: true });
+    await vi.waitFor(() => expect(mockGetUserImages).toHaveBeenCalled());
+    await change();
+    resolveListing([makeFile({ id, ...listed })]);
+    await request;
+  }
+
+  it('does not mark a file rejected again after its reject mark was cleared', async () => {
+    mockLoadFileState.mockResolvedValue({ favorite: [], reject: ['a.png'], hidden: [] });
+    useOutputsStore.setState({ rejected: [id], files: [makeFile({ id, rejected: true })] });
+
+    await startListingThenChange({ rejected: true }, () => useOutputsStore.getState().toggleRejected(id));
+
+    expect(useOutputsStore.getState().rejected).not.toContain(id);
+    expect(useOutputsStore.getState().files.find((f) => f.id === id)?.rejected).toBeFalsy();
+  });
+
+  it('does not unfavorite a file favorited after the listing was requested', async () => {
+    await startListingThenChange({}, () => useOutputsStore.getState().favoriteItem(id));
+
+    expect(useOutputsStore.getState().favorites).toContain(id);
+    expect(useOutputsStore.getState().files.find((f) => f.id === id)?.favorite).toBe(true);
+  });
+
+  it('keeps a file hidden after the listing was requested', async () => {
+    useOutputsStore.setState({ files: [makeFile({ id })] });
+    // The write is still in flight when the stale listing arrives, so the quiet
+    // refetch that follows a hide has not started yet.
+    let releaseWrite!: () => void;
+    mockSetFileState.mockReturnValueOnce(new Promise((resolve) => { releaseWrite = () => resolve(undefined); }));
+
+    await startListingThenChange({}, () => { void useOutputsStore.getState().setItemsHidden([id], true); });
+    releaseWrite();
+    await flushFileStateMutations();
+
+    expect(useOutputsStore.getState().files.find((f) => f.id === id)).toBeUndefined();
+  });
+  it('does not bring back a file deleted locally after the listing was requested', async () => {
+    useOutputsStore.setState({ rejected: [id], files: [makeFile({ id, rejected: true })] });
+
+    await startListingThenChange({ rejected: true }, () => useOutputsStore.getState().removeFilesLocally([id]));
+
+    expect(useOutputsStore.getState().files.find((f) => f.id === id)).toBeUndefined();
+    expect(useOutputsStore.getState().rejected).not.toContain(id);
+  });
+});
+
+describe('a prompt search requested before the user changed a file mark', () => {
+  const id = 'output/a.png';
+
+  async function startSearchThenChange(found: Partial<FileItem>, change: () => void | Promise<void>) {
+    let resolveSearch!: (files: FileItem[]) => void;
+    mockSearchUserImagesByPrompt.mockReturnValueOnce(new Promise((resolve) => { resolveSearch = resolve; }));
+    const request = useOutputsStore.getState().runPromptSearch('cat');
+    await vi.waitFor(() => expect(mockSearchUserImagesByPrompt).toHaveBeenCalled());
+    await change();
+    resolveSearch([makeFile({ id, ...found })]);
+    await request;
+  }
+
+  it('does not mark a file rejected again after its reject mark was cleared', async () => {
+    useOutputsStore.setState({ rejected: [id], files: [makeFile({ id, rejected: true })] });
+
+    await startSearchThenChange({ rejected: true }, () => useOutputsStore.getState().toggleRejected(id));
+
+    expect(useOutputsStore.getState().rejected).not.toContain(id);
+    expect(useOutputsStore.getState().promptSearchResults.find((f) => f.id === id)?.rejected).toBeFalsy();
+  });
+
+  it('does not bring back a file deleted locally after the search was requested', async () => {
+    useOutputsStore.setState({ rejected: [id], files: [makeFile({ id, rejected: true })] });
+
+    await startSearchThenChange({ rejected: true }, () => useOutputsStore.getState().removeFilesLocally([id]));
+
+    expect(useOutputsStore.getState().promptSearchResults).toEqual([]);
+    expect(useOutputsStore.getState().rejected).not.toContain(id);
+  });
+});
+
 describe('getDisplayedFiles with promptSearchActive', () => {
   function mkMatch(relPath: string, date = 1000): FileItem {
     const name = relPath.split('/').pop()!;
@@ -903,6 +1015,105 @@ describe('runPromptSearch state reconciliation', () => {
     expect(useOutputsStore.getState().rejected).toContain('output/server-reject.png');
     expect(useOutputsStore.getState().rejected).toContain('output/reject-not-returned.png');
     expect(useOutputsStore.getState().rejected).not.toContain('output/stale-reject.png');
+  });
+});
+
+describe('un-reject racing a search', () => {
+  const id = 'output/slow-mark.png';
+
+  // The write is held past the flush deadline, so the search proceeds with an
+  // answer the server produced before it saw the un-reject.
+  async function searchDuringSlowUnreject(settleBeforeAnswer: boolean) {
+    vi.useFakeTimers();
+    try {
+      let finishWrite: () => void = () => {};
+      useOutputsStore.setState({ rejected: [id] });
+      mockSetFileState.mockImplementationOnce(() => new Promise<void>((resolve) => { finishWrite = resolve; }));
+      useOutputsStore.getState().toggleRejected(id);
+      let answer: (files: FileItem[]) => void = () => {};
+      mockSearchUserImagesByPrompt.mockImplementationOnce(
+        () => new Promise<FileItem[]>((resolve) => { answer = resolve; }),
+      );
+      const search = useOutputsStore.getState().runPromptSearch('needle');
+      await vi.advanceTimersByTimeAsync(4100);
+      if (settleBeforeAnswer) {
+        finishWrite();
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      answer([makeFile({ id, rejected: true })]);
+      await search;
+      if (!settleBeforeAnswer) {
+        finishWrite();
+        await vi.advanceTimersByTimeAsync(0);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it('keeps a server hidden flag when only a favorite mark is pending', async () => {
+    vi.useFakeTimers();
+    let finishWrite: () => void = () => {};
+    try {
+      mockSetFileState.mockImplementationOnce(() => new Promise<void>((resolve) => { finishWrite = resolve; }));
+      useShowHiddenStore.setState({ showHidden: true });
+      useOutputsStore.getState().toggleFavorite(id);
+      mockSearchUserImagesByPrompt.mockResolvedValueOnce([makeFile({ id, hidden: true, hiddenSelf: true })]);
+      const search = useOutputsStore.getState().runPromptSearch('needle');
+      await vi.advanceTimersByTimeAsync(4100);
+      await search;
+      expect(useOutputsStore.getState().promptSearchResults[0]).toMatchObject({ hidden: true, hiddenSelf: true });
+    } finally {
+      finishWrite();
+      vi.useRealTimers();
+    }
+  });
+
+  it('clears a server hidden flag when a hidden write for that file is pending', async () => {
+    vi.useFakeTimers();
+    let hiding: Promise<unknown> = Promise.resolve();
+    let finishWrite: () => void = () => {};
+    try {
+      mockSetFileState.mockImplementationOnce(() => new Promise<void>((resolve) => { finishWrite = resolve; }));
+      useShowHiddenStore.setState({ showHidden: true });
+      useOutputsStore.setState({ hiddenIds: [id] });
+      hiding = useOutputsStore.getState().setItemsHidden([id], false);
+      mockSearchUserImagesByPrompt.mockResolvedValueOnce([makeFile({ id, hidden: true, hiddenSelf: true })]);
+      const search = useOutputsStore.getState().runPromptSearch('needle');
+      await vi.advanceTimersByTimeAsync(4100);
+      await search;
+      expect(useOutputsStore.getState().promptSearchResults[0]).toMatchObject({ hidden: false, hiddenSelf: false });
+    } finally {
+      finishWrite();
+      vi.useRealTimers();
+      await hiding;
+    }
+  });
+
+  it('keeps the cleared mark when the answer arrives while the write is pending', async () => {
+    await searchDuringSlowUnreject(false);
+    expect(useOutputsStore.getState().rejected).not.toContain(id);
+    expect(useOutputsStore.getState().promptSearchResults[0].rejected).toBe(false);
+  });
+
+  it('keeps the cleared mark when the write settles before the old answer lands', async () => {
+    await searchDuringSlowUnreject(true);
+    expect(useOutputsStore.getState().rejected).not.toContain(id);
+  });
+
+  it('still takes a server-side reject for a file with no write in flight', async () => {
+    mockSearchUserImagesByPrompt.mockResolvedValueOnce([makeFile({ id: 'output/other.png', rejected: true })]);
+    await useOutputsStore.getState().runPromptSearch('needle');
+    expect(useOutputsStore.getState().rejected).toContain('output/other.png');
+  });
+
+  it('lets a search started after the write settled adopt the server answer', async () => {
+    useOutputsStore.getState().toggleRejected(id);
+    await flushFileStateMutations();
+    // Cleared elsewhere since: the server now says the file is not rejected.
+    mockSearchUserImagesByPrompt.mockResolvedValueOnce([makeFile({ id })]);
+    await useOutputsStore.getState().runPromptSearch('needle');
+    expect(useOutputsStore.getState().rejected).not.toContain(id);
   });
 });
 
@@ -1068,6 +1279,29 @@ describe('toggleSelectionMode', () => {
 });
 
 describe('multi-tab selection', () => {
+  it('drops a deleted file from the selection a parked tab will restore', () => {
+    useOutputsStore.setState({
+      source: 'output',
+      currentFolder: 'folderA',
+      tabs: [
+        { id: 'tab1', source: 'output', folder: 'folderA' },
+        { id: 'tab2', source: 'output', folder: 'folderB' },
+      ],
+      activeTabId: 'tab2',
+      tabViews: {
+        tab1: {
+          search: '', searchOpen: false, searchDraft: '', promptSearchActive: false, promptSearchResults: [],
+          promptSearchQuery: '', promptSearchError: null, pendingQuery: null,
+          selectionMode: true, selectedIds: ['output/folderA/a.png', 'output/folderA/b.png'],
+        },
+      },
+    });
+
+    useOutputsStore.getState().removeFilesLocally(['output/folderA/b.png']);
+
+    expect(useOutputsStore.getState().tabViews.tab1.selectedIds).toEqual(['output/folderA/a.png']);
+  });
+
   it('does not reuse a persisted tab id after reload', () => {
     useOutputsStore.setState({
       source: 'output',
@@ -1085,7 +1319,7 @@ describe('multi-tab selection', () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 
-  it('carries the selection across tabs that share the active source, accumulating across folders', () => {
+  it('restores independent selections across tabs in different folders', async () => {
     useOutputsStore.setState({
       source: 'output',
       currentFolder: 'folderA',
@@ -1098,31 +1332,26 @@ describe('multi-tab selection', () => {
       selectedIds: ['output/folderA/x.png'],
     });
 
-    // Hop to the other (same-source) tab — selection survives the switch.
     useOutputsStore.getState().switchToTab('tab2');
     expect(useOutputsStore.getState().activeTabId).toBe('tab2');
     expect(useOutputsStore.getState().currentFolder).toBe('folderB');
-    expect(useOutputsStore.getState().selectionMode).toBe(true);
-    expect(useOutputsStore.getState().selectedIds).toEqual(['output/folderA/x.png']);
+    expect(useOutputsStore.getState().selectionMode).toBe(false);
+    expect(useOutputsStore.getState().selectedIds).toEqual([]);
 
-    // Add an item from this tab's folder to the shared selection.
-    useOutputsStore.getState().toggleSelection('output/folderB/y.png');
-    expect(useOutputsStore.getState().selectedIds).toEqual([
-      'output/folderA/x.png',
-      'output/folderB/y.png',
-    ]);
+    useOutputsStore.getState().enterSelectionModeWith(['output/folderB/y.png']);
+    await vi.waitFor(() => expect(useOutputsStore.getState().isLoading).toBe(false));
 
-    // Switching back keeps both, and removing one affects the shared selection.
     useOutputsStore.getState().switchToTab('tab1');
-    expect(useOutputsStore.getState().selectedIds).toEqual([
-      'output/folderA/x.png',
-      'output/folderB/y.png',
-    ]);
+    expect(useOutputsStore.getState().selectedIds).toEqual(['output/folderA/x.png']);
     useOutputsStore.getState().toggleSelection('output/folderA/x.png');
+    expect(useOutputsStore.getState().selectedIds).toEqual([]);
+    await vi.waitFor(() => expect(useOutputsStore.getState().isLoading).toBe(false));
+    useOutputsStore.getState().switchToTab('tab2');
     expect(useOutputsStore.getState().selectedIds).toEqual(['output/folderB/y.png']);
+    await vi.waitFor(() => expect(useOutputsStore.getState().isLoading).toBe(false));
   });
 
-  it('resets the selection when switching to a tab in a different source', () => {
+  it('restores each source tab’s own selection when switching back', async () => {
     useOutputsStore.setState({
       source: 'output',
       currentFolder: 'folderA',
@@ -1139,6 +1368,162 @@ describe('multi-tab selection', () => {
     expect(useOutputsStore.getState().source).toBe('input');
     expect(useOutputsStore.getState().selectionMode).toBe(false);
     expect(useOutputsStore.getState().selectedIds).toEqual([]);
+    await vi.waitFor(() => expect(useOutputsStore.getState().isLoading).toBe(false));
+    useOutputsStore.getState().enterSelectionModeWith(['input/imports/a.png']);
+    useOutputsStore.getState().switchToTab('tab1');
+    expect(useOutputsStore.getState().selectedIds).toEqual(['output/folderA/x.png']);
+    await vi.waitFor(() => expect(useOutputsStore.getState().isLoading).toBe(false));
+    useOutputsStore.getState().switchToTab('tab2');
+    expect(useOutputsStore.getState().selectedIds).toEqual(['input/imports/a.png']);
+    await vi.waitFor(() => expect(useOutputsStore.getState().isLoading).toBe(false));
+  });
+});
+
+describe('outputs tabs', () => {
+  const threeTabs = () => useOutputsStore.setState({
+    source: 'output',
+    currentFolder: 'b',
+    tabs: [
+      { id: 'tab1', source: 'output', folder: 'a' },
+      { id: 'tab2', source: 'output', folder: 'b' },
+      { id: 'tab3', source: 'input', folder: null },
+    ],
+    activeTabId: 'tab2',
+  });
+
+  it.each([null, 'album/nested'])('switches duplicate tabs at %s without requests or replacing the current view', (folder) => {
+    const files = [makeFile({ id: 'output/album/nested/frame.png' })];
+    const results = [makeFile({ id: 'output/album/nested/match.png' })];
+    useOutputsStore.setState({
+      source: 'output', currentFolder: null, files,
+      tabs: [{ id: 'tab1', source: 'output', folder: null }, { id: 'tab2', source: 'output', folder: null }],
+      activeTabId: 'tab1',
+    });
+    // The outgoing tab's stored location can lag behind the live location.
+    useOutputsStore.setState({
+      currentFolder: folder,
+      tabs: [{ id: 'tab1', source: 'output', folder: 'stale' }, { id: 'tab2', source: 'output', folder }],
+      selectionMode: true, selectedIds: [files[0].id],
+      searchOpen: true, searchDraft: 'match', promptSearchActive: true, promptSearchResults: results,
+    });
+    const displayed = useOutputsStore.getState().getDisplayedFiles();
+    useOutputsStore.getState().addTab();
+    useOutputsStore.getState().switchToTab('tab1');
+    const state = useOutputsStore.getState();
+    expect(state.activeTabId).toBe('tab1');
+    expect(state.tabs[0].folder).toBe(folder);
+    expect(state.files).toBe(files);
+    expect(state.getDisplayedFiles()).toBe(displayed);
+    expect(state.isLoading).toBe(false);
+    expect(state).toMatchObject({ selectionMode: true, selectedIds: [files[0].id], searchOpen: true, searchDraft: 'match', promptSearchActive: true });
+    expect(state.promptSearchResults).toBe(results);
+    expect(mockGetUserImages).not.toHaveBeenCalled();
+    expect(mockLoadFileState).not.toHaveBeenCalled();
+  });
+
+  it('keeps different searches and selections at the same location without reloading', async () => {
+    const cat = [makeFile({ id: 'output/cat.png' })];
+    const dog = [makeFile({ id: 'output/dog.png' })];
+    const files = [...cat, ...dog];
+    useOutputsStore.setState({
+      source: 'output', currentFolder: null, files,
+      tabs: [{ id: 'tab1', source: 'output', folder: null }], activeTabId: 'tab1',
+    });
+    mockSearchUserImagesByPrompt.mockResolvedValueOnce(cat).mockResolvedValueOnce(dog);
+    await useOutputsStore.getState().runPromptSearch('cat');
+    useOutputsStore.getState().setSearchOpen(true);
+    useOutputsStore.getState().enterSelectionModeWith(['output/cat.png']);
+    useOutputsStore.getState().addTab();
+    const duplicateId = useOutputsStore.getState().activeTabId;
+    await useOutputsStore.getState().runPromptSearch('dog');
+    useOutputsStore.getState().enterSelectionModeWith(['output/dog.png']);
+    useOutputsStore.getState().switchToTab('tab1');
+    expect(useOutputsStore.getState()).toMatchObject({
+      filter: { search: 'cat' }, searchDraft: 'cat', searchOpen: true,
+      promptSearchResults: cat, selectionMode: true, selectedIds: ['output/cat.png'],
+    });
+    useOutputsStore.getState().exitSelectionMode();
+    useOutputsStore.getState().switchToTab(duplicateId);
+    expect(useOutputsStore.getState()).toMatchObject({
+      filter: { search: 'dog' }, searchDraft: 'dog', promptSearchResults: dog,
+      selectionMode: true, selectedIds: ['output/dog.png'],
+    });
+    expect(useOutputsStore.getState().files).toBe(files);
+    expect(mockGetUserImages).not.toHaveBeenCalled();
+    expect(mockLoadFileState).not.toHaveBeenCalled();
+    expect(mockSearchUserImagesByPrompt).toHaveBeenCalledTimes(2);
+    const persisted = JSON.parse(localStorage.getItem('outputs-storage')!);
+    expect(persisted.state.tabViews).toBeUndefined();
+    useOutputsStore.getState().closeTab('tab1');
+    expect(useOutputsStore.getState().tabViews.tab1).toBeUndefined();
+  });
+
+  it('closing an active duplicate tab does not refetch its neighbour', () => {
+    useOutputsStore.setState({
+      source: 'output', currentFolder: 'same', activeTabId: 'tab2',
+      tabs: [{ id: 'tab1', source: 'output', folder: 'same' }, { id: 'tab2', source: 'output', folder: 'same' }],
+    });
+    useOutputsStore.getState().closeTab('tab2');
+    expect(useOutputsStore.getState()).toMatchObject({ activeTabId: 'tab1', isLoading: false });
+    expect(mockGetUserImages).not.toHaveBeenCalled();
+    expect(mockLoadFileState).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { source: 'output' as const, folder: 'different' },
+    { source: 'input' as const, folder: 'same' },
+  ])('still fetches when switching to $source/$folder', async ({ source, folder }) => {
+    useOutputsStore.setState({
+      source: 'output', currentFolder: 'same', activeTabId: 'tab1',
+      tabs: [{ id: 'tab1', source: 'output', folder: 'same' }, { id: 'tab2', source, folder }],
+    });
+    useOutputsStore.getState().switchToTab('tab2');
+    await vi.waitFor(() => expect(mockGetUserImages).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(useOutputsStore.getState().isLoading).toBe(false));
+    expect(mockGetUserImages).toHaveBeenCalledWith(source, undefined, undefined, undefined, false, folder, false);
+  });
+
+  it('opens as many tabs as asked, with no limit', () => {
+    threeTabs();
+    for (let count = 0; count < 6; count += 1) {
+      useOutputsStore.setState({ isLoading: false });
+      useOutputsStore.getState().addTab();
+    }
+    const state = useOutputsStore.getState();
+    expect(state.tabs).toHaveLength(9);
+    expect(new Set(state.tabs.map((tab) => tab.id)).size).toBe(9);
+    expect(state.activeTabId).toBe(state.tabs[8].id);
+  });
+
+  it('closes the current tab onto the one opened before it', () => {
+    threeTabs();
+    useOutputsStore.getState().closeTab('tab2');
+    const state = useOutputsStore.getState();
+    expect(state.tabs.map((tab) => tab.id)).toEqual(['tab1', 'tab3']);
+    expect(state.activeTabId).toBe('tab1');
+    expect(state.currentFolder).toBe('a');
+  });
+
+  it('closes the first tab, when current, onto the next one', () => {
+    threeTabs();
+    useOutputsStore.setState({ activeTabId: 'tab1', currentFolder: 'a' });
+    useOutputsStore.getState().closeTab('tab1');
+    const state = useOutputsStore.getState();
+    expect(state.tabs.map((tab) => tab.id)).toEqual(['tab2', 'tab3']);
+    expect(state.activeTabId).toBe('tab2');
+  });
+
+  it('closes another tab without moving', () => {
+    threeTabs();
+    useOutputsStore.getState().closeTab('tab3');
+    expect(useOutputsStore.getState().tabs.map((tab) => tab.id)).toEqual(['tab1', 'tab2']);
+    expect(useOutputsStore.getState().activeTabId).toBe('tab2');
+  });
+
+  it('never closes the last tab', () => {
+    useOutputsStore.setState({ tabs: [{ id: 'only', source: 'output', folder: null }], activeTabId: 'only' });
+    useOutputsStore.getState().closeTab('only');
+    expect(useOutputsStore.getState().tabs).toHaveLength(1);
   });
 });
 

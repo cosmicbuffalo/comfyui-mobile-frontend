@@ -124,4 +124,17 @@ describe('bookmark toggles on one variant', () => {
     useWorkflowStore.getState().loadWorkflow(makeWorkflow([1, 2, 3, 4, 5, 6]), 'original.json');
     expect(useBookmarksStore.getState().bookmarkedItems).toEqual([rootKey(6)]);
   });
+
+  it("clears only this variant's bookmarks from the family", () => {
+    useWorkflowStore.getState().loadWorkflow(makeWorkflow([1, 2, 3, 4, 5, 6]), 'original.json');
+    useBookmarksStore.getState().toggleBookmark(rootKey(6));
+    const lineageId = useWorkflowStore.getState().currentLineageId!;
+
+    useWorkflowStore.getState().loadWorkflow(makeWorkflow([1, 2, 3, 4, 5]), 'trimmed.json');
+    useBookmarksStore.getState().toggleBookmark(rootKey(2));
+    useBookmarksStore.getState().clearBookmarks();
+
+    expect(useBookmarksStore.getState().bookmarkedItems).toEqual([]);
+    expect(useWorkflowLineageStore.getState().getBookmarks(lineageId)).toEqual([rootKey(6)]);
+  });
 });

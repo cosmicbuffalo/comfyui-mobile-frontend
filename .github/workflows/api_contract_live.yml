@@ -1,0 +1,92 @@
+name: ComfyUI API contract (live)
+
+# The live layer of the API contract check; see api_contract.yml for the
+# static layer and what each covers. Boots every supported ComfyUI version on
+# CPU with only this node installed. Most of the cost is installing CPU torch
+# and that version's requirements, so pull requests run it only when they touch
+# the backend or the check itself; main and release branches, the weekly
+# schedule and a manual run cover everything else.
+
+on:
+  push:
+    branches: [main, 'release-*']
+  pull_request:
+    paths:
+      - "*.py"
+      - "requirements.txt"
+      - "pyproject.toml"
+      - "scripts/api-contract/**"
+      - ".github/workflows/api_contract_live.yml"
+  schedule:
+    - cron: "0 7 * * 1" # Mondays, 07:00 UTC
+  workflow_dispatch:
+
+env:
+  COMFYUI_REPO: https://github.com/comfyanonymous/ComfyUI
+
+jobs:
+  # The built app, once, for every live job: the node only mounts /mobile when
+  # dist/ is present.
+  dist:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.12.0"
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+          retention-days: 1
+          if-no-files-found: error
+
+  live:
+    needs: dist
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        comfyui: [v0.3.46, v0.3.77, v0.20.0, v0.43.2, v0.45.2]
+        include:
+          - comfyui: master
+            experimental: true
+    continue-on-error: ${{ matrix.experimental == true }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - name: Fetch ComfyUI ${{ matrix.comfyui }} source
+        run: git clone --quiet --depth 1 --branch "${{ matrix.comfyui }}" "$COMFYUI_REPO" comfyui
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: comfyui/requirements.txt
+      - name: Install ComfyUI's requirements (CPU torch)
+        run: |
+          python -m pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
+          # requests: older releases (v0.3.46 among them) import it without
+          # listing it, relying on a dependency that no longer pulls it in.
+          python -m pip install -r comfyui/requirements.txt requests
+      - name: Boot ComfyUI and check the contract
+        run: python scripts/api-contract/check_live.py --boot --comfy comfyui --json "$RUNNER_TEMP/live.json"
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-contract-live-${{ matrix.comfyui }}
+          path: ${{ runner.temp }}/live.json
+          if-no-files-found: ignore
+          retention-days: 14

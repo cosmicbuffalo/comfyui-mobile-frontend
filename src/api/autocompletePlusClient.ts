@@ -71,9 +71,10 @@ export async function fetchDanbooruTags(): Promise<TagEntry[]> {
   return entries;
 }
 
-async function fetchNameList(path: string): Promise<string[]> {
+/** A JSON array of names from `url`; empty on any failure. */
+export async function fetchNameList(url: string): Promise<string[]> {
   try {
-    const response = await fetch(`${BASE}/${path}`, { cache: 'no-store' });
+    const response = await fetch(url, { cache: 'no-store' });
     if (!response.ok) return [];
     const data = await response.json();
     return Array.isArray(data) ? data.filter((n): n is string => typeof n === 'string') : [];
@@ -83,9 +84,9 @@ async function fetchNameList(path: string): Promise<string[]> {
 }
 
 export function fetchLoraNames(): Promise<string[]> {
-  return fetchNameList('loras');
+  return fetchNameList(`${BASE}/loras`);
 }
 
 export function fetchEmbeddingNames(): Promise<string[]> {
-  return fetchNameList('embeddings');
+  return fetchNameList(`${BASE}/embeddings`);
 }

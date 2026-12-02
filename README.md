@@ -218,6 +218,27 @@ npx tsc -b        # Type-check (note: `tsc --noEmit` checks nothing in this setu
 python -m pytest tests/ -q   # Backend tests (needs a venv with ComfyUI's dependencies)
 ```
 
+#### ComfyUI API contract
+
+Every stock ComfyUI route, websocket event and Python symbol the node relies on is listed in [`scripts/api-contract/contract.json`](./scripts/api-contract/contract.json), with the code that uses it and whether there is a fallback. Two checks read it:
+
+```bash
+# Static: parse a ComfyUI source tree (a checkout, an extracted release, or a git ref). No install, about a second.
+python3 scripts/api-contract/check_static.py --comfy /path/to/ComfyUI --import
+python3 scripts/api-contract/check_static.py --git /path/to/ComfyUI --ref v0.3.46
+python3 scripts/api-contract/check_static.py --git /path/to/ComfyUI --since   # first release each entry holds from
+
+# Live: boot that ComfyUI on CPU, on a free port, in a temporary base directory holding only this node
+# (needs `dist/`), then drive the HTTP and websocket contract and every /mobile route.
+/path/to/comfy-venv/bin/python scripts/api-contract/check_live.py --boot --comfy /path/to/ComfyUI
+
+# Live, against a server that is already running. Read-only unless --write, which queues two tiny
+# model-free prompts and creates, then removes, files named contract-check-* on that server.
+python scripts/api-contract/check_live.py --url http://127.0.0.1:8190 [--write]
+```
+
+The live check needs `aiohttp`, so run it with ComfyUI's Python. CI runs the static layer on every push and pull request, and the live layer weekly, on `main` and release branches, and on pull requests that touch the backend.
+
 End-to-end smoke tests drive a real browser against a running ComfyUI — loading a workflow, running generations, and exercising the queue cards, file state, downloads, and video playback. Because they have grown quite large and require a live server to run against, they no longer live in this repository. Some, like the mask editor's browser test are exceptions — they run against an in-page mock service of ComfyUI so they need no server:
 
 ```bash

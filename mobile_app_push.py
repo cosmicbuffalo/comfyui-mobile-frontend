@@ -25,7 +25,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-import folder_paths
+import mobile_push_prefs as _mobile_push_prefs
 from json_cache_io import atomic_write_json
 
 _LOG_PREFIX = "[\033[34mMobile Push\033[0m]"
@@ -88,12 +88,8 @@ def is_available():
     return _REQUESTS_AVAILABLE
 
 
-def _push_dir():
-    return os.path.join(folder_paths.get_user_directory(), "default", "mobile", "push")
-
-
 def _targets_path():
-    return os.path.join(_push_dir(), "app_targets.json")
+    return os.path.join(_mobile_push_prefs._push_dir(), "app_targets.json")
 
 
 def _load_targets():

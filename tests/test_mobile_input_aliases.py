@@ -443,3 +443,47 @@ def test_one_batch_naming_both_hard_linked_names_keeps_them_apart(tmp_path: Path
     aliases = ensure_aliases(str(cache), str(input_dir), ["photo.jpeg", "photo.png"])
 
     assert aliases["photo.jpeg"] != aliases["photo.png"]
+
+
+def test_input_alias_handlers_check_access_before_linking_and_resolving(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    import mobile_auth
+    import mobile_routes_aliases as routes
+
+    directory = tmp_path / "input"
+    directory.mkdir()
+    public = directory / "own.png"
+    private = directory / "other.png"
+    public.touch()
+    private.touch()
+    cache = str(tmp_path / "aliases.json")
+    old_private_alias = ensure_aliases(cache, str(directory), [private.name])[private.name]
+    viewer = {"id": "member"}
+    monkeypatch.setattr(routes, "INPUT_ALIASES_CACHE_PATH", cache)
+    monkeypatch.setattr(routes.folder_paths, "get_input_directory", lambda: str(directory))
+    monkeypatch.setattr(mobile_auth, "is_enabled", lambda: True)
+    monkeypatch.setattr(mobile_auth, "current_user", lambda: viewer)
+    monkeypatch.setattr(mobile_auth, "can_manage_hidden", lambda user: True)
+    monkeypatch.setattr(mobile_auth, "can_read_file", lambda path, user: path == str(public) and user is viewer)
+    monkeypatch.setattr(routes, "web", SimpleNamespace(
+        json_response=lambda body, status=200: (status, body),
+    ))
+
+    def request(body):
+        async def read():
+            return body
+        return SimpleNamespace(json=read)
+
+    denied = asyncio.run(routes.api_create_input_aliases(request({"paths": [public.name, private.name]})))
+    missing = asyncio.run(routes.api_create_input_aliases(request({"paths": ["missing.png"]})))
+    assert denied == missing == (404, {"error": "Input file not found"})
+    assert {p.name for p in directory.glob(".mi-*")} == {old_private_alias}
+
+    status, body = asyncio.run(routes.api_create_input_aliases(request({"paths": [public.name]})))
+    assert status == 200
+    own_alias = body["aliases"][public.name]
+    assert asyncio.run(routes.api_resolve_input_aliases(request({"aliases": [own_alias, old_private_alias]}))) == (
+        200, {"resolved": {own_alias: public.name}},
+    )

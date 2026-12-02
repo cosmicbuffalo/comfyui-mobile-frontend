@@ -1,7 +1,6 @@
 import { uploadClipspaceImage, uploadMaskFile } from '@/api/client';
 import { canvasToPngBlob, type ComposedLayers } from './compose';
 import {
-  clipspaceRef,
   layerFilenames,
   layerFilenamesForImage,
   viewUrl,
@@ -12,9 +11,8 @@ import {
  * Loading an image into the editor, and writing an edit back out.
  *
  * Both halves are the mobile port of ComfyUI's `useMaskEditorLoader` /
- * `useMaskEditorSaver`, minus the desktop-only Cloud branches (the
- * `/files/mask-layers` lookup and the filename-without-subfolder widget format,
- * neither of which exists on a self-hosted install).
+ * `useMaskEditorSaver`, minus the desktop-only Cloud branch (the
+ * `/files/mask-layers` lookup, which does not exist on a self-hosted install).
  */
 
 function loadImage(url: string): Promise<HTMLImageElement> {
@@ -22,7 +20,9 @@ function loadImage(url: string): Promise<HTMLImageElement> {
     const image = new Image();
     image.crossOrigin = 'anonymous';
     image.onload = () => resolve(image);
-    image.onerror = () => reject(new Error(`Could not load image: ${url}`));
+    // No URL in the message: it is not something to show anyone. The caller
+    // knows which image it asked for.
+    image.onerror = () => reject(new Error('Could not load image'));
     image.src = url;
   });
 }
@@ -57,15 +57,18 @@ export interface LoadedMaskSource {
  * mask come from the *same file*, pulled apart by `/view?channel=`. When the
  * image is itself the output of a previous edit, its sibling layers are
  * recovered by filename so the paint strokes come back editable rather than
- * baked into the picture.
+ * baked into the picture. The siblings sit next to the image the node points
+ * at: `clipspace/` for current saves, the input root for desktop saves made
+ * while it uploaded without a subfolder.
  */
 export async function loadMaskEditorSource(ref: ImageRef): Promise<LoadedMaskSource> {
   const siblings = layerFilenamesForImage(ref.filename);
+  const siblingRef = (filename: string): ImageRef => ({ filename, subfolder: ref.subfolder ?? '', type: 'input' });
 
   // Re-editing: the `clipspace-mask-*` sibling is the original image carrying
   // only the mask, so it restores both the clean base and the previous mask.
   // Its paint lives separately and is composited back on its own layer.
-  const sourceRef = siblings ? clipspaceRef(siblings.maskedImage) : ref;
+  const sourceRef = siblings ? siblingRef(siblings.maskedImage) : ref;
 
   // Cache-bust: clipspace filenames are reused across saves within the same
   // millisecond-stamped name only rarely, but `/view` responses are cacheable
@@ -76,7 +79,7 @@ export async function loadMaskEditorSource(ref: ImageRef): Promise<LoadedMaskSou
     loadImage(viewUrl(sourceRef, { channel: 'rgb', cacheBust })),
     loadOptionalImage(viewUrl(sourceRef, { channel: 'a', cacheBust })),
     siblings
-      ? loadOptionalImage(viewUrl(clipspaceRef(siblings.paint), { cacheBust }))
+      ? loadOptionalImage(viewUrl(siblingRef(siblings.paint), { cacheBust }))
       : Promise.resolve(null),
   ]);
 

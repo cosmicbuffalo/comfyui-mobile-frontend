@@ -99,6 +99,7 @@ function nodeType(
 }
 
 const NODE_TYPES: NodeTypes = {
+  RandomSeedNoise: nodeType('RandomSeedNoise', 'seed', { max: 2 ** 50, output: ['NOISE'] }),
   // Stock ComfyUI: seed + the auto-added control_after_generate widget.
   KSampler: nodeType('KSampler', 'seed', { withControl: true }),
   // Same, under the other conventional seed name.
@@ -834,5 +835,22 @@ describe('when the seed control runs', () => {
     const embedded = bodies[0].extra_data?.extra_pnginfo?.workflow;
     expect((embedded?.nodes[0].widgets_values as unknown[])[0]).toBe(10);
     expect(seedOf()).toBe(11);
+  });
+});
+
+
+describe('FeiHou Toolbox RandomSeedNoise queue controls', () => {
+  it('uses the pack range and keeps the sentinel for the next queue', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    loadWorkflow([makeNode(1, { type: 'RandomSeedNoise', widgets_values: [-1, null, null, null] })]);
+    expect(await queueRepeatedly(2)).toEqual([2 ** 49 + 1, 2 ** 49 + 1]);
+    expect(useWorkflowStore.getState().workflow!.nodes[0].widgets_values).toEqual([-1, null, null, null]);
+  });
+
+  it('increments a last queued seed above the universal provider cap', async () => {
+    loadWorkflow([makeNode(1, { type: 'RandomSeedNoise', widgets_values: [-2, null, null, null] })], {
+      seedLastValues: { 1: 2 ** 49 },
+    });
+    expect(await queueRepeatedly(2)).toEqual([2 ** 49 + 1, 2 ** 49 + 2]);
   });
 });

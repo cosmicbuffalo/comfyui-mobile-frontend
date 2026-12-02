@@ -255,9 +255,15 @@ export function MediaViewer({
     tone: 'info' | 'success' | 'error';
   } | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const downloadAttemptRef = useRef(0);
   useEffect(() => () => {
+    // Closing (or unmounting) invalidates delayed feedback. A native save
+    // continues independently and must not revive a toast on the next open.
+    downloadAttemptRef.current += 1;
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-  }, []);
+    toastTimerRef.current = null;
+    setDownloadToast(null);
+  }, [open]);
   const showDownloadToast = useCallback(
     (message: string, tone: 'info' | 'success' | 'error', autoDismissMs: number | null) => {
       if (toastTimerRef.current) {
@@ -295,6 +301,12 @@ export function MediaViewer({
   const [playbackSpeedOpen, setPlaybackSpeedOpen] = useState(false);
   // Pixel resolution of the currently displayed media, shown under the filename.
   const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null);
+  // The clip whose fit transform has been worked out and applied. Until a
+  // video is this one it is drawn contained in the viewport by CSS alone, which
+  // is where the fit transform will put it, so its poster and first frames
+  // never show at full width first. Compared against the item during render,
+  // so a newly mounted clip starts contained with no effect needed to reset it.
+  const [fittedVideoSrc, setFittedVideoSrc] = useState<string | null>(null);
   // Full-screen image srcs that have finished decoding at least once (current
   // swap-preloads + adjacent preloads both report in). Drives the loading
   // spinner: it shows only while the *currently viewed* image isn't loaded yet,
@@ -535,16 +547,22 @@ export function MediaViewer({
   const handleDownloadClick = useCallback(() => {
     if (!currentItem) return undefined;
     resetIdleTimer();
+    const attempt = ++downloadAttemptRef.current;
+    const isCurrentAttempt = () => downloadAttemptRef.current === attempt;
+    const showPhotosResult = (ok: boolean) => {
+      if (!isCurrentAttempt()) return;
+      if (ok) showDownloadToast(t('Saved to Photos.'), 'success', 2500);
+      else showDownloadToast(t("Couldn't save to Photos."), 'error', 3000);
+    };
     const result = onDownload?.(currentItem);
     if (!result || typeof (result as Promise<unknown>).then !== 'function') {
       return undefined;
     }
-    // Drive the in-viewer toast from the outcome. The "info" toast stays up for
-    // the duration; the success/error states auto-dismiss after a beat. The
-    // DownloadButton still uses the same returned Promise to hold its spinner —
-    // we just also tap it for the toast lifecycle.
+    // The returned promise holds the button spinner until completion or the
+    // slow mark. Slow saves keep their final feedback listener independently.
     return (result as Promise<DownloadOutcome | undefined>).then(
       (outcome) => {
+        if (!isCurrentAttempt()) return;
         if (!outcome) {
           setDownloadToast(null);
           return;
@@ -555,10 +573,11 @@ export function MediaViewer({
         // the file landed on disk is not knowable from here, so a definite
         // "Downloaded." would be a guess the user may act on.
         if (outcome.route === 'photos') {
-          if (outcome.ok) {
-            showDownloadToast(t('Saved to Photos.'), 'success', 2500);
+          if ('completion' in outcome) {
+            showDownloadToast(t('Still saving to Photos…'), 'info', null);
+            void outcome.completion.then(showPhotosResult, () => showPhotosResult(false));
           } else {
-            showDownloadToast(t("Couldn't save to Photos."), 'error', 3000);
+            showPhotosResult(outcome.ok);
           }
         } else if (outcome.started) {
           showDownloadToast(t('Download started.'), 'success', 2000);
@@ -566,7 +585,9 @@ export function MediaViewer({
           showDownloadToast(t('Download failed.'), 'error', 3000);
         }
       },
-      () => showDownloadToast(t('Download failed.'), 'error', 3000),
+      () => {
+        if (isCurrentAttempt()) showDownloadToast(t('Download failed.'), 'error', 3000);
+      },
     );
   }, [currentItem, onDownload, resetIdleTimer, showDownloadToast, t]);
 
@@ -778,7 +799,12 @@ export function MediaViewer({
   // cropped to the screen's width rather than fitted to its height, but only
   // once something had been double-tapped, which is what made it intermittent.
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      // A reopened clip is fitted afresh, not shown with what was left behind.
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- dropping the applied fit when the viewer closes
+      setFittedVideoSrc(null);
+      return;
+    }
     targetZoomModeRef.current = 'fit';
     dragRef.current = null;
     swipeRef.current = null;
@@ -1419,10 +1445,21 @@ export function MediaViewer({
     return () => observer.disconnect();
   }, [open, renderFullSrc, renderItem?.src, renderIsVideo, markLoaded]);
 
+  const renderSrc = renderItem?.src;
   useEffect(() => {
     if (!open || !baseSize || !containerSize) return;
     applyZoomModeRef.current(targetZoomModeRef.current);
-  }, [open, renderItem?.src, baseSize, containerSize]);
+    if (!renderIsVideo || !renderSrc) return;
+    // Hand the clip over to the transform only once the scale just applied was
+    // worked out from its own dimensions. On an item change this effect can
+    // still be holding the previous item's base size.
+    const natural = naturalSizeRef.current;
+    if (!natural || natural.width <= 0) return;
+    const ownHeight = baseSize.width * (natural.height / natural.width);
+    if (Math.abs(ownHeight - baseSize.height) > 0.5) return;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- recording that the fit computed above is now on screen
+    setFittedVideoSrc(renderSrc);
+  }, [open, renderSrc, renderIsVideo, baseSize, containerSize]);
 
   useEffect(() => {
     if (!open) return;
@@ -1433,6 +1470,8 @@ export function MediaViewer({
   const applyTransformToDOM = () => {
     const media = imageRef.current ?? videoRef.current;
     if (!media) return;
+    // A clip still drawn contained by CSS has no transform to move.
+    if (media.dataset.fit === 'pending') return;
     const s = scaleRef.current;
     const t = translateRef.current;
     const offset = getBaseOffset(s);
@@ -1729,6 +1768,7 @@ export function MediaViewer({
   // they stay in sync, and to the single image otherwise.
   const baseOffsetNow = getBaseOffset(scale);
   const imageTransform = `translate3d(${baseOffsetNow.x + translate.x}px, ${baseOffsetNow.y + translate.y}px, 0) scale(${scale})`;
+  const videoFitPending = renderIsVideo && fittedVideoSrc !== renderItem?.src;
   // Comparison divider geometry: a screen-fixed vertical line at `comparePos` of
   // the container; image A is clipped to everything left of it. Converting the
   // divider's screen X into a fraction of the (transformed) image width keeps the
@@ -1822,8 +1862,11 @@ export function MediaViewer({
                   muted={videoMuted}
                   playsInline
                   preload={lowResourceMode ? 'none' : 'auto'}
-                  className="w-full h-auto block select-none relative"
-                  style={{
+                  data-fit={videoFitPending ? 'pending' : 'applied'}
+                  className={videoFitPending
+                    ? 'absolute inset-0 w-full h-full object-contain block select-none'
+                    : 'w-full h-auto block select-none relative'}
+                  style={videoFitPending ? undefined : {
                     transform: imageTransform,
                     transformOrigin: 'top left',
                     willChange: 'transform',

@@ -1,11 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import {
-  deleteRejectedOutputs,
-  QUEUE_REJECT_SOURCES,
-  rejectedIdsForSources,
-} from '../deleteRejectedOutputs';
-import { deleteFile } from '@/api/client';
-import { useOutputsStore } from '@/hooks/useOutputs';
+import { deleteRejectedOutputs } from '../deleteRejectedOutputs';
+import { deleteFile, loadFileState, setFileState } from '@/api/client';
+import { flushFileStateMutations, useOutputsStore } from '@/hooks/useOutputs';
 import { useHistoryStore } from '@/hooks/useHistory';
 
 vi.mock('@/api/client', async (importOriginal) => {
@@ -44,7 +40,7 @@ describe('deleteRejectedOutputs', () => {
       hiddenIds: ['output/run/bad.png'],
     });
 
-    await deleteRejectedOutputs(['output']);
+    await deleteRejectedOutputs();
 
     expect(useOutputsStore.getState().files.map((f) => f.id)).toEqual(['output/run/good.png']);
     // A file that is gone keeps no marks and no place in a bulk action.
@@ -58,7 +54,7 @@ describe('deleteRejectedOutputs', () => {
     const stuck = { id: 'output/run/stuck.png', name: 'stuck.png', type: 'image' as const };
     useOutputsStore.setState({ rejected: [stuck.id], files: [stuck] });
 
-    const result = await deleteRejectedOutputs(['output']);
+    const result = await deleteRejectedOutputs();
 
     expect(result.failed).toBe(1);
     expect(useOutputsStore.getState().files.map((f) => f.id)).toEqual([stuck.id]);
@@ -66,7 +62,7 @@ describe('deleteRejectedOutputs', () => {
   });
 
   it('does nothing when nothing is rejected', async () => {
-    const result = await deleteRejectedOutputs(['output', 'input', 'temp']);
+    const result = await deleteRejectedOutputs();
     expect(result).toEqual({ attempted: 0, deleted: 0, failed: 0 });
     expect(mockDeleteFile).not.toHaveBeenCalled();
   });
@@ -76,7 +72,7 @@ describe('deleteRejectedOutputs', () => {
       rejected: ['output/run/first.png', 'input/staged.png', 'temp/scratch.png'],
     });
 
-    const result = await deleteRejectedOutputs(['output', 'input', 'temp']);
+    const result = await deleteRejectedOutputs();
 
     expect(result).toEqual({ attempted: 3, deleted: 3, failed: 0 });
     expect(mockDeleteFile.mock.calls).toEqual([
@@ -93,7 +89,7 @@ describe('deleteRejectedOutputs', () => {
       .mockResolvedValue(undefined);
     useOutputsStore.setState({ rejected: ['output/a.png', 'output/b.png'] });
 
-    await deleteRejectedOutputs(['output', 'input', 'temp']);
+    await deleteRejectedOutputs();
 
     expect(removeSpy).toHaveBeenCalledWith(['output/a.png', 'output/b.png']);
   });
@@ -107,7 +103,7 @@ describe('deleteRejectedOutputs', () => {
     });
     useOutputsStore.setState({ rejected: ['output/gone.png', 'output/locked.png'] });
 
-    const result = await deleteRejectedOutputs(['output', 'input', 'temp']);
+    const result = await deleteRejectedOutputs();
 
     expect(result).toEqual({ attempted: 2, deleted: 1, failed: 1 });
     expect(useOutputsStore.getState().rejected).toEqual(['output/locked.png']);
@@ -125,7 +121,7 @@ describe('deleteRejectedOutputs', () => {
     });
     useOutputsStore.setState({ rejected: ['output/early.png'] });
 
-    await deleteRejectedOutputs(['output', 'input', 'temp']);
+    await deleteRejectedOutputs();
 
     expect(useOutputsStore.getState().rejected).toEqual(['output/late.png']);
   });
@@ -133,29 +129,91 @@ describe('deleteRejectedOutputs', () => {
   it('treats an id with no source prefix as an output', async () => {
     useOutputsStore.setState({ rejected: ['loose.png'] });
 
-    await deleteRejectedOutputs(['output', 'input', 'temp']);
+    await deleteRejectedOutputs();
 
     expect(mockDeleteFile).toHaveBeenCalledWith('loose.png', 'output');
   });
-});
 
-describe('rejectedIdsForSources', () => {
-  it('keeps the queue from deleting files the outputs panel rejected', () => {
-    // Reject state is shared on purpose — an output rejected in the queue shows
-    // as rejected in the grid too. The DELETE is not: the queue shows generated
-    // media, so an upload the user rejected while browsing inputs is not its to
-    // remove, and its menu count must match what it would actually delete.
-    const rejected = ['output/a.png', 'temp/preview.png', 'input/upload.png'];
-
-    expect(rejectedIdsForSources(rejected, QUEUE_REJECT_SOURCES)).toEqual([
-      'output/a.png',
-      'temp/preview.png',
-    ]);
-    expect(rejectedIdsForSources(rejected, ['input'])).toEqual(['input/upload.png']);
+  it('leaves out a file whose reject write has not resolved', async () => {
+    vi.useFakeTimers();
+    let finishWrite: () => void = () => {};
+    try {
+      vi.mocked(setFileState).mockImplementationOnce(() => new Promise<void>((resolve) => { finishWrite = resolve; }));
+      useOutputsStore.setState({ rejected: ['output/settled.png'] });
+      useOutputsStore.getState().toggleRejected('output/unresolved.png');
+      const run = deleteRejectedOutputs();
+      await vi.advanceTimersByTimeAsync(4100);
+      const result = await run;
+      expect(result.attempted).toBe(1);
+      expect(mockDeleteFile).toHaveBeenCalledTimes(1);
+      expect(mockDeleteFile).toHaveBeenCalledWith('settled.png', 'output');
+    } finally {
+      finishWrite();
+      vi.useRealTimers();
+    }
   });
 
-  it('scopes an unprefixed id to output', () => {
-    expect(rejectedIdsForSources(['loose.png'], ['output'])).toEqual(['loose.png']);
-    expect(rejectedIdsForSources(['loose.png'], ['input'])).toEqual([]);
+  it('waits for pending writes before reading the marks', async () => {
+    let finish: () => void = () => {};
+    vi.mocked(setFileState).mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+    useOutputsStore.setState({ rejected: ['output/cleared.png'] });
+    useOutputsStore.getState().toggleRejected('output/cleared.png');
+    const run = deleteRejectedOutputs();
+    finish();
+    await run;
+    await flushFileStateMutations();
+    expect(mockDeleteFile).not.toHaveBeenCalled();
+  });
+  it('does not delete a file whose successful un-reject outran a stale state-index read', async () => {
+    vi.useFakeTimers();
+    try {
+      const id = 'output/kept.png';
+      let finishWrite!: () => void;
+      let finishRead!: (state: { favorite: string[]; reject: string[]; hidden: string[] }) => void;
+      useOutputsStore.setState({ rejected: [id] });
+      vi.mocked(setFileState).mockReturnValueOnce(new Promise<void>((resolve) => { finishWrite = resolve; }));
+      vi.mocked(loadFileState).mockReturnValueOnce(new Promise((resolve) => { finishRead = resolve; }));
+      useOutputsStore.getState().toggleRejected(id);
+      const hydration = useOutputsStore.getState().hydrateFileState('output');
+      await vi.advanceTimersByTimeAsync(4100);
+      finishWrite();
+      await flushFileStateMutations('output');
+      finishRead({ favorite: [], reject: ['kept.png'], hidden: [] });
+      await vi.advanceTimersByTimeAsync(0);
+      vi.mocked(loadFileState).mockResolvedValue({ favorite: [], reject: [], hidden: [] });
+      await hydration;
+      await deleteRejectedOutputs();
+      expect(mockDeleteFile).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      vi.mocked(loadFileState).mockResolvedValue({ favorite: [], reject: [], hidden: [] });
+    }
+  });
+
+  it('does not add targets that became rejected after confirmation', async () => {
+    let finishWrite!: () => void;
+    useOutputsStore.setState({ rejected: ['output/confirmed.png'] });
+    vi.mocked(setFileState).mockReturnValueOnce(new Promise<void>((resolve) => { finishWrite = resolve; }));
+    useOutputsStore.getState().toggleFavorite('output/unrelated.png');
+    const run = deleteRejectedOutputs();
+    useOutputsStore.setState((s) => ({ rejected: [...s.rejected, 'input/later.png'] }));
+    finishWrite();
+    await run;
+    expect(mockDeleteFile.mock.calls).toEqual([['confirmed.png', 'output']]);
+    expect(useOutputsStore.getState().rejected).toEqual(['input/later.png']);
+  });
+
+  it('holds back a rejected candidate until its reject write is released, then deletes it', async () => {
+    let finishWrite!: () => void;
+    vi.mocked(setFileState).mockReturnValueOnce(new Promise<void>((resolve) => { finishWrite = resolve; }));
+    useOutputsStore.getState().toggleRejected('output/pending.png');
+    expect(useOutputsStore.getState().rejected).toContain('output/pending.png');
+    const run = deleteRejectedOutputs();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mockDeleteFile).not.toHaveBeenCalled();
+    finishWrite();
+    await run;
+    expect(mockDeleteFile.mock.calls).toEqual([['pending.png', 'output']]);
   });
 });

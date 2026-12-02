@@ -19,10 +19,14 @@ export default function BoundingBoxControls({ node, onChange, disabled }: { node
   const width = Number((widthInput?.connected ? dimensions?.[0] : undefined) ?? widthInput?.value ?? 1024);
   const height = Number((heightInput?.connected ? dimensions?.[1] : undefined) ?? heightInput?.value ?? 1024);
   const state = definitions.find(d => d.name === 'editor_state');
-  const previous = useRef({ width, height });
+  const boxesKey = JSON.stringify(state?.value ?? null);
+  const previous = useRef({ width, height, boxesKey });
   useEffect(() => {
-    const old = previous.current; previous.current = { width, height };
+    const old = previous.current; previous.current = { width, height, boxesKey };
     if (disabled || state?.connected || state?.widgetIndex == null || !old.width || !old.height || old.width === width && old.height === height) return;
+    // Boxes that changed with the size (an undo or redo restoring both)
+    // already belong to it, as stock re-derives them on load.
+    if (old.boxesKey !== boxesKey) return;
     // Executed dimensions describe the incoming pixel data already. Only
     // direct widget edits rescale saved boxes.
     const scaleX = widthInput?.connected ? 1 : width / old.width;
@@ -30,7 +34,7 @@ export default function BoundingBoxControls({ node, onChange, disabled }: { node
     if (scaleX === 1 && scaleY === 1) return;
     const boxes = readBoxes(state.value);
     if (boxes.length) onChange({ [state.widgetIndex]: boxes.map(box => ({ ...box, x: Math.round(box.x * scaleX), width: Math.round(box.width * scaleX), y: Math.round(box.y * scaleY), height: Math.round(box.height * scaleY) })) });
-  }, [width, height, widthInput?.connected, heightInput?.connected, state, disabled, onChange]);
+  }, [width, height, boxesKey, widthInput?.connected, heightInput?.connected, state, disabled, onChange]);
   let background: string | undefined;
   if (workflow && node.itemKey) {
     const scope = resolveScopeForHierarchicalKey(workflow, node.itemKey);

@@ -70,7 +70,7 @@ export function NodeCardErrorPopover({
   useEffect(() => {
     if (open) openedAtRef.current = Date.now();
   }, [open, nodeId]);
-  const currentPanel = useNavigationStore((s) => s.currentPanel);
+  const currentPanel = useNavigationStore((s) => (open ? s.currentPanel : null));
 
   const handleCopyClick = async (event: React.MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();

@@ -4,6 +4,7 @@ import { ExternalLinkIcon } from '@/components/icons';
 import type { WorkflowGroup, WorkflowNode } from '@/api/types';
 import { useWorkflowStore } from '@/hooks/useWorkflow';
 import { collectBypassGroupTargetNodes } from '@/utils/workflowHierarchy';
+import { planFastGroupToggle, rgthreeToggleModeOff } from '@/utils/rgthreeModes';
 import { findLayoutPath } from '@/utils/layoutTraversal';
 import { getGroupKey } from '@/utils/mobileLayout';
 import { themeColors } from '@/theme/colors';
@@ -22,6 +23,7 @@ import {
   controlNestedSurfaceClassName,
   controlToggleButtonClassName,
 } from '@/components/InputControls/controlStyles';
+import { revealJumpTarget } from '@/utils/workflowJumpDom';
 
 interface FastGroupsBypasserControlsProps {
   node: WorkflowNode;
@@ -56,44 +58,26 @@ interface FastGroupDraftState {
   draft: FastGroupDraft;
 }
 
-function readStringProperty(
-  properties: Record<string, unknown>,
-  fallback: string,
-  ...keys: string[]
-): string {
-  for (const key of keys) {
-    const value = properties[key];
-    if (typeof value === 'string') return value;
-  }
-  return fallback;
+function readStringProperty(properties: Record<string, unknown>, key: string, fallback: string): string {
+  const value = properties[key];
+  return typeof value === 'string' ? value : fallback;
 }
 
-function readBooleanProperty(
-  properties: Record<string, unknown>,
-  fallback: boolean,
-  ...keys: string[]
-): boolean {
-  for (const key of keys) {
-    const value = properties[key];
-    if (typeof value === 'boolean') return value;
-  }
-  return fallback;
+function readBooleanProperty(properties: Record<string, unknown>, key: string, fallback: boolean): boolean {
+  const value = properties[key];
+  return typeof value === 'boolean' ? value : fallback;
 }
 
 function buildFastGroupDraft(properties: Record<string, unknown>): FastGroupDraft {
   return {
-    matchColors: readStringProperty(properties, '', 'matchColors', 'match_colors'),
-    matchTitle: readStringProperty(properties, '', 'matchTitle', 'match_title'),
-    showAllGraphs: readBooleanProperty(properties, true, 'showAllGraphs', 'show_all_graphs'),
-    sort: readStringProperty(properties, 'position', 'sort', 'sort_mode') || 'position',
-    customSortAlphabet: readStringProperty(properties, '', 'customSortAlphabet', 'custom_sort_alphabet'),
-    toggleRestriction: readStringProperty(properties, 'default', 'toggleRestriction', 'toggle_restriction') || 'default',
-    showNav: readBooleanProperty(properties, false, 'showNav', 'show_nav'),
+    matchColors: readStringProperty(properties, 'matchColors', ''),
+    matchTitle: readStringProperty(properties, 'matchTitle', ''),
+    showAllGraphs: readBooleanProperty(properties, 'showAllGraphs', true),
+    sort: readStringProperty(properties, 'sort', 'position') || 'position',
+    customSortAlphabet: readStringProperty(properties, 'customSortAlphabet', ''),
+    toggleRestriction: readStringProperty(properties, 'toggleRestriction', 'default') || 'default',
+    showNav: readBooleanProperty(properties, 'showNav', false),
   };
-}
-
-function escapeAttributeValue(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
 export function FastGroupsBypasserControls({
@@ -108,7 +92,7 @@ export function FastGroupsBypasserControls({
   const mobileLayout = useWorkflowStore((state) => state.mobileLayout);
   const itemKeyByPointer = useWorkflowStore((state) => state.itemKeyByPointer);
   const updateNodeProperties = useWorkflowStore((state) => state.updateNodeProperties);
-  const bypassAllInContainer = useWorkflowStore((state) => state.bypassAllInContainer);
+  const setContainerModes = useWorkflowStore((state) => state.setContainerModes);
   const setItemCollapsed = useWorkflowStore((state) => state.setItemCollapsed);
   const setItemHidden = useWorkflowStore((state) => state.setItemHidden);
   const navigateToSubgraphTrail = useWorkflowStore((state) => state.navigateToSubgraphTrail);
@@ -135,13 +119,11 @@ export function FastGroupsBypasserControls({
     if (!workflow) return [];
 
     const props = (node.properties ?? {}) as Record<string, unknown>;
-    // Support both camelCase and snake_case keys because serialized custom-node properties
-    // can vary across extension/backend versions and previously saved workflows.
-    const matchColors = readStringProperty(props, '', 'matchColors', 'match_colors');
-    const matchTitle = readStringProperty(props, '', 'matchTitle', 'match_title');
-    const showAllGraphs = readBooleanProperty(props, true, 'showAllGraphs', 'show_all_graphs');
-    const sortMode = readStringProperty(props, 'position', 'sort', 'sort_mode') || 'position';
-    const customSortAlphabet = readStringProperty(props, '', 'customSortAlphabet', 'custom_sort_alphabet');
+    const matchColors = readStringProperty(props, 'matchColors', '');
+    const matchTitle = readStringProperty(props, 'matchTitle', '');
+    const showAllGraphs = readBooleanProperty(props, 'showAllGraphs', true);
+    const sortMode = readStringProperty(props, 'sort', 'position') || 'position';
+    const customSortAlphabet = readStringProperty(props, 'customSortAlphabet', '');
 
     const comfyGroupColors: Record<string, string> = themeColors.workflow.fastGroupBypassColors;
 
@@ -243,13 +225,10 @@ export function FastGroupsBypasserControls({
         { includeDescendantGroups: true },
       )
         .filter((target) => (target.subgraphId ?? null) === containerScopeId);
-      let isEngaged = false;
-      for (const target of targetNodes) {
-        const targetNode = resolveNode(target.nodeId, target.subgraphId);
-        if (!targetNode || targetNode.mode === 4) continue;
-        isEngaged = true;
-        break;
-      }
+      // rgthree counts a group as on when any of its nodes is ALWAYS (mode 0).
+      const isEngaged = targetNodes.some(
+        (target) => resolveNode(target.nodeId, target.subgraphId)?.mode === 0,
+      );
       entries.push({
         key: `${subgraphId ?? 'root'}-${group.id}`,
         label: group.title?.trim() || `Group ${group.id}`,
@@ -316,11 +295,17 @@ export function FastGroupsBypasserControls({
     }
 
     return entries;
-  }, [node.properties, scopeStack, workflow]);
+  }, [node, scopeStack, workflow]);
 
   const handleFastGroupToggle = (entry: FastGroupToggleEntry) => () => {
     if (isBypassed || entry.isDisabled) return;
-    bypassAllInContainer(entry.itemKey, entry.isEngaged);
+    const changes = planFastGroupToggle(
+      fastGroupToggles.filter((other) => !other.isDisabled),
+      entry,
+      String((node.properties as Record<string, unknown> | undefined)?.toggleRestriction ?? 'default'),
+      rgthreeToggleModeOff(node.type),
+    );
+    setContainerModes(changes);
   };
 
   const handleJumpToGroup = (entry: FastGroupToggleEntry) => (event: React.MouseEvent<HTMLButtonElement>) => {
@@ -350,41 +335,25 @@ export function FastGroupsBypasserControls({
     setItemCollapsed(entry.itemKey, false);
     navigateToSubgraphTrail(subgraphTrail);
 
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        const itemSelector = `[data-item-key="${escapeAttributeValue(entry.itemKey)}"]`;
-        const repositionSelector = `[data-reposition-item="group-${escapeAttributeValue(entry.itemKey)}"]`;
-        const targetEl = document.querySelector<HTMLElement>(itemSelector) ??
-          document.querySelector<HTMLElement>(repositionSelector);
-        if (!targetEl) return;
-        targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        targetEl.classList.add('highlight-pulse');
-        setTimeout(() => targetEl.classList.remove('highlight-pulse'), 1200);
-        if ('vibrate' in navigator) navigator.vibrate(10);
-      });
-    });
+    // The shared jump waits for the group to be drawn in the scope just
+    // travelled to, and corrects as the list settles around it.
+    revealJumpTarget({ kind: 'group', groupKey: entry.itemKey });
   };
 
   const fieldClassName = `${controlModalInputBaseClassName} ${controlModalFocusClassName(false)}`;
 
   const applyFastGroupConfig = () => {
     if (isBypassed) return;
-    updateNodeProperties(nodeHierarchicalKey, {
+    const config = {
       matchColors: fastGroupDraft.matchColors,
-      match_colors: fastGroupDraft.matchColors,
       matchTitle: fastGroupDraft.matchTitle,
-      match_title: fastGroupDraft.matchTitle,
       showAllGraphs: fastGroupDraft.showAllGraphs,
-      show_all_graphs: fastGroupDraft.showAllGraphs,
       sort: fastGroupDraft.sort,
-      sort_mode: fastGroupDraft.sort,
       customSortAlphabet: fastGroupDraft.customSortAlphabet,
-      custom_sort_alphabet: fastGroupDraft.customSortAlphabet,
       toggleRestriction: fastGroupDraft.toggleRestriction,
-      toggle_restriction: fastGroupDraft.toggleRestriction,
       showNav: fastGroupDraft.showNav,
-      show_nav: fastGroupDraft.showNav,
-    });
+    };
+    updateNodeProperties(nodeHierarchicalKey, config);
     setShowFastGroupConfig(false);
   };
 
@@ -393,7 +362,7 @@ export function FastGroupsBypasserControls({
   return (
     <>
       {fastGroupToggles.length > 0 && (
-        <div className="mb-4">
+        <div className="fast-groups-controls mb-4">
           <div className="text-xs text-slate-400 mb-1.5 uppercase tracking-wide">
             {t('Groups')}
           </div>

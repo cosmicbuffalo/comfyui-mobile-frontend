@@ -18,6 +18,42 @@ const NODE_TYPES = {
   SaveImage: { input: { required: {} }, output: [] },
 } as unknown as NodeTypes;
 
+describe('isUninstalledNodeType catalogue emptiness', () => {
+  it('treats an empty catalogue as not loaded, and notices it filling in later', () => {
+    const catalogue: Record<string, unknown> = {};
+    const custom = node(1, 'SomeCustomNode');
+    expect(isUninstalledNodeType(custom, catalogue as unknown as NodeTypes)).toBe(false);
+    catalogue.KSampler = { input: { required: {} }, output: [] };
+    expect(isUninstalledNodeType(custom, catalogue as unknown as NodeTypes)).toBe(true);
+    expect(isUninstalledNodeType(custom, catalogue as unknown as NodeTypes)).toBe(true);
+  });
+});
+
+describe('per-node checks against a large catalogue', () => {
+  /** A catalogue of thousands of types that counts how often its keys are listed. */
+  function countedCatalogue() {
+    const target: Record<string, unknown> = {};
+    for (let i = 0; i < 5000; i += 1) target[`Type${i}`] = { input: { required: {} }, output: [] };
+    const counts = { ownKeys: 0 };
+    const proxy = new Proxy(target, { ownKeys: (t) => { counts.ownKeys += 1; return Reflect.ownKeys(t); } });
+    return { catalogue: proxy as unknown as NodeTypes, counts };
+  }
+
+  it('does not list the catalogue once per node', () => {
+    const { catalogue, counts } = countedCatalogue();
+    const nodes = Array.from({ length: 400 }, (_, i) => node(i + 1, i % 2 ? 'Type7' : 'SomeCustomNode'));
+    for (const n of nodes) isUninstalledNodeType(n, catalogue);
+    expect(counts.ownKeys).toBeLessThanOrEqual(1);
+  });
+
+  it('does not list the catalogue again for each collection pass', () => {
+    const { catalogue, counts } = countedCatalogue();
+    const workflow = wf(Array.from({ length: 400 }, (_, i) => node(i + 1, `Custom${i % 20}`)));
+    for (let pass = 0; pass < 5; pass += 1) collectMissingNodeTypes(workflow, catalogue);
+    expect(counts.ownKeys).toBeLessThanOrEqual(1);
+  });
+});
+
 describe('isUninstalledNodeType', () => {
   it('is false for an installed type', () => {
     expect(isUninstalledNodeType(node(1, 'KSampler'), NODE_TYPES)).toBe(false);
@@ -91,10 +127,7 @@ describe('collectMissingNodeTypes', () => {
 });
 
 describe('display-name resolution', () => {
-  it('does not flag a node the prompt builder can still resolve', () => {
-    // buildPromptFromWorkflow falls back to display_name/name when the class
-    // lookup misses, so a workflow saved with display names queues and runs
-    // fine — flagging it would be a false "missing node" alarm.
+  it('flags a node whose type is only a display name, which LiteGraph never registers', () => {
     const nodeTypes = {
       KSamplerAdvanced: {
         input: { required: {}, optional: {} },
@@ -107,6 +140,9 @@ describe('display-name resolution', () => {
 
     expect(
       isUninstalledNodeType({ type: 'KSampler (Advanced)' } as WorkflowNode, nodeTypes),
+    ).toBe(true);
+    expect(
+      isUninstalledNodeType({ type: 'KSamplerAdvanced' } as WorkflowNode, nodeTypes),
     ).toBe(false);
     expect(
       isUninstalledNodeType({ type: 'GenuinelyAbsentNode' } as WorkflowNode, nodeTypes),

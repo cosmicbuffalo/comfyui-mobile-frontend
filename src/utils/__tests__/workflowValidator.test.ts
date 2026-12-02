@@ -57,8 +57,13 @@ function makeWorkflow(overrides: Partial<Workflow> = {}): Workflow {
     ...workflow.links.map((link) => link[0]),
     ...(workflow.definitions?.subgraphs ?? []).flatMap((sg) => (sg.links ?? []).map((l) => l.id)),
   ];
+  const nodeIds = [
+    ...workflow.nodes.map((node) => node.id),
+    ...(workflow.definitions?.subgraphs ?? []).flatMap((sg) => (sg.nodes ?? []).map((node) => node.id)),
+  ];
   return {
     ...workflow,
+    last_node_id: Math.max(workflow.last_node_id, 0, ...nodeIds),
     last_link_id: Math.max(workflow.last_link_id, 0, ...linkIds),
   };
 }
@@ -427,6 +432,16 @@ describe('validateAndNormalizeWorkflow — widgets_values_named', () => {
     const inner = result.definitions!.subgraphs![0].nodes[0];
     expect('widgets_values_named' in inner).toBe(false);
     expect(inner.widgets_values).toEqual([7]);
+  });
+
+  it('raises a node-id counter left below a node in use, subgraph interiors included', () => {
+    const wf = makeWorkflow({ nodes: [makeNode(1)] });
+    const stale = {
+      ...wf,
+      last_node_id: 1,
+      definitions: { subgraphs: [{ id: 'sg', name: 'sg', nodes: [makeNode(7)], links: [] }] },
+    } as unknown as Workflow;
+    expect(validateAndNormalizeWorkflow(stale).last_node_id).toBe(7);
   });
 
   it('leaves a workflow without the mirror untouched', () => {

@@ -1,10 +1,16 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
+import { accountLocalStorage } from '@/utils/accountLocalStorage';
 import type { Workflow } from '@/api/types';
 import {
   loadLineageRegistryFromServer,
   saveLineageRegistryToServer,
 } from '@/api/client';
+import {
+  accountSyncAllowed,
+  createOwnedPersist,
+  registerHydratedAccountSync,
+} from '@/utils/accountSync';
 import {
   buildStructuralFingerprint,
   collectNodeIdentities,
@@ -63,6 +69,11 @@ interface WorkflowLineageState {
 }
 
 let serverSyncPromise: Promise<void> | null = null;
+
+const owned = createOwnedPersist((state: WorkflowLineageState) => ({
+  registry: state.registry,
+  serverDirty: state.serverDirty,
+}));
 
 export const useWorkflowLineageStore = create<WorkflowLineageState>()(
   persist(
@@ -269,6 +280,11 @@ export const useWorkflowLineageStore = create<WorkflowLineageState>()(
       },
 
       syncFromServer: async () => {
+        if (!accountSyncAllowed()) return;
+        // A registry another account left behind is not this account's to
+        // merge into its server file: start from the server's copy instead.
+        if (owned.hydratedForeign()) set({ registry: createEmptyRegistry(), serverDirty: false });
+        owned.settle();
         const remote = await loadLineageRegistryFromServer();
         if (remote === undefined) {
           // Unreachable. Stay usable offline: mint locally and flush later.
@@ -300,19 +316,35 @@ export const useWorkflowLineageStore = create<WorkflowLineageState>()(
       },
 
       syncToServer: async () => {
-        if (!get().serverSynced) return;
+        if (!get().serverSynced || !accountSyncAllowed()) return;
         if (serverSyncPromise) return serverSyncPromise;
 
         serverSyncPromise = (async () => {
-          while (get().serverSynced && get().serverDirty) {
+          while (get().serverSynced && get().serverDirty && accountSyncAllowed()) {
             const registry = get().registry;
+            // Read, merge, write: another device may have added families or
+            // members since this one last read the file, and writing the
+            // local copy whole would erase them.
+            const remote = await loadLineageRegistryFromServer();
+            // Unreachable: keep the dirty flag so a later load/toggle retries.
+            if (remote === undefined || !accountSyncAllowed()) return;
+            const merged = remote === null
+              ? registry
+              : mergeRegistries(registry, normalizeRegistry(remote));
             try {
-              await saveLineageRegistryToServer(registry);
+              await saveLineageRegistryToServer(merged);
             } catch {
               // Keep the dirty flag so a later load/toggle retries.
               return;
             }
-            if (get().registry === registry) set({ serverDirty: false });
+            const now = get().registry;
+            if (now === registry) {
+              set({ registry: merged, serverDirty: false });
+            } else {
+              // Changed again while saving: keep those changes on top of what
+              // was written, and send them next time round.
+              set({ registry: mergeRegistries(now, merged) });
+            }
           }
         })().finally(() => {
           serverSyncPromise = null;
@@ -322,13 +354,10 @@ export const useWorkflowLineageStore = create<WorkflowLineageState>()(
     }),
     {
       name: 'workflow-lineage-storage',
-      storage: createJSONStorage(() => localStorage),
-      partialize: (state) => ({
-        registry: state.registry,
-        serverDirty: state.serverDirty,
-      }),
+      storage: createJSONStorage(accountLocalStorage),
+      partialize: owned.partialize,
       merge: (persisted, current) => {
-        const saved = persisted as Partial<WorkflowLineageState> | undefined;
+        const saved = owned.accept(persisted) ?? undefined;
         return {
           ...current,
           ...saved,
@@ -339,19 +368,8 @@ export const useWorkflowLineageStore = create<WorkflowLineageState>()(
   ),
 );
 
-function syncAfterHydration() {
-  void useWorkflowLineageStore.getState().syncFromServer();
-}
-
-// Unit tests drive synchronization explicitly and mock the API barrel narrowly,
-// so avoid startup network side effects there (mirrors useWorkflowHidden).
-if (import.meta.env.MODE !== 'test') {
-  if (useWorkflowLineageStore.persist.hasHydrated()) {
-    syncAfterHydration();
-  } else {
-    const unsubscribe = useWorkflowLineageStore.persist.onFinishHydration(() => {
-      unsubscribe();
-      syncAfterHydration();
-    });
-  }
-}
+// Started by useAuth once the browser is reconciled with the signed-in
+// account, never at module load: see accountSync.ts.
+registerHydratedAccountSync(useWorkflowLineageStore.persist, () =>
+  useWorkflowLineageStore.getState().syncFromServer(),
+);

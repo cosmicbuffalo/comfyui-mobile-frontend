@@ -1,0 +1,58 @@
+name: ComfyUI API contract (static)
+
+# Every stock ComfyUI route, websocket event and Python symbol this node relies
+# on is listed in scripts/api-contract/contract.json. This checks them against
+# each ComfyUI version the README says is supported, oldest included, so a
+# change that only works on the newest ComfyUI fails here rather than in a bug
+# report from someone who has not updated.
+#
+# Two layers:
+#   static  parses each ComfyUI tag's source (no torch, no install): about a
+#           second per version, so it runs on every push and pull request.
+#   live    boots each version on CPU with only this node installed and drives
+#           the HTTP/websocket contract and every /mobile route. Installing CPU
+#           torch and ComfyUI's requirements dominates its cost, so it runs
+#           weekly, on main and release branches, on demand, and on pull
+#           requests that touch the backend or this check. It is its own
+#           workflow (api_contract_live.yml) so its path filter applies.
+#
+# `master` is in both matrices as an early warning and may fail without
+# failing the run. Keep MATRIX in step with the README's supported range and
+# contract.json's "floor".
+
+on:
+  push:
+    branches: [main, dev, 'release-*']
+  pull_request:
+  schedule:
+    - cron: "0 7 * * 1" # Mondays, 07:00 UTC
+  workflow_dispatch:
+
+env:
+  COMFYUI_REPO: https://github.com/comfyanonymous/ComfyUI
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        comfyui: [v0.3.46, v0.3.77, v0.20.0, v0.43.2, v0.45.2]
+        include:
+          - comfyui: master
+            experimental: true
+    continue-on-error: ${{ matrix.experimental == true }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch ComfyUI ${{ matrix.comfyui }} source
+        run: git clone --quiet --depth 1 --branch "${{ matrix.comfyui }}" "$COMFYUI_REPO" "$RUNNER_TEMP/comfyui"
+      - name: Check the contract
+        # --import also imports folder_paths for real (standard library only)
+        # and calls the directory getters the backend calls.
+        run: python scripts/api-contract/check_static.py --comfy "$RUNNER_TEMP/comfyui" --import

@@ -263,6 +263,7 @@ interface Case {
 const CASES: Record<string, Case> = {
   // ── Nodes ────────────────────────────────────────────────────────────────
   addNode: { setup: () => load(rootWorkflow()), run: () => store().addNode('TestNode') },
+  addSubgraphInstance: { setup: () => load(subgraphWorkflow()), run: () => store().addSubgraphInstance(SG) },
   addNodeAndConnect: {
     setup: () => load(rootWorkflow()),
     run: () => store().addNodeAndConnect('Loader', key(3), 0),
@@ -281,10 +282,22 @@ const CASES: Record<string, Case> = {
     setup: () => load(rootWorkflow()),
     run: () => store().convertImageOutputNode(key(4), 'SaveImage'),
   },
+  replaceMissingNodeType: {
+    setup: () => load(rootWorkflow()),
+    run: () => store().replaceMissingNodeType('PreviewImage', { new_node_id: 'SaveImage', old_node_id: 'PreviewImage', old_widget_ids: null, input_mapping: null, output_mapping: null }),
+  },
   toggleBypass: { setup: () => load(rootWorkflow()), run: () => store().toggleBypass(key(2)) },
   bypassAllInContainer: {
     setup: () => load(rootWorkflow()),
     run: () => store().bypassAllInContainer(groupKey(10), true),
+  },
+  setContainerModes: {
+    setup: () => load(rootWorkflow()),
+    run: () => store().setContainerModes([{ itemKey: groupKey(10), mode: 2 }]),
+  },
+  setNodeModes: {
+    setup: () => load(rootWorkflow()),
+    run: () => store().setNodeModes(key(2), [{ nodeId: 2, mode: 2 }]),
   },
   renameSetGetNode: {
     setup: () => load(rootWorkflow()),
@@ -303,6 +316,14 @@ const CASES: Record<string, Case> = {
   updateNodeWidgets: {
     setup: () => load(rootWorkflow()),
     run: () => store().updateNodeWidgets(key(2), { 0: 16 }),
+  },
+  applyNodeEdit: {
+    setup: () => load(rootWorkflow()),
+    run: () => store().applyNodeEdit(key(2), { 0: 17 }, ['matchTitle']),
+  },
+  editNodeSlots: {
+    setup: () => load(rootWorkflow()),
+    run: () => store().editNodeSlots(key(2), { slots: [{ name: 'extra', type: 'IMAGE', link: null }], from: [null] }),
   },
   setNodeBoundingBoxResult: {
     setup: () => {

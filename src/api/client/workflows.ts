@@ -1,6 +1,11 @@
 import type { Workflow, NodeTypes } from '../types';
+import type { TemplateInput } from './templateInputs';
 import { invalidateUserWorkflowList } from './userWorkflowList';
 import { buildStarterWorkflow } from '@/utils/starterWorkflow';
+import { isUnsavedUserData, ownUserDataReadUrl, type OwnUserDataPath } from './ownUserData';
+import { t } from '@/i18n';
+
+export type { TemplateInput } from './templateInputs';
 
 export async function loadDefaultWorkflow(nodeTypes: NodeTypes): Promise<Workflow> {
   const response = await fetch('/default_workflow', { cache: 'no-store' });
@@ -11,10 +16,22 @@ export async function loadDefaultWorkflow(nodeTypes: NodeTypes): Promise<Workflo
   return workflow;
 }
 
-const RECENT_WORKFLOWS_PATH = 'mobile/recent_workflows.json';
-const WORKFLOW_HIDDEN_PATH = 'mobile/workflow_hidden.json';
-const WORKFLOW_FAVORITES_PATH = 'mobile/workflow_favorites.json';
-const WORKFLOW_LINEAGES_PATH = 'mobile/workflow_lineages.json';
+const RECENT_WORKFLOWS_PATH: OwnUserDataPath = 'mobile/recent_workflows.json';
+const WORKFLOW_FAVORITES_PATH: OwnUserDataPath = 'mobile/workflow_favorites.json';
+const WORKFLOW_LINEAGES_PATH: OwnUserDataPath = 'mobile/workflow_lineages.json';
+
+/**
+ * The error a failed change to My Workflows is reported with, translated, by
+ * the response's status rather than the server's English text: a permission
+ * refusal (the multiuser node answers 403 for someone else's file) says so
+ * instead of reading as a generic failure.
+ */
+export function workflowEntryError(status: number, fallback: string): Error {
+  if (status === 409) return new Error(t('A file or folder with that name already exists'));
+  if (status === 403) return new Error(t("You don't have permission to change this workflow."));
+  if (status === 404) return new Error(t('That workflow or folder no longer exists.'));
+  return new Error(fallback);
+}
 
 export interface UserDataFile {
   name: string;
@@ -39,12 +56,19 @@ export async function loadUserWorkflow(filename: string): Promise<Workflow> {
   return response.json();
 }
 
-export async function saveUserWorkflow(filename: string, workflow: Workflow): Promise<void> {
-  const response = await fetch(`/api/userdata/${encodeUserDataPath('workflows/' + filename)}?overwrite=true`, {
+export class WorkflowSaveConflictError extends Error {
+  constructor() {
+    super(t('A file or folder with that name already exists'));
+  }
+}
+
+export async function saveUserWorkflow(filename: string, workflow: Workflow, overwrite = true): Promise<void> {
+  const response = await fetch(`/api/userdata/${encodeUserDataPath('workflows/' + filename)}?overwrite=${overwrite}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(workflow)
   });
+  if (!overwrite && response.status === 409) throw new WorkflowSaveConflictError();
   if (!response.ok) throw new Error('Failed to save workflow');
   invalidateUserWorkflowList();
 }
@@ -53,7 +77,7 @@ export async function deleteUserWorkflow(filename: string): Promise<void> {
   const response = await fetch(`/api/userdata/${encodeUserDataPath('workflows/' + filename)}`, {
     method: 'DELETE'
   });
-  if (!response.ok) throw new Error('Failed to delete workflow');
+  if (!response.ok) throw workflowEntryError(response.status, t('Failed to delete workflow'));
   invalidateUserWorkflowList();
 }
 
@@ -66,8 +90,7 @@ export async function renameUserWorkflowEntry(fromPath: string, toPath: string):
   const response = await fetch(`/api/userdata/${src}/move/${dest}?overwrite=false`, {
     method: 'POST',
   });
-  if (response.status === 409) throw new Error('A file or folder with that name already exists');
-  if (!response.ok) throw new Error('Failed to rename');
+  if (!response.ok) throw workflowEntryError(response.status, t('Failed to rename'));
   invalidateUserWorkflowList();
 }
 
@@ -79,10 +102,8 @@ export async function createUserWorkflowFolder(path: string): Promise<void> {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ path }),
   });
-  if (!response.ok) {
-    const err = await response.json().catch(() => ({}));
-    throw new Error(err.error || 'Failed to create folder');
-  }
+  // The route's error text is English; its status says what went wrong.
+  if (!response.ok) throw workflowEntryError(response.status, t('Failed to create folder'));
   invalidateUserWorkflowList();
 }
 
@@ -92,10 +113,7 @@ export async function deleteUserWorkflowFolder(path: string): Promise<void> {
   const response = await fetch(`/mobile/api/workflows/folder?path=${encodeURIComponent(path)}`, {
     method: 'DELETE',
   });
-  if (!response.ok) {
-    const err = await response.json().catch(() => ({}));
-    throw new Error(err.error || 'Failed to delete folder');
-  }
+  if (!response.ok) throw workflowEntryError(response.status, t('Failed to delete folder'));
   invalidateUserWorkflowList();
 }
 
@@ -130,6 +148,7 @@ export const CORE_TEMPLATE_MODULE = 'default';
 const EXTENSION_TEMPLATE_MEDIA_SUBTYPE = 'jpg';
 
 export interface CoreTemplateInfo {
+  io?: { inputs?: TemplateInput[] };
   name: string;
   title?: string;
   description?: string;
@@ -226,13 +245,14 @@ export function getTemplateThumbnailUrl(
   return `/templates/${encodeURIComponent(template.name)}-${assetIndex}.${subtype}`;
 }
 
-export async function loadTemplateWorkflow(moduleName: string, templateName: string): Promise<Workflow> {
+export async function loadTemplateWorkflow(moduleName: string, templateName: string, signal?: AbortSignal): Promise<Workflow> {
   // Server lists template names without .json; static files are *.json.
   const fileName = templateName.endsWith('.json') ? templateName : `${templateName}.json`;
   const response = await fetch(
     moduleName === CORE_TEMPLATE_MODULE
       ? `/templates/${encodeURIComponent(fileName)}`
-      : `/api/workflow_templates/${encodeURIComponent(moduleName)}/${encodeURIComponent(fileName)}`
+      : `/api/workflow_templates/${encodeURIComponent(moduleName)}/${encodeURIComponent(fileName)}`,
+    ...(signal ? [{ signal }] : []),
   );
   if (!response.ok) throw new Error('Failed to load template');
   return response.json();
@@ -240,19 +260,16 @@ export async function loadTemplateWorkflow(moduleName: string, templateName: str
 
 
 // The hidden and bookmarked (favorites) lists share one server contract:
-// a JSON array of workflow paths at a fixed userdata location, 404 meaning
-// "not saved yet". The shared core below carries that contract; the exported
+// a JSON array of workflow paths at a fixed userdata location, 204 (or stock's
+// 404) meaning "not saved yet". The shared core below carries that contract; the exported
 // pairs are thin wrappers over it.
 async function loadWorkflowPathList(
-  path: string,
+  path: OwnUserDataPath,
   label: string,
 ): Promise<string[] | null | undefined> {
   try {
-    const response = await fetch(
-      `/api/userdata/${encodeUserDataPath(path)}`,
-      { cache: 'no-store' },
-    );
-    if (response.status === 404) return null;
+    const response = await fetch(ownUserDataReadUrl(path), { cache: 'no-store' });
+    if (isUnsavedUserData(response)) return null;
     if (!response.ok) throw new Error('Failed to load ' + label + ' workflows');
     const data = await response.json();
     return Array.isArray(data)
@@ -279,15 +296,52 @@ async function saveWorkflowPathList(
   if (!response.ok) throw new Error('Failed to save ' + label + ' workflows');
 }
 
+// The hidden list has its own route rather than going through /userdata:
+// any admin's hides apply to everyone, so an admin's list is the shared one
+// in the `default` tree, which /userdata (always the caller's own tree) can't
+// reach. Everyone else's list stays where /userdata used to keep it.
+const WORKFLOW_HIDDEN_ROUTE = '/mobile/api/workflows/hidden';
+
+function pathList(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((p): p is string => typeof p === 'string' && p.length > 0)
+    : [];
+}
+
+/** The viewer's hidden list; null if never saved, undefined if unreachable. */
 export async function loadWorkflowHiddenFromServer(): Promise<string[] | null | undefined> {
-  return loadWorkflowPathList(WORKFLOW_HIDDEN_PATH, 'hidden');
+  try {
+    const response = await fetch(WORKFLOW_HIDDEN_ROUTE, { cache: 'no-store' });
+    if (!response.ok) throw new Error('Failed to load hidden workflows');
+    const data = await response.json();
+    if (data?.hidden === null) return null;
+    return Array.isArray(data?.hidden) ? pathList(data.hidden) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
-export async function saveWorkflowHiddenToServer(hidden: string[]): Promise<void> {
-  return saveWorkflowPathList(WORKFLOW_HIDDEN_PATH, 'hidden', hidden);
+/**
+ * Save the hidden list as an edit of `base` — the list last received from
+ * the server, or null when there is none. Several admins share one list, so
+ * the server applies only what changed since `base` and answers with the
+ * merged result.
+ */
+export async function saveWorkflowHiddenToServer(
+  hidden: string[],
+  base: string[] | null,
+): Promise<string[] | undefined> {
+  const response = await fetch(WORKFLOW_HIDDEN_ROUTE, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hidden, base }),
+  });
+  if (!response.ok) throw new Error('Failed to save hidden workflows');
+  const data = await response.json().catch(() => null);
+  return Array.isArray(data?.hidden) ? pathList(data.hidden) : undefined;
 }
 
-// Same shape as the hidden API above — server-synced bookmarked workflows
+// Server-synced bookmarked workflows
 // stored at mobile/workflow_favorites.json so they roam across devices.
 export async function loadWorkflowFavoritesFromServer(): Promise<string[] | null | undefined> {
   return loadWorkflowPathList(WORKFLOW_FAVORITES_PATH, 'favorite');
@@ -301,15 +355,12 @@ export async function saveWorkflowFavoritesToServer(favorites: string[]): Promis
 // it is a document rather than a path list, so it gets its own pair. Both
 // return the raw parsed value — `normalizeRegistry` owns validation, since
 // this file may have been written by another device or a newer app version.
-// `null` means "not saved yet" (404); `undefined` means the request failed and
+// `null` means "not saved yet" (204); `undefined` means the request failed and
 // the caller should keep whatever it already has.
 export async function loadLineageRegistryFromServer(): Promise<unknown | null | undefined> {
   try {
-    const response = await fetch(
-      `/api/userdata/${encodeUserDataPath(WORKFLOW_LINEAGES_PATH)}`,
-      { cache: 'no-store' },
-    );
-    if (response.status === 404) return null;
+    const response = await fetch(ownUserDataReadUrl(WORKFLOW_LINEAGES_PATH), { cache: 'no-store' });
+    if (isUnsavedUserData(response)) return null;
     if (!response.ok) throw new Error('Failed to load workflow lineages');
     return await response.json();
   } catch {
@@ -331,11 +382,8 @@ export async function saveLineageRegistryToServer(registry: unknown): Promise<vo
 
 export async function loadRecentWorkflowsFromServer(): Promise<unknown[]> {
   try {
-    const response = await fetch(
-      `/api/userdata/${encodeUserDataPath(RECENT_WORKFLOWS_PATH)}`,
-      { cache: 'no-store' },
-    );
-    if (!response.ok) return [];
+    const response = await fetch(ownUserDataReadUrl(RECENT_WORKFLOWS_PATH), { cache: 'no-store' });
+    if (!response.ok || isUnsavedUserData(response)) return [];
     const data = await response.json();
     return Array.isArray(data) ? data : [];
   } catch {

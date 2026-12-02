@@ -100,8 +100,18 @@ def test_single_user_servers_keep_the_global_gate(gate, monkeypatch):
     import mobile_auth
 
     monkeypatch.setattr(mobile_auth, "is_enabled", lambda: False)
-    mobile_push_prefs.set_prefs({"notifyOnComplete": False})
+    monkeypatch.setattr(mobile_push._mobile_auth, "is_enabled", lambda: False)
+    asyncio.run(mobile_push._handle_completion("p0", _entry(None)))
+    assert gate == [{"owner": None, "image_url": None}]  # everyone, as always
 
+    mobile_push_prefs.set_prefs({"notifyOnComplete": False})
+    asyncio.run(mobile_push._handle_completion("p1", _entry(None)))
+    assert gate == [{"owner": None, "image_url": None}]
+
+
+def test_an_unowned_job_notifies_nobody_when_accounts_are_on(gate):
+    """owner=None downstream addresses every paired device, so a job that no
+    account owns must not reach every account's phone once accounts exist."""
     asyncio.run(mobile_push._handle_completion("p1", _entry(None)))
     assert gate == []
 

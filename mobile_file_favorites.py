@@ -11,7 +11,7 @@ import os
 import threading
 from typing import Any
 
-from json_cache_io import atomic_write_json, now_ms as _now_ms
+from json_cache_io import atomic_write_json, normalize_rel_path, now_ms as _now_ms, read_json_dict
 
 _LOCK = threading.RLock()
 _CHUNK_SIZE = 1024 * 1024
@@ -21,23 +21,9 @@ def _empty_cache() -> dict[str, Any]:
     return {"version": 1, "updatedAt": _now_ms(), "favorites": {}}
 
 
-def _normalize_path(value: Any) -> str | None:
-    if not isinstance(value, str):
-        return None
-    cleaned = value.replace("\\", "/").strip("/")
-    parts = [seg for seg in cleaned.split("/") if seg not in ("", ".")]
-    if any(seg == ".." for seg in parts):
-        return None
-    return "/".join(parts) or None
-
-
 def _load(cache_path: str) -> dict[str, Any]:
-    try:
-        import json
-
-        with open(cache_path, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (FileNotFoundError, OSError, ValueError):
+    data = read_json_dict(cache_path)
+    if data is None:
         return _empty_cache()
 
     raw = data.get("favorites")
@@ -54,7 +40,7 @@ def _load(cache_path: str) -> dict[str, Any]:
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            path = _normalize_path(entry.get("path"))
+            path = normalize_rel_path(entry.get("path"))
             kind = entry.get("kind") if entry.get("kind") in ("file", "dir") else "file"
             sha256 = entry.get("sha256")
             size = entry.get("size")
@@ -116,7 +102,7 @@ def _signature(path: str) -> dict[str, Any]:
 
 
 def _full_path(base_dir: str, rel_path: str) -> str | None:
-    normalized = _normalize_path(rel_path)
+    normalized = normalize_rel_path(rel_path)
     if not normalized:
         return None
     base = os.path.abspath(base_dir)
@@ -196,7 +182,7 @@ def get_favorite_paths(cache_path: str, source: str, base_dir: str) -> list[str]
 
 
 def set_favorite(cache_path: str, source: str, base_dir: str, path: str, favorite: bool) -> list[str]:
-    normalized = _normalize_path(path)
+    normalized = normalize_rel_path(path)
     if not normalized:
         return get_favorite_paths(cache_path, source, base_dir)
 
@@ -253,7 +239,7 @@ def set_favorite(cache_path: str, source: str, base_dir: str, path: str, favorit
 
 
 def remove_path(cache_path: str, source: str, path: str) -> None:
-    normalized = _normalize_path(path)
+    normalized = normalize_rel_path(path)
     if not normalized:
         return
     prefix = normalized + "/"
@@ -275,8 +261,8 @@ def remove_path(cache_path: str, source: str, path: str) -> None:
 
 
 def rename_path(cache_path: str, source: str, old_path: str, new_path: str) -> None:
-    old = _normalize_path(old_path)
-    new = _normalize_path(new_path)
+    old = normalize_rel_path(old_path)
+    new = normalize_rel_path(new_path)
     if not old or not new or old == new:
         return
     prefix = old + "/"
@@ -320,7 +306,7 @@ def mark_favorites(cache_path: str, source: str, base_dir: str, files: list[dict
     moves: dict[str, dict[str, Any]] = {}
     base = os.path.abspath(base_dir)
     for item in files:
-        rel = _normalize_path(item.get("path"))
+        rel = normalize_rel_path(item.get("path"))
         if not rel:
             continue
         path_entry = by_path.get(rel)

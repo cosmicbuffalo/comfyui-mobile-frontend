@@ -6,6 +6,7 @@ export interface WorkflowInput {
   link: number | null;
   label?: string;
   localized_name?: string;
+  shape?: number;
   widget?: {
     name: string;
   };
@@ -150,6 +151,7 @@ export interface NodeTypeDefinition {
     optional?: string[];
   };
   output: string[];
+  output_matchtypes?: (string | null)[];
   output_is_list?: boolean[];
   output_name?: string[];
   output_tooltips?: string[];
@@ -159,6 +161,11 @@ export interface NodeTypeDefinition {
   python_module: string;
   category: string;
   output_node?: boolean;
+  /** A Comfy.org partner (API) node. */
+  api_node?: boolean;
+  deprecated?: boolean;
+  experimental?: boolean;
+  dev_only?: boolean;
 }
 
 export type NodeTypes = Record<string, NodeTypeDefinition>;
@@ -213,6 +220,7 @@ export interface HistoryOutput {
 export interface HistoryItem {
   prompt: [number, string, Record<string, unknown>, Record<string, string>, string[]];
   outputs: Record<string, HistoryOutput>;
+  mobile_hidden_output?: boolean;
   status?: {
     status_str: string;
     completed: boolean;

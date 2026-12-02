@@ -1,4 +1,5 @@
-import { isWildcardSelectWidget, WILDCARD_SELECT_SENTINEL } from '@/utils/wildcardWidgets';
+import { upperTypeName } from '@/utils/workflowInputs/typeName';
+import { insertPickerFor } from '@/utils/wildcardWidgets';
 
 // ComfyUI's newer DynamicCombo widget type. Every slot/branch check in this
 // package compares against this constant instead of re-spelling the literal.
@@ -8,8 +9,15 @@ const V3_COMBO_TYPES = new Set(['COMBO', DYNAMIC_COMBO_V3, 'EASY_COMBO']);
 
 export function isV3ComboType(typeOrOptions: string | unknown[]): boolean {
   if (Array.isArray(typeOrOptions)) return false;
-  return V3_COMBO_TYPES.has(String(typeOrOptions).toUpperCase());
+  return V3_COMBO_TYPES.has(upperTypeName(typeOrOptions));
 }
+
+/**
+ * The value stock gives a remote combo before its options arrive
+ * (useComboWidget), which a workflow saved meanwhile keeps. Stock asks for no
+ * preview of it (useVideoSourceUrl REMOTE_WIDGET_PLACEHOLDER).
+ */
+export const REMOTE_WIDGET_PLACEHOLDER = 'Loading...';
 
 export function isComboType(typeOrOptions: string | unknown[]): boolean {
   return Array.isArray(typeOrOptions) || isV3ComboType(typeOrOptions);
@@ -52,7 +60,7 @@ export function getComboOptions(
   if (Array.isArray(typeOrOptions)) {
     return typeOrOptions;
   }
-  const typeName = String(typeOrOptions).toUpperCase();
+  const typeName = upperTypeName(typeOrOptions);
   const rawOptions = inputOptions?.options;
   if (!Array.isArray(rawOptions)) return [];
   if (typeName === 'EASY_COMBO') {
@@ -79,13 +87,41 @@ export interface DynamicComboSubInput {
   inputDef: [string | unknown[], Record<string, unknown>?];
 }
 
+/**
+ * VHS_VideoCombine's `format` combo publishes each format's extra widgets
+ * (crf, pix_fmt, …) under a `formats` option, as `[name, type, options?, …]`.
+ * VHS's addFormatWidgets inserts them right after the combo under their bare
+ * names, and stock sends them like any other widget.
+ */
+export function hasFormatWidgets(inputOptions: Record<string, unknown> | undefined): boolean {
+  const formats = inputOptions?.formats;
+  return Boolean(formats) && typeof formats === 'object' && !Array.isArray(formats);
+}
+
+function getFormatWidgetSubInputs(
+  inputOptions: Record<string, unknown> | undefined,
+  selectedValue: unknown,
+): DynamicComboSubInput[] {
+  const widgets = (inputOptions?.formats as Record<string, unknown>)[String(selectedValue)];
+  if (!Array.isArray(widgets)) return [];
+  return widgets.flatMap((entry: unknown) => {
+    if (!Array.isArray(entry) || typeof entry[0] !== 'string') return [];
+    const [name, type, rawOptions] = entry as [string, string | unknown[], Record<string, unknown>?];
+    const options: Record<string, unknown> = { ...(rawOptions ?? {}) };
+    // A LiteGraph combo with no declared default starts on its first entry.
+    if (Array.isArray(type) && !('default' in options)) options.default = type[0];
+    return [{ name, qualifiedName: name, inputDef: [type, options] }];
+  });
+}
+
 export function getDynamicComboSubInputs(
   typeOrOptions: string | unknown[],
   inputOptions: Record<string, unknown> | undefined,
   selectedValue: unknown,
   parentName?: string,
 ): DynamicComboSubInput[] {
-  if (!isV3ComboType(typeOrOptions) || String(typeOrOptions).toUpperCase() !== DYNAMIC_COMBO_V3) {
+  if (hasFormatWidgets(inputOptions)) return getFormatWidgetSubInputs(inputOptions, selectedValue);
+  if (!isV3ComboType(typeOrOptions) || upperTypeName(typeOrOptions) !== DYNAMIC_COMBO_V3) {
     return [];
   }
   const rawOptions = inputOptions?.options;
@@ -145,16 +181,17 @@ export function normalizeWidgetValue(
 /**
  * The value a combo serializes into the prompt, as stock does: the matching
  * option, else the saved value unchanged, so a value the server doesn't offer
- * is rejected the same way on both frontends. Impact's wildcard picker always
- * sends its placeholder, whatever it last held, since the server lists no other
- * option for it.
+ * is rejected the same way on both frontends. An Easy-Use or Impact
+ * "Select … to add to the text" picker always sends its placeholder (Easy-Use's
+ * serializeValue), whatever it last held.
  */
 export function sentComboValue(value: unknown, options: unknown[], multiSelect = false): unknown {
   if (multiSelect) {
     const values = Array.isArray(value) ? value : value === undefined || value === null ? [] : [value];
     return values.map((entry) => sentComboValue(entry, options));
   }
-  if (isWildcardSelectWidget(options)) return WILDCARD_SELECT_SENTINEL;
+  const picker = insertPickerFor(options);
+  if (picker) return picker.placeholder;
   if (options.length === 0) return value;
   return resolveComboOption(value, options) ?? value;
 }

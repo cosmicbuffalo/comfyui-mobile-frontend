@@ -9,6 +9,7 @@
 
 import type { TagEntry } from '@/utils/autocompleteSearch';
 import { parseCsvLine } from '@/api/csv';
+import { fetchNameList } from '@/api/autocompletePlusClient';
 
 /** Sentinel category for user custom words: not a danbooru category, so it gets
  * the default row color and never claims a danbooru wiki link. */
@@ -102,17 +103,6 @@ export async function fetchCustomWords(): Promise<TagEntry[]> {
     const response = await fetch('/pysssss/autocomplete', { cache: 'no-store' });
     if (!response.ok) return [];
     return parseCustomWords(await response.text());
-  } catch {
-    return [];
-  }
-}
-
-async function fetchNameList(url: string): Promise<string[]> {
-  try {
-    const response = await fetch(url, { cache: 'no-store' });
-    if (!response.ok) return [];
-    const data = await response.json();
-    return Array.isArray(data) ? data.filter((n): n is string => typeof n === 'string') : [];
   } catch {
     return [];
   }

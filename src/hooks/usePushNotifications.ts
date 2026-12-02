@@ -35,6 +35,31 @@ function isStandalone(): boolean {
   );
 }
 
+/**
+ * Best-effort teardown of this browser's push registration, for sign-out.
+ *
+ * A push registration is presence-grade state: left behind on a shared device
+ * it keeps delivering one account's generation notifications to whoever holds
+ * the device next. The server delete has to run while the session cookie is
+ * still alive, so callers invoke this *before* `/auth/logout`. Every failure is
+ * swallowed — an unreachable server or a missing service worker must never
+ * block someone from signing out.
+ */
+export async function teardownPushSubscription({ removeOnServer = true } = {}): Promise<void> {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+  try {
+    // Not `.ready`: with no registered worker, `ready` never resolves and
+    // would hang the sign-out this teardown is not allowed to block.
+    const registration = await navigator.serviceWorker.getRegistration(SW_SCOPE);
+    const subscription = await registration?.pushManager.getSubscription();
+    if (!subscription) return;
+    if (removeOnServer) await removeSubscription(subscription.endpoint).catch(() => {});
+    await subscription.unsubscribe().catch(() => {});
+  } catch {
+    // Best-effort by contract.
+  }
+}
+
 interface PushState {
   supported: boolean;
   // iOS Safari tab that hasn't been installed to the Home Screen yet.

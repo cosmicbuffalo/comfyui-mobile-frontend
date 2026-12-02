@@ -56,3 +56,10 @@ it('shows Power Lora toggle-all as a switch that reflects its rows', () => {
   act(() => (toggle as HTMLButtonElement).click());
   expect(onChange).toHaveBeenCalledWith(true);
 });
+
+it('adds a Power Lora row in rgthree’s own row shape', () => {
+  const onChange = vi.fn();
+  act(() => root.render(<WidgetControl name="add" type="POWER_LORA_ADD" value={null} onChange={onChange} />));
+  act(() => (container.querySelector('.power-lora-add button') as HTMLButtonElement).click());
+  expect(onChange).toHaveBeenCalledWith({ on: true, lora: 'None', strength: 1, strengthTwo: null });
+});

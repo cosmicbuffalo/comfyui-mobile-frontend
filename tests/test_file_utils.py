@@ -231,6 +231,26 @@ class TestNonRecursiveListing:
         assert subdir_entry["type"] == "dir"
         assert subdir_entry["count"] == 1  # nested.jpg
 
+    @pytest.mark.parametrize('show_hidden', [False, True])
+    def test_recursive_type_counts_share_listing_classification_and_cache(self, tree, show_hidden):
+        subdir = tree / 'subdir'
+        for rel in ('deep/clip.MP4', 'deep/model.glb', 'deep/notes.txt',
+                    '.secret/photo.webp', '.secret/clip.mov', 'hidden.png'):
+            path = subdir / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'x')
+        hidden = {'subdir/hidden.png', 'subdir/deep/clip.MP4'}
+        for _ in range(2):
+            rows = list_files(str(tree), str(tree), show_hidden=show_hidden, hidden_paths=hidden)
+            row = next(r for r in rows if r['name'] == 'subdir')
+            assert (row['imageCount'], row['videoCount']) == ((3, 2) if show_hidden else (1, 0))
+            assert row['count'] == (7 if show_hidden else 3)
+            descendants = list_files(str(tree), str(subdir), recursive=True,
+                                     show_hidden=show_hidden, hidden_paths=hidden)
+            for kind, field in (('image', 'imageCount'), ('video', 'videoCount')):
+                assert row[field] == sum(f['type'] == kind for f in descendants)
+            assert any(f['type'] == 'model' for f in descendants)
+
     def test_dir_count_excludes_hidden_files(self, tree):
         """Hidden dir file count should not include files in hidden subdirs."""
         # Add a hidden subdir inside subdir
@@ -699,6 +719,18 @@ class TestPlanMoves:
         targets = [basename for _rel, _src, basename in plan]
         assert len(set(targets)) == len(targets)
 
+    def test_keep_both_never_takes_a_name_another_source_in_the_batch_holds(self, tmp_path):
+        dest = tmp_path / "dest"
+        dest.mkdir()
+        (dest / "photo.png").write_bytes(b"already here")
+        specs = self._sources(tmp_path, "a/photo.png", "b/photo_1.png")
+
+        plan, conflicts = file_utils.plan_moves(
+            specs, str(dest), {"a/photo.png": "rename"})
+
+        assert conflicts == []
+        assert [basename for _rel, _src, basename in plan] == ["photo_1.png", "photo_1_1.png"]
+
     def test_existing_destination_file_is_reported_as_a_conflict(self, tmp_path):
         dest = tmp_path / "dest"
         dest.mkdir()
@@ -763,6 +795,49 @@ class TestPlanMoves:
         # beside it instead of on top of it.
         assert [basename for _rel, _src, basename in plan] == ["photo.png", "photo_1.png"]
 
+    def test_names_differing_only_in_case_collide_on_a_case_insensitive_volume(
+            self, tmp_path, monkeypatch):
+        # Windows, or a default macOS volume: Photo.png and photo.png are one
+        # file there, so planning both onto their own spelling moved the first
+        # in and then overwrote it with the second.
+        monkeypatch.setattr(file_utils, "name_key", lambda dest_dir, name: name.casefold())
+        dest = tmp_path / "dest"
+        dest.mkdir()
+        specs = self._sources(tmp_path, "a/Photo.png", "b/photo.png")
+
+        plan, conflicts = file_utils.plan_moves(specs, str(dest))
+
+        assert conflicts == []
+        assert [basename for _rel, _src, basename in plan] == ["Photo.png", "photo_1.png"]
+
+    def test_a_suffixed_name_does_not_collide_with_a_case_variant_claim(
+            self, tmp_path, monkeypatch):
+        monkeypatch.setattr(file_utils, "name_key", lambda dest_dir, name: name.casefold())
+        dest = tmp_path / "dest"
+        dest.mkdir()
+        specs = self._sources(tmp_path, "a/x.png", "b/X_1.png", "c/X.png")
+
+        plan, _conflicts = file_utils.plan_moves(specs, str(dest))
+
+        targets = [basename.casefold() for _rel, _src, basename in plan]
+        assert len(set(targets)) == len(targets)
+
+    def test_the_name_key_uses_normcase_on_windows(self, monkeypatch):
+        monkeypatch.setattr(file_utils.os, "name", "nt")
+        monkeypatch.setattr(file_utils.os.path, "normcase", lambda s: s.lower())
+        assert file_utils.name_key("/anywhere", "Photo.PNG") == "photo.png"
+
+    def test_a_case_sensitive_volume_keeps_both_spellings(self, tmp_path):
+        if os.name == "nt" or os.path.exists(str(tmp_path).upper()):
+            pytest.skip("this volume folds case")
+        dest = tmp_path / "dest"
+        dest.mkdir()
+        specs = self._sources(tmp_path, "a/Photo.png", "b/photo.png")
+
+        plan, _conflicts = file_utils.plan_moves(specs, str(dest))
+
+        assert [basename for _rel, _src, basename in plan] == ["Photo.png", "photo.png"]
+
     def test_renaming_a_destination_clash_still_only_asks_once(self, tmp_path):
         # Batch collisions key on the ORIGINAL basenames. If they keyed on the
         # resolved ones, renaming the first file out of the way would make the
@@ -802,3 +877,134 @@ class TestPlanMoves:
 
         assert conflicts == []
         assert [rel for rel, _src, _basename in plan] == ["a/photo.png"]
+
+
+class TestMovePath:
+    def test_replacing_a_file_on_windows_is_one_rename_not_a_copy(self, tmp_path, monkeypatch):
+        src, dst = tmp_path / "a.mp4", tmp_path / "b.mp4"
+        src.write_bytes(b"new")
+        dst.write_bytes(b"old")
+        calls = []
+        monkeypatch.setattr(file_utils.os, "name", "nt")
+        monkeypatch.setattr(file_utils.os, "replace", lambda s, d: calls.append((s, d)))
+        monkeypatch.setattr(file_utils.shutil, "move",
+                            lambda *a: pytest.fail("copied instead of renamed"))
+
+        file_utils.move_path(str(src), str(dst), replacing=True)
+
+        assert calls == [(str(src), str(dst))]
+
+    def test_a_move_across_volumes_on_windows_still_copies(self, tmp_path, monkeypatch):
+        src, dst = tmp_path / "a.mp4", tmp_path / "b.mp4"
+        src.write_bytes(b"new")
+        moved = []
+
+        def cross_volume(s, d):
+            exc = OSError("not same device")
+            exc.winerror = 17
+            raise exc
+
+        monkeypatch.setattr(file_utils.os, "name", "nt")
+        monkeypatch.setattr(file_utils.os, "replace", cross_volume)
+        monkeypatch.setattr(file_utils.shutil, "move", lambda s, d: moved.append((s, d)))
+
+        file_utils.move_path(str(src), str(dst), replacing=True)
+
+        assert moved == [(str(src), str(dst))]
+
+    def test_a_locked_target_on_windows_is_an_error_not_a_copy(self, tmp_path, monkeypatch):
+        src = tmp_path / "a.mp4"
+        src.write_bytes(b"new")
+        monkeypatch.setattr(file_utils.os, "name", "nt")
+        monkeypatch.setattr(file_utils.os, "replace",
+                            lambda s, d: (_ for _ in ()).throw(PermissionError("in use")))
+        monkeypatch.setattr(file_utils.shutil, "move", lambda *a: pytest.fail("copied"))
+
+        with pytest.raises(PermissionError):
+            file_utils.move_path(str(src), str(tmp_path / "b.mp4"), replacing=True)
+
+    def test_a_real_replace_moves_the_bytes(self, tmp_path):
+        src, dst = tmp_path / "a.png", tmp_path / "b.png"
+        src.write_bytes(b"new")
+        dst.write_bytes(b"old")
+        file_utils.move_path(str(src), str(dst), replacing=True)
+        assert dst.read_bytes() == b"new"
+        assert not src.exists()
+
+
+class TestSymlinksLeavingTheRoot:
+    def _tree(self, tmp_path):
+        root = tmp_path / "root"
+        (root / "inner").mkdir(parents=True)
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "secret.png").write_bytes(b"secret")
+        (root / "inner" / "ok.png").write_bytes(b"ok")
+        (root / "kept.png").symlink_to(root / "inner" / "ok.png")
+        (root / "escaped.png").symlink_to(outside / "secret.png")
+        (root / "escaped_dir").symlink_to(outside, target_is_directory=True)
+        (root / "inner" / "deep_escape.png").symlink_to(outside / "secret.png")
+        return root
+
+    @pytest.mark.parametrize("kwargs", [{}, {"recursive": True}, {"search": "png"}])
+    def test_listing_skips_escaping_entries_and_keeps_inner_links(self, tmp_path, kwargs):
+        root = self._tree(tmp_path)
+        names = {r["name"] for r in list_files(str(root), str(root), **kwargs)}
+        assert "kept.png" in names
+        assert "escaped.png" not in names
+        assert "escaped_dir" not in names
+        assert "deep_escape.png" not in names
+
+    def test_dirs_only_skips_escaping_folder(self, tmp_path):
+        root = self._tree(tmp_path)
+        names = {r["name"] for r in list_files(str(root), str(root), recursive=True, dirs_only=True)}
+        assert "inner" in names
+        assert "escaped_dir" not in names
+
+    def test_folder_statistics_ignore_escaping_files(self, tmp_path):
+        root = self._tree(tmp_path)
+        count, size, *_ = file_utils._compute_folder_stats(str(root), str(root), False)
+        # ok.png and the in-root link only
+        assert count == 2
+        assert size == 4
+
+
+class TestJunctionsLeavingTheRoot:
+    """A Windows junction is invisible to os.path.islink and gets walked into.
+
+    Simulated here by a directory symlink that islink is made to deny, which is
+    how a junction looks to os.walk, with isjunction answering for it.
+    """
+
+    def _tree(self, tmp_path, monkeypatch):
+        root = tmp_path / "root"
+        root.mkdir()
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "secret.png").write_bytes(b"secret")
+        (root / "ok.png").write_bytes(b"ok")
+        junction = root / "junction_dir"
+        junction.symlink_to(outside, target_is_directory=True)
+        real_islink = os.path.islink
+        monkeypatch.setattr(
+            os.path, "islink", lambda p: False if os.path.basename(p) == "junction_dir" else real_islink(p)
+        )
+        monkeypatch.setattr(
+            os.path, "isjunction", lambda p: os.path.basename(p) == "junction_dir", raising=False
+        )
+        return root
+
+    def test_leaves_root_recognises_a_junction(self, tmp_path, monkeypatch):
+        root = self._tree(tmp_path, monkeypatch)
+        assert file_utils.leaves_root(str(root), str(root / "junction_dir"))
+
+    @pytest.mark.parametrize("kwargs", [{}, {"recursive": True}, {"search": "png"}, {"recursive": True, "dirs_only": True}])
+    def test_listing_does_not_enter_a_junction(self, tmp_path, monkeypatch, kwargs):
+        root = self._tree(tmp_path, monkeypatch)
+        entries = list_files(str(root), str(root), **kwargs)
+        assert not any("junction_dir" in r["path"] or r["name"] == "secret.png" for r in entries)
+
+    def test_folder_statistics_do_not_walk_a_junction(self, tmp_path, monkeypatch):
+        root = self._tree(tmp_path, monkeypatch)
+        count, size, *_ = file_utils._compute_folder_stats(str(root), str(root), False)
+        assert (count, size) == (1, 2)

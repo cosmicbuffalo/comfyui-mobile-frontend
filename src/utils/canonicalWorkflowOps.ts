@@ -7,6 +7,7 @@ import type {
   WorkflowGroup,
 } from '@/api/types';
 import { parseLocationPointer } from '@/utils/mobileLayout';
+import { collectAllWorkflowNodes } from '@/utils/workflowNodes';
 
 /**
  * Returns true if the given node is a subgraph placeholder:
@@ -17,6 +18,23 @@ export function isSubgraphPlaceholder(node: WorkflowNode, canonical: Workflow): 
   const subgraphs = canonical.definitions?.subgraphs;
   if (!subgraphs || subgraphs.length === 0) return false;
   return subgraphs.some((sg) => sg.id === node.type);
+}
+
+export function findSubgraph(
+  workflow: Workflow | null | undefined,
+  id: string | null | undefined,
+): WorkflowSubgraphDefinition | undefined {
+  return workflow?.definitions?.subgraphs?.find((sg) => sg.id === id);
+}
+
+/** The nodes of the root (null id) or of one subgraph definition. */
+export function scopeNodes(workflow: Workflow, subgraphId: string | null): WorkflowNode[] {
+  return (subgraphId == null ? workflow.nodes : findSubgraph(workflow, subgraphId)?.nodes) ?? [];
+}
+
+/** The groups of the root (null id) or of one subgraph definition. */
+export function scopeGroups(workflow: Workflow, subgraphId: string | null): WorkflowGroup[] {
+  return (subgraphId == null ? workflow.groups : findSubgraph(workflow, subgraphId)?.groups) ?? [];
 }
 
 // Subgraph boundary sentinel node IDs. Inside a definition's link table, the
@@ -139,16 +157,7 @@ export interface ScopeContext {
  * hierarchical-key resolution, so cross-scope collisions corrupt lookups.
  */
 export function maxNodeIdAcrossScopes(workflow: Workflow): number {
-  let max = workflow.last_node_id ?? 0;
-  for (const node of workflow.nodes ?? []) {
-    if (node.id > max) max = node.id;
-  }
-  for (const sg of workflow.definitions?.subgraphs ?? []) {
-    for (const node of sg.nodes ?? []) {
-      if (node.id > max) max = node.id;
-    }
-  }
-  return max;
+  return collectAllWorkflowNodes(workflow).reduce((max, node) => Math.max(max, node.id), workflow.last_node_id ?? 0);
 }
 
 /** Highest root link ID actually in use (regardless of the stored counter). */

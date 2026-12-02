@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
+import { accountLocalStorage } from '@/utils/accountLocalStorage';
 
 // Connections sections default to OPEN, so we track the keys the user has
 // explicitly collapsed (mirrors the parameter fold store). Persisted to
@@ -34,7 +35,7 @@ export const useConnectionSectionFoldsStore = create<ConnectionSectionFoldsState
     }),
     {
       name: 'connection-section-folds-storage',
-      storage: createJSONStorage(() => localStorage),
+      storage: createJSONStorage(accountLocalStorage),
     },
   ),
 );

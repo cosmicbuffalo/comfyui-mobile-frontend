@@ -4,6 +4,7 @@ import { makeLocationPointer } from '@/utils/mobileLayout';
 import { useWorkflowStore } from '@/hooks/useWorkflow';
 import { expandWorkflowSubgraphs } from '@/utils/expandWorkflowSubgraphs';
 import { getPlaceholderValueIndexForBoundarySlot } from '@/utils/widgetDefinitions';
+import { normalizeSubgraphPlaceholders } from '@/utils/normalizeSubgraphPlaceholders';
 
 const SG = 'sg-a';
 const innerKey = (id: number) => makeLocationPointer({ type: 'node', nodeId: id, subgraphId: SG });
@@ -28,7 +29,7 @@ function n(id: number, o: Partial<WorkflowNode> = {}): WorkflowNode {
 
 const NODE_TYPES = {
   Sampler: {
-    input: { required: { steps: ['INT', { default: 20 }], cfg: ['FLOAT', { default: 7 }] } },
+    input: { required: { steps: ['INT', { default: 20 }], cfg: ['FLOAT', { default: 7 }], alpha: ['INT'], beta: ['INT'], gamma: ['INT'] } },
     output: [],
     output_name: [],
     name: 'Sampler',
@@ -147,19 +148,20 @@ describe('instance values survive every boundary edit', () => {
         { id: 8, origin_id: -10, origin_slot: 1, target_id: 6, target_slot: 0, type: 'FLOAT' },
       ],
     } as unknown as WorkflowSubgraphDefinition;
-    enterSub(wf(definition, [
+    // Loading migrates the legacy list first, as stock's configure does: both
+    // `-1` entries are quarantined and their values reach their inputs.
+    enterSub(normalizeSubgraphPlaceholders(wf(definition, [
       placeholder({
         properties: { proxyWidgets: [['-1', 'steps'], ['-1', 'cfg']] },
         widgets_values: [33, 8.5],
       }),
-    ]));
+    ])));
+    expect(inst().widgets_values).toEqual([33, 8.5]);
 
     useWorkflowStore.getState().removeBoundarySlot('input', 0);
 
     // The survivor keeps ITS value; nothing is left pointing at a slot that has
-    // gone, which used to leave the next widget reading undefined. With only
-    // boundary entries left, the list says no more than the boundary does and
-    // is dropped rather than written as `-1` entries the desktop quarantines.
+    // gone, which used to leave the next widget reading undefined.
     expect(inst().properties.proxyWidgets).toBeUndefined();
     expect(inst().widgets_values).toEqual([8.5]);
   });

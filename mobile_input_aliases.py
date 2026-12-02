@@ -1,12 +1,18 @@
 """Stable hard-link aliases for input files used in shared workflow metadata."""
 
-import json
 import os
 import secrets
 import threading
+from collections.abc import Callable
 from typing import Any
 
-from json_cache_io import atomic_write_json, now_ms as _now_ms
+from json_cache_io import (
+    atomic_write_json,
+    migrate_legacy_cache as _migrate_legacy_cache,
+    normalize_rel_path,
+    now_ms as _now_ms,
+    read_json_dict,
+)
 
 
 ALIAS_PREFIX = ".mi-"
@@ -15,16 +21,6 @@ _LOCK = threading.RLock()
 
 def _empty_cache() -> dict[str, Any]:
     return {"version": 1, "updatedAt": _now_ms(), "aliases": {}}
-
-
-def _normalize_path(value: Any) -> str | None:
-    if not isinstance(value, str):
-        return None
-    cleaned = value.replace("\\", "/").strip("/")
-    parts = [part for part in cleaned.split("/") if part not in ("", ".")]
-    if not parts or any(part == ".." for part in parts):
-        return None
-    return "/".join(parts)
 
 
 def _resolve_input_path(input_dir: str, relative_path: str) -> str:
@@ -38,10 +34,8 @@ def _resolve_input_path(input_dir: str, relative_path: str) -> str:
 
 
 def _load(cache_path: str) -> dict[str, Any]:
-    try:
-        with open(cache_path, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    data = read_json_dict(cache_path)
+    if data is None:
         return _empty_cache()
     aliases = data.get("aliases")
     if not isinstance(aliases, dict):
@@ -114,7 +108,7 @@ def _existing_alias_for_source(
             continue
         if entry.get("sourcePath") == relative_path:
             return alias, False
-        if renamed is None and not _path_exists(input_dir, _normalize_path(entry.get("sourcePath"))):
+        if renamed is None and not _path_exists(input_dir, normalize_rel_path(entry.get("sourcePath"))):
             renamed = alias
     return renamed, renamed is not None
 
@@ -136,28 +130,18 @@ def _existing_alias_for_previous_path(
 
 
 def migrate_legacy_cache(cache_path: str, legacy_paths: list[str]) -> bool:
-    """Seed the durable cache from a legacy location once, if it doesn't exist yet.
-
-    Runs only while the destination is absent so a later edit can't be clobbered
-    by a stale legacy copy on the next startup.
-    """
-    with _LOCK:
-        if os.path.exists(cache_path):
-            return False
-        for legacy_path in legacy_paths:
-            if not legacy_path or os.path.abspath(legacy_path) == os.path.abspath(cache_path):
-                continue
-            if os.path.isfile(legacy_path):
-                _save(cache_path, _load(legacy_path))
-                return True
-        return False
+    return _migrate_legacy_cache(
+        cache_path, legacy_paths, lock=_LOCK, load=_load, save=_save)
 
 
-def ensure_aliases(cache_path: str, input_dir: str, paths: list[str]) -> dict[str, str]:
+def ensure_aliases(
+    cache_path: str, input_dir: str, paths: list[str], *,
+    can_alias: Callable[[str], bool] | None = None,
+) -> dict[str, str]:
     """Return stable hidden hard-link aliases for input-relative file paths."""
     normalized_paths: list[str] = []
     for raw_path in paths:
-        normalized = _normalize_path(raw_path)
+        normalized = normalize_rel_path(raw_path)
         if not normalized:
             raise ValueError("Invalid input path")
         if normalized not in normalized_paths:
@@ -166,6 +150,12 @@ def ensure_aliases(cache_path: str, input_dir: str, paths: list[str]) -> dict[st
     with _LOCK:
         cache = _load(cache_path)
         aliases = cache["aliases"]
+        if can_alias is not None:
+            # Authorize the full batch before creating any hard links.
+            for path in normalized_paths:
+                target = _resolve_input_path(input_dir, path)
+                if not os.path.isfile(target) or not can_alias(target):
+                    raise PermissionError("Input file not found")
         result: dict[str, str] = {}
         changed = False
         for relative_path in normalized_paths:
@@ -280,7 +270,7 @@ def resolve_aliases(
         entry = aliases.get(alias)
         if not isinstance(entry, dict):
             continue
-        source_path = _normalize_path(entry.get("sourcePath"))
+        source_path = normalize_rel_path(entry.get("sourcePath"))
         if not source_path:
             continue
         try:

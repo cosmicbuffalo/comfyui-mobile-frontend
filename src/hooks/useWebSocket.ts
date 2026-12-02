@@ -1,5 +1,14 @@
+import { dispatchDomHostBinary, dispatchDomHostMessage, setDomHostSocket } from '@/domHost/bridge';
 import { useEffect, useRef, useState } from 'react';
-import { connectProgressWebSocket, connectWebSocket, clientId, SERVER_LOGS_EVENT } from '@/api/client';
+import {
+  connectProgressWebSocket,
+  connectWebSocket,
+  clientId,
+  isClientIdInUse,
+  reconnectDelayMs,
+  rotateClientId,
+  SERVER_LOGS_EVENT,
+} from '@/api/client';
 import { useWorkflowStore } from './useWorkflow';
 import { useLoraManagerStore } from './useLoraManager';
 import { useQueueStore } from './useQueue';
@@ -9,17 +18,21 @@ import { useGenerationSettingsStore } from './useGenerationSettings';
 import { useConnectionStatusStore } from './useConnectionStatus';
 import { parseLiveProgressSnapshot, useLiveProgressStore } from './useLiveProgress';
 import { useNavigationStore } from './useNavigation';
+import { useRunNodeTimelineStore } from './useRunNodeTimeline';
 import { useOutputsStore } from './useOutputs';
+import { useDeskLayoutStore } from './useDeskLayout';
+import { useSourceTotalsStore } from './useSourceTotals';
 import { applyImpactNodeFeedback, parseImpactNodeFeedback } from '@/utils/impactNodeFeedback';
 import { runUndoTransaction } from '@/utils/undoTransaction';
 import { buildNodeErrorsByItemKey } from './useWorkflow/nodeErrors';
 import { appendOasisPreviewResults } from '@/utils/nodeFrontendPreviews';
+import { kjPreviewNodeKey, updateKjPreview } from '@/utils/kjPreview';
+import { patchParkedSession } from './useWorkflow/writeTarget';
 import { resolvePreviewExposureHostKeys } from '@/utils/subgraphPreviewExposures';
 import type { WSMessage, WSStatusMessage, WSProgressMessage, WSExecutingMessage, WSExecutedMessage, HistoryOutputImage } from '@/api/types';
 import {
   extractTextPreviewFromOutput,
   collectExecutedMediaOutputs,
-  collectDenoVideoCompareOutput,
   finiteNumber,
 } from './useWebSocket/outputExtraction';
 import { parseBinaryPreviewMessage } from './useWebSocket/binaryPreview';
@@ -28,35 +41,29 @@ import {
   getBackendReconnectMessage,
   runQueuePollTick,
 } from './useWebSocket/queuePolling';
+import { collectAllWorkflowNodes } from '@/utils/workflowNodes';
 
-// These helpers used to live further down in this file; re-export them so the
-// existing public surface of @/hooks/useWebSocket is unchanged.
-export {
-  extractTextPreviewFromOutput,
-  collectExecutedMediaOutputs,
-  collectDenoVideoCompareOutput,
-  parseBinaryPreviewMessage,
-  BACKEND_LOST_NOTICE_MIN_DOWNTIME_MS,
-  getBackendReconnectMessage,
-  runQueuePollTick,
-};
-export type { ParsedBinaryPreview } from './useWebSocket/binaryPreview';
-
-
-// When a run finishes while the user is sitting on the Outputs panel, reload
-// that view if any of the just-saved images belong to the folder/source being
-// viewed — so new generations appear in place without a manual refresh.
-function refreshOutputsPanelIfMatched(images: HistoryOutputImage[]): void {
+// When a run finishes and any of its files landed in the folder being viewed
+// or below it, quietly reload that listing when Outputs is on
+// screen (its panel, or the desktop drawer beside another panel), or mark it
+// stale so the panel reloads it when it comes back.
+export function refreshOutputsPanelIfMatched(images: HistoryOutputImage[]): void {
   if (images.length === 0) return;
-  if (useNavigationStore.getState().currentPanel !== 'outputs') return;
   const outputs = useOutputsStore.getState();
   const currentFolder = outputs.currentFolder ?? '';
-  const matches = images.some(
-    (img) => img.type === outputs.source && (img.subfolder ?? '') === currentFolder,
-  );
-  if (matches) outputs.refresh();
+  const matches = images.some((img) => {
+    if (img.type !== outputs.source) return false;
+    const subfolder = img.subfolder ?? '';
+    return currentFolder === ''
+      || subfolder === currentFolder
+      || subfolder.startsWith(`${currentFolder}/`);
+  });
+  if (!matches) return;
+  const onScreen = useNavigationStore.getState().currentPanel === 'outputs'
+    || useDeskLayoutStore.getState().outputsOpen;
+  if (onScreen) void outputs.fetchFiles({ quiet: true });
+  else useOutputsStore.setState({ listingStale: true });
 }
-
 
 /** prompt_id of a `{type:"finished"}` frame on the progress socket, else null. */
 function readFinishedPromptId(message: unknown): string | null {
@@ -78,7 +85,7 @@ function readSnapshotPromptId(message: unknown): string | null {
   return typeof record.prompt_id === 'string' && record.prompt_id ? record.prompt_id : null;
 }
 
-function snapshotStoreActions() {
+function storeActions() {
   return {
     setExecutionState: useWorkflowStore.getState().setExecutionState,
     setNodeOutput: useWorkflowStore.getState().setNodeOutput,
@@ -93,7 +100,6 @@ function snapshotStoreActions() {
     clearQueueLatentPreviews: useWorkflowStore.getState().clearQueueLatentPreviews,
     addPromptOutputs: useWorkflowStore.getState().addPromptOutputs,
     clearPromptOutputs: useWorkflowStore.getState().clearPromptOutputs,
-    applyControlAfterGenerate: useWorkflowStore.getState().applyControlAfterGenerate,
     applyLoraCodeUpdate: useLoraManagerStore.getState().applyLoraCodeUpdate,
     applyTriggerWordUpdate: useLoraManagerStore.getState().applyTriggerWordUpdate,
     applyWidgetUpdate: useLoraManagerStore.getState().applyWidgetUpdate,
@@ -123,19 +129,11 @@ export function useWebSocket() {
   const progressReconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingOutputsRef = useRef<Record<string, HistoryOutputImage[]>>({});
   const hasConnectedRef = useRef(false);
+  // Consecutive closes since the socket last opened; sets the reconnect backoff.
+  const reconnectFailuresRef = useRef(0);
   const reconnectingSinceRef = useRef<number | null>(null);
   const unmountingRef = useRef(false);
   const promptStartedAtRef = useRef<Record<string, number>>({});
-
-  // Use refs for store actions to avoid recreating callbacks
-  const storeActionsRef = useRef(snapshotStoreActions());
-
-  // Re-snapshot once after mount. Zustand action identities are stable for the
-  // store's lifetime, so this only guards the initial render's snapshot; it does
-  // not (and need not) re-run when store state changes.
-  useEffect(() => {
-    storeActionsRef.current = snapshotStoreActions();
-  }, []);
 
   // Mirror connection state into a global store so overlays/buttons elsewhere
   // can gate on it without consuming this hook's return value directly.
@@ -148,6 +146,19 @@ export function useWebSocket() {
   // Binary preview frames carry no prompt_id, so this tells us which session's
   // node the preview belongs to (it may be a parked, non-active session).
   const executingPromptIdRef = useRef<string | null>(null);
+  /**
+   * Core sends one id-less `executing` frame when a socket opens. Whose node it
+   * is can only be read from the refreshed queue, so it waits here until this
+   * connection's refresh has landed.
+   */
+  const reconnectQueuePendingRef = useRef(false);
+  const reconnectNodeFrameRef = useRef<WSMessage | null>(null);
+  // Prompts that sent identified frames while the reconnect queue read was
+  // outstanding; that snapshot may predate them.
+  const reconnectIdentifiedPromptsRef = useRef<Set<string>>(new Set());
+  // Identifies the open socket whose reconnect sync may still write state; a
+  // closed or superseded socket's continuation must not touch the current one.
+  const connectionGenRef = useRef(0);
   // Guards the infinite-loop re-enqueue against duplicate `executing(null)`
   // messages for the same finished prompt (which would double-submit).
   const lastReenqueuedPromptRef = useRef<string | null>(null);
@@ -174,14 +185,7 @@ export function useWebSocket() {
 
   useEffect(() => {
     unmountingRef.current = false;
-    /** Maps a raw WS node ID (expanded numeric or hierarchical prompt key) to
-     *  the canonical hierarchical key used by the store (e.g. "root/node:5" or
-     *  "root/subgraph:{uuid}/node:10").
-     *
-     *  Two lookup paths:
-     *  1. expandedNodeIdMap — populated when the mobile frontend queues a prompt.
-     *  2. Direct match on workflow.nodes — fallback for prompts queued by the
-     *     desktop frontend, where WS node IDs are root-level canonical IDs. */
+
     /** The session that owns an incoming message, plus the workflow + node-ID
      *  maps used to resolve its node references. Routes by prompt_id; falls back
      *  to the active session when the prompt is unknown (e.g. queued elsewhere). */
@@ -261,7 +265,7 @@ export function useWebSocket() {
         ? ws.parkedSessions[ctx.sessionId]
         : ws;
       if (!owner || owner.executingPromptId !== promptId) return null;
-      storeActionsRef.current.setExecutionState(
+      storeActions().setExecutionState(
         false,
         null,
         null,
@@ -320,9 +324,9 @@ export function useWebSocket() {
           confirmedWs.isExecuting
           || Object.values(confirmedWs.parkedSessions).some((session) => session.isExecuting);
         if (!stillClaims) return;
-        storeActionsRef.current.setExecutionState(false, null, null, 0);
+        storeActions().setExecutionState(false, null, null, 0);
         for (const sid of Object.keys(confirmedWs.parkedSessions)) {
-          storeActionsRef.current.setExecutionState(false, null, null, 0, null, sid);
+          storeActions().setExecutionState(false, null, null, 0, null, sid);
         }
       })();
     };
@@ -341,7 +345,9 @@ export function useWebSocket() {
      *  single WS node ID may map to multiple keys (e.g. the same subgraph
      *  definition used more than once), so the `executed` handler needs them
      *  all. The mapped key (from a prompt this client queued) is listed first,
-     *  so callers wanting a single key can take `[0]`. */
+     *  so callers wanting a single key can take `[0]`.
+     *  Lookups use expandedNodeIdMap for mobile-queued prompts, then root
+     *  workflow.nodes for desktop-queued prompts. */
     const resolveNodeHierarchicalKeysForOutput = (
       rawNodeId: number | string | null | undefined,
       ctx: SessionContext,
@@ -504,11 +510,11 @@ export function useWebSocket() {
           if (key) routedKeys.add(key);
         }
         for (const key of routedKeys) {
-          storeActionsRef.current.setLatentPreviewTiles(urlsFor(visible), key);
+          storeActions().setLatentPreviewTiles(urlsFor(visible), key);
         }
       }
       if (promptId) {
-        storeActionsRef.current.setQueueLatentPreviewTiles(promptId, urlsFor(visible));
+        storeActions().setQueueLatentPreviewTiles(promptId, urlsFor(visible));
       }
     };
 
@@ -532,7 +538,6 @@ export function useWebSocket() {
         executingPromptId: null,
         progress: 0,
         executionStartTime: null,
-        currentNodeStartTime: null,
         isStopping: false,
         infiniteLoop:
           preserveInfiniteLoop &&
@@ -552,14 +557,13 @@ export function useWebSocket() {
               executingPromptId: null,
               progress: 0,
               executionStartTime: null,
-              currentNodeStartTime: null,
               isStopping: false,
             },
           ]),
         ),
       }));
-      storeActionsRef.current.clearAllLatentPreviews();
-      storeActionsRef.current.clearQueueLatentPreviews();
+      storeActions().clearAllLatentPreviews();
+      storeActions().clearQueueLatentPreviews();
       clearVhsLatentSequences();
     };
 
@@ -582,7 +586,7 @@ export function useWebSocket() {
         applyTriggerWordUpdate,
         applyWidgetUpdate,
         registerLoraManagerNodes
-      } = storeActionsRef.current;
+      } = storeActions();
       const msg = data as WSMessage;
       const asText = (value: unknown): string | null =>
         typeof value === 'string' ? value.trim() : null;
@@ -595,6 +599,9 @@ export function useWebSocket() {
         if (typeof value === 'string' && value.trim().length > 0) return value.trim();
         return null;
       };
+
+      // Desktop extensions running in the extension host listen on `api`.
+      dispatchDomHostMessage(msg.type, msg.data);
 
       switch (msg.type) {
         case 'status': {
@@ -615,9 +622,9 @@ export function useWebSocket() {
             setExecutionState(false, null, null, 0);
             for (const sid of Object.keys(ws.parkedSessions)) {
               setExecutionState(false, null, null, 0, null, sid);
-              storeActionsRef.current.clearAllLatentPreviews(sid);
+              storeActions().clearAllLatentPreviews(sid, true);
             }
-            storeActionsRef.current.clearAllLatentPreviews();
+            storeActions().clearAllLatentPreviews(undefined, true);
             clearVhsLatentSequences();
           }
           break;
@@ -626,6 +633,10 @@ export function useWebSocket() {
         case 'progress': {
           const progressMsg = msg as WSProgressMessage;
           const { value, max, node, prompt_id } = progressMsg.data;
+          if (prompt_id) {
+            reconnectNodeFrameRef.current = null;
+            if (reconnectQueuePendingRef.current) reconnectIdentifiedPromptsRef.current.add(prompt_id);
+          }
           const progress = Math.round((value / max) * 100);
           const ctx = getSessionContext(prompt_id);
           // Owning tab was closed mid-run: don't drive any visible tab's
@@ -657,8 +668,27 @@ export function useWebSocket() {
         case 'executing': {
           const execMsg = msg as WSExecutingMessage;
           const nodeId = execMsg.data.node;
-          const promptId = execMsg.data.prompt_id;
+          // An identified frame is newer than the held opening frame.
+          if (execMsg.data.prompt_id) {
+            reconnectNodeFrameRef.current = null;
+            if (reconnectQueuePendingRef.current) {
+              reconnectIdentifiedPromptsRef.current.add(execMsg.data.prompt_id);
+            }
+          }
+          // After a reconnect core sends the running node with no prompt id.
+          // The queue says whose run it is; until it does, no tab is touched.
+          const promptId = execMsg.data.prompt_id
+            ?? (nodeId !== null ? useQueueStore.getState().running[0]?.prompt_id : undefined);
+          if (nodeId !== null && !execMsg.data.prompt_id && reconnectQueuePendingRef.current) {
+            // The cached running prompt may belong to a run that ended while
+            // disconnected; resolving against it would mark the wrong tab.
+            reconnectNodeFrameRef.current = msg;
+            break;
+          }
+          if (nodeId !== null && !promptId) break;
           const ctx = getSessionContext(promptId);
+          // Per-node timings for the desktop Queue panel's Progress section.
+          if (promptId) useRunNodeTimelineStore.getState().recordExecuting(promptId, nodeId);
 
           // Stop an animated sampler as soon as execution advances. The next
           // sampler, if it supports VHS animation, starts a fresh sequence from
@@ -693,11 +723,8 @@ export function useWebSocket() {
             if (promptId) delete promptStartedAtRef.current[promptId];
             executingPromptIdRef.current = null;
             setExecutionState(false, null, null, 0, null, ctx.sessionId);
-            storeActionsRef.current.clearAllLatentPreviews(ctx.sessionId);
+            storeActions().clearAllLatentPreviews(ctx.sessionId, true);
             clearVhsLatentSequences();
-
-            // Apply control_after_generate for PrimitiveNodes
-            storeActionsRef.current.applyControlAfterGenerate(ctx.sessionId);
 
             if (promptId) {
               // Keep the same running card and live media mounted until the
@@ -715,6 +742,9 @@ export function useWebSocket() {
               delete pendingOutputsRef.current[promptId];
               clearPromptOutputs(promptId, ctx.sessionId);
               refreshOutputsPanelIfMatched(completedOutputs);
+              // Saved files change a source's total even when another source
+              // (or no Outputs view) is on screen.
+              if (completedOutputs.length > 0) useSourceTotalsStore.getState().invalidate();
             }
 
             // Infinite-loop driver: re-enqueue the owning session iff it is the
@@ -748,7 +778,7 @@ export function useWebSocket() {
               // A new prompt is starting and has no latent frames yet, so this is
               // the safe moment to revoke the previous run's queue latent previews
               // (the just-finished card has already swapped to its real output).
-              storeActionsRef.current.clearQueueLatentPreviews();
+              storeActions().clearQueueLatentPreviews();
             }
             if (promptId && promptStartedAtRef.current[promptId] === undefined) {
               promptStartedAtRef.current[promptId] = Date.now();
@@ -810,12 +840,6 @@ export function useWebSocket() {
           if (comparerA.length > 0 || comparerB.length > 0) {
             itemKeysForOutput.forEach((key) => {
               setNodeComparerOutput(key, { a: comparerA, b: comparerB }, ctx.sessionId);
-            });
-          }
-          const denoVideoCompare = collectDenoVideoCompareOutput(output);
-          if (denoVideoCompare) {
-            itemKeysForOutput.forEach((key) => {
-              setNodeComparerOutput(key, denoVideoCompare, ctx.sessionId);
             });
           }
           const textPreview = extractTextPreviewFromOutput(output as Record<string, unknown>);
@@ -908,6 +932,35 @@ export function useWebSocket() {
             latentShapeKey(asText(detail?.prompt_id) || null, nodeId),
             { batch, frames },
           );
+          break;
+        }
+
+        case 'kj_preview_override': {
+          if (useGenerationSettingsStore.getState().lowResourceMode) break;
+          // The pack sends no prompt_id; like binary previews it belongs to
+          // the sampler currently running on this socket, not the open tab.
+          const promptId = executingPromptIdRef.current;
+          if (!promptId) break;
+          const ctx = getSessionContext(promptId);
+          if (ctx.orphaned || !ctx.workflow) break;
+          const data = asRecord(msg.data);
+          const nodeId = asNodeId(data?.node_id);
+          if (!nodeId || !data) break;
+          const path = resolveExecutionNodePath(nodeId, ctx);
+          const key = ctx.expandedNodeIdMap[nodeId]
+            ?? (path ? kjPreviewNodeKey(ctx.workflow, path) : null);
+          if (!key) break;
+          useWorkflowStore.setState(state => {
+            const parked = ctx.sessionId && ctx.sessionId !== state.activeSessionId
+              ? state.parkedSessions[ctx.sessionId] : null;
+            const previews = { ...(parked ? parked.nodeKjPreviews : state.nodeKjPreviews) };
+            const next = updateKjPreview(previews[key], data);
+            if (!next) return {};
+            previews[key] = next;
+            return parked
+              ? patchParkedSession(state, ctx.sessionId!, { nodeKjPreviews: previews })
+              : { nodeKjPreviews: previews };
+          });
           break;
         }
 
@@ -1019,7 +1072,7 @@ export function useWebSocket() {
           setExecutionState(false, null, null, 0, null, errCtx.sessionId);
           // The errored tab's previews only: a background session's error
           // must not wipe the foreground run's preview.
-          storeActionsRef.current.clearAllLatentPreviews(errCtx.sessionId);
+          storeActions().clearAllLatentPreviews(errCtx.sessionId);
           clearVhsLatentSequences();
           // Only clear the errored prompt's outputs. A prompt-id-less error must
           // NOT fall through to the wipe-all branch — that would destroy output
@@ -1046,7 +1099,15 @@ export function useWebSocket() {
         }
 
         case 'execution_cached': {
-          // Node was cached, no need to run
+          // Node was cached, no need to run. Recorded so the desktop Queue
+          // panel can list it as cached rather than waiting.
+          const cached = msg.data as { nodes?: unknown; prompt_id?: unknown } | undefined;
+          if (typeof cached?.prompt_id === 'string' && Array.isArray(cached.nodes)) {
+            useRunNodeTimelineStore.getState().recordCached(
+              cached.prompt_id,
+              cached.nodes.filter((id): id is string => typeof id === 'string'),
+            );
+          }
           break;
         }
 
@@ -1104,23 +1165,21 @@ export function useWebSocket() {
       }
     };
 
-    // Binary preview frames carry no usable node ID (type 1 frames carry none;
-    // type 4 metadata IDs are unreliable for subgraph inner nodes), so we use
-    // the executing node tracked from progress/executing events. Latent previews
-    // live in the ACTIVE session's flat field, so only surface a preview when
-    // the executing session is the active one — otherwise a background (parked)
-    // session's preview would attach to the foreground workflow's node.
+    // Binary image frames have no reliable node ID: use the executing prompt's
+    // session and node. Parked sessions retain frames only for binary-only outputs.
     const resolvePreviewItemKey = (): string | null => {
       const ws = useWorkflowStore.getState();
       const execPromptId = executingPromptIdRef.current;
-      // Binary preview frames carry no prompt_id, so we route by the last
-      // executing prompt. Attach the preview only when that prompt is NOT owned
-      // by a parked tab — otherwise a background run's latent would paint on the
-      // foreground node. With no executing prompt at all, drop the frame rather
-      // than fall back to the active tab (which caused the cross-tab leak).
+      // Drop frames without an executing prompt, including closed sessions.
       if (!execPromptId) return null;
       const sid = ws.promptToSession[execPromptId];
-      if (sid && sid !== ws.activeSessionId) return null;
+      if (sid && sid !== ws.activeSessionId) {
+        const parked = ws.parkedSessions[sid];
+        const key = parked?.executingNodeHierarchicalKey;
+        const nodes = parked?.workflow ? collectAllWorkflowNodes(parked.workflow) : [];
+        // Only this binary-only output needs a persistent background card frame.
+        return key && nodes.some(node => node.itemKey === key && node.type === 'SaveImageWebsocket') ? key : null;
+      }
       // NOTE (intentionally deferred — LOW): an unmapped prompt (sid undefined,
       // e.g. queued from desktop ComfyUI) falls through here and attaches to the
       // active tab's executing node, whose ids won't generally match — best-effort
@@ -1130,7 +1189,7 @@ export function useWebSocket() {
     };
 
     // Route a decoded preview frame to its two consumers. They have independent
-    // lifecycles (the node card is active-tab-only and keyed by node; the queue
+    // lifecycles (the node card is session-local and keyed by node; the queue
     // card is global and keyed by prompt), so each gets its OWN object URL from
     // the same blob — revoking one must never invalidate the other.
     const dispatchPreviewFrame = (blob: Blob) => {
@@ -1138,13 +1197,13 @@ export function useWebSocket() {
       // started in a parked tab.
       const execPromptId = executingPromptIdRef.current;
       if (execPromptId) {
-        storeActionsRef.current.setQueueLatentPreview(execPromptId, URL.createObjectURL(blob));
+        storeActions().setQueueLatentPreview(execPromptId, URL.createObjectURL(blob));
       }
-      // Node card: only the active session's executing node.
+      // Node card: the active node, or a parked binary-only output.
       const nodeUrl = URL.createObjectURL(blob);
       const itemKey = resolvePreviewItemKey();
       if (!itemKey) { URL.revokeObjectURL(nodeUrl); return; }
-      storeActionsRef.current.setLatentPreview(nodeUrl, itemKey);
+      storeActions().setLatentPreview(nodeUrl, itemKey, execPromptId ? useWorkflowStore.getState().promptToSession[execPromptId] : undefined);
     };
 
     const handleBinaryMessage = (data: ArrayBuffer) => {
@@ -1156,7 +1215,7 @@ export function useWebSocket() {
         const ctx = getSessionContext(promptId);
         if (ctx.orphaned) return;
         for (const key of resolveNodeHierarchicalKeysForOutput(parsed.nodeId, ctx)) {
-          storeActionsRef.current.setNodeTextOutput(key, parsed.text, ctx.sessionId);
+          storeActions().setNodeTextOutput(key, parsed.text, ctx.sessionId);
         }
         return;
       }
@@ -1164,6 +1223,9 @@ export function useWebSocket() {
       const parsed = parseBinaryPreviewMessage(data);
       if (!parsed || parsed.kind === 'text') return;
       if (parsed.kind === 'image') {
+        // Stock sends the frame's metadata first, then the plain preview.
+        if (parsed.metadata) dispatchDomHostBinary('b_preview_with_metadata', { blob: parsed.blob, ...parsed.metadata });
+        dispatchDomHostBinary('b_preview', parsed.blob);
         dispatchPreviewFrame(parsed.blob);
         return;
       }
@@ -1216,14 +1278,14 @@ export function useWebSocket() {
             // existing completion handoff before removing it, so the progress
             // card disappears immediately without making the queue card flash
             // out while its history record is fetched.
-            storeActionsRef.current.markPromptCompleting(
+            storeActions().markPromptCompleting(
               finishedPromptId,
               durationSeconds,
             );
-            storeActionsRef.current.removeRunning(finishedPromptId);
+            storeActions().removeRunning(finishedPromptId);
 
             if (finishedCtx) {
-              storeActionsRef.current.clearAllLatentPreviews(finishedCtx.sessionId);
+              storeActions().clearAllLatentPreviews(finishedCtx.sessionId, true);
               clearVhsLatentSequences();
             }
             return;
@@ -1258,7 +1320,7 @@ export function useWebSocket() {
           // elapsed-time estimate until a page refresh reconciles the queue.
           const ctx = getSessionContext(snapshot.promptId);
           if (ctx.orphaned) return;
-          storeActionsRef.current.setExecutionState(
+          storeActions().setExecutionState(
             true,
             null,
             snapshot.promptId,
@@ -1286,39 +1348,83 @@ export function useWebSocket() {
         return;
       }
 
+      let opened = false;
+      let myGen = 0;
       wsRef.current = connectWebSocket(
         clientId,
         handleMessage,
         async () => {
+          opened = true;
+          const gen = ++connectionGenRef.current;
+          myGen = gen;
+          const isCurrent = () => connectionGenRef.current === gen && !unmountingRef.current;
+          reconnectFailuresRef.current = 0;
           setIsConnected(true);
           setQueueSynchronized(false);
+          reconnectQueuePendingRef.current = true;
+          reconnectNodeFrameRef.current = null;
+          reconnectIdentifiedPromptsRef.current = new Set();
           resumeAttemptedSessionRef.current = null;
           hasConnectedRef.current = true;
           const reconnectedAfterMs = reconnectingSinceRef.current === null
             ? null
             : Date.now() - reconnectingSinceRef.current;
           reconnectingSinceRef.current = null;
-          const { fetchQueue, fetchHistory, setExecutionState } = storeActionsRef.current;
-          await fetchQueue();
-          await fetchHistory();
+          const { fetchQueue, fetchHistory, setExecutionState } = storeActions();
+          // A failed read leaves the pre-disconnect cache in the store, so
+          // nothing may be reconciled against it. Keep the held node frame and
+          // retry until a read succeeds on this connection.
+          let queueRead = await fetchQueue();
+          while (!queueRead) {
+            if (!isCurrent()) return;
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+            if (!isCurrent()) return;
+            queueRead = await fetchQueue();
+          }
+          if (!isCurrent()) return;
 
-          // Sync execution state from queue after reconnect/refresh
+          // Sync execution state from queue after reconnect/refresh. This runs
+          // before the history read: a slow history must not let the queue move
+          // on before the held node frame is resolved.
           const queueState = useQueueStore.getState();
           const workflowState = useWorkflowStore.getState();
+          const identifiedSince = reconnectIdentifiedPromptsRef.current;
+          // A prompt that reported itself after the read began is newer than
+          // the snapshot: neither restore it nor sweep it from that snapshot.
+          const runningItem = queueState.running.find(
+            (item) => !identifiedSince.has(item.prompt_id),
+          );
           if (queueState.running.length > 0) {
-            const runningItem = queueState.running[0];
-            const sessionId =
-              workflowState.promptToSession[runningItem.prompt_id] ??
-              workflowState.activeSessionId;
-            const targetExecutingPromptId =
-              sessionId && sessionId !== workflowState.activeSessionId
-                ? workflowState.parkedSessions[sessionId]?.executingPromptId
-                : workflowState.executingPromptId;
-            if (targetExecutingPromptId !== runningItem.prompt_id) {
-              // There's a running item but we don't have matching execution state - restore it
-              setExecutionState(true, null, runningItem.prompt_id, 0, null, sessionId);
+            if (runningItem) {
+              const sessionId =
+                workflowState.promptToSession[runningItem.prompt_id] ??
+                workflowState.activeSessionId;
+              const targetExecutingPromptId =
+                sessionId && sessionId !== workflowState.activeSessionId
+                  ? workflowState.parkedSessions[sessionId]?.executingPromptId
+                  : workflowState.executingPromptId;
+              if (targetExecutingPromptId !== runningItem.prompt_id) {
+                // There's a running item but we don't have matching execution state - restore it
+                setExecutionState(true, null, runningItem.prompt_id, 0, null, sessionId);
+              }
             }
-          } else {
+            // A run that ended while disconnected never sent its terminal
+            // frame, so its tab still shows it executing. Read after the
+            // restore so a tab just handed its next run is not cleared.
+            const runningIds = new Set(queueState.running.map((item) => item.prompt_id));
+            const current = useWorkflowStore.getState();
+            const staleSessions: Array<[string, string | null | undefined]> = [
+              [current.activeSessionId ?? '', current.executingPromptId],
+              ...Object.entries(current.parkedSessions).map(
+                ([id, snapshot]): [string, string | null | undefined] => [id, snapshot.executingPromptId],
+              ),
+            ];
+            for (const [id, promptId] of staleSessions) {
+              if (id && promptId && !runningIds.has(promptId) && !identifiedSince.has(promptId)) {
+                setExecutionState(false, null, null, 0, null, id);
+              }
+            }
+          } else if (identifiedSince.size === 0) {
             const loopOwner = workflowState.infiniteLoopSessionId;
             const loopOwnerExists = Boolean(
               loopOwner &&
@@ -1332,6 +1438,14 @@ export function useWebSocket() {
               useGenerationSettingsStore.getState().infiniteModeEnabled,
             );
           }
+
+          reconnectQueuePendingRef.current = false;
+          const bufferedNodeFrame = reconnectNodeFrameRef.current;
+          reconnectNodeFrameRef.current = null;
+          if (bufferedNodeFrame) handleMessage(bufferedNodeFrame);
+
+          await fetchHistory();
+          if (!isCurrent()) return;
 
           const completedPromptIds = useHistoryStore
             .getState()
@@ -1348,6 +1462,7 @@ export function useWebSocket() {
             recoverableJobIds = await useQueueStore
               .getState()
               .verifyRecoverableJobsAgainstHistory();
+            if (!isCurrent()) return;
           }
 
           // Only surface the disruption popup when the outage was long enough to
@@ -1383,7 +1498,9 @@ export function useWebSocket() {
                   }));
                 },
               });
+              if (!isCurrent()) return;
             } catch (err) {
+              if (!isCurrent()) return;
               useWorkflowErrorsStore
                 .getState()
                 .setError(err instanceof Error ? err.message : 'Failed to restore lost queued jobs.');
@@ -1392,9 +1509,17 @@ export function useWebSocket() {
           setQueueSynchronized(true);
         },
         () => {
-          setIsConnected(false);
-          setQueueSynchronized(false);
-          resumeAttemptedSessionRef.current = null;
+          // A socket that was replaced by a newer open one must not reset the
+          // newer connection's state when its close finally arrives.
+          const superseded = opened && myGen !== connectionGenRef.current;
+          if (!superseded) {
+            connectionGenRef.current += 1;
+            setIsConnected(false);
+            setQueueSynchronized(false);
+            reconnectQueuePendingRef.current = false;
+            reconnectNodeFrameRef.current = null;
+            resumeAttemptedSessionRef.current = null;
+          }
           // NOTE (intentionally deferred — LOW): under React StrictMode in dev,
           // the mount→unmount→remount cycle resets `unmountingRef` before this
           // closed socket's async onclose fires, so the first socket can still
@@ -1409,19 +1534,35 @@ export function useWebSocket() {
           if (hasConnectedRef.current && reconnectingSinceRef.current === null) {
             reconnectingSinceRef.current = Date.now();
           }
-          reconnectTimeoutRef.current = setTimeout(connect, 2000);
+          const failures = ++reconnectFailuresRef.current;
+          if (opened) {
+            reconnectTimeoutRef.current = setTimeout(connect, reconnectDelayMs(failures));
+            return;
+          }
+          // The handshake was refused, and a WebSocket cannot say why. When
+          // another socket holds this id (comfyui-multiuser answers 409
+          // socket_id_in_use: another tab or a duplicated one), retrying it can
+          // never succeed, so take a new id for this tab and reconnect.
+          const refusedId = clientId;
+          void isClientIdInUse(refusedId).then((inUse) => {
+            if (unmountingRef.current) return;
+            if (inUse && clientId === refusedId) rotateClientId();
+            const delay = inUse && failures === 1 ? 0 : reconnectDelayMs(inUse ? failures - 1 : failures);
+            reconnectTimeoutRef.current = setTimeout(connect, delay);
+          });
         },
         () => {
           setIsConnected(false);
         },
         handleBinaryMessage,
       );
+      setDomHostSocket(wsRef.current);
     };
 
     connect();
     connectProgress();
     const pollInterval = setInterval(() => {
-      const { fetchQueue, fetchHistory } = storeActionsRef.current;
+      const { fetchQueue, fetchHistory } = storeActions();
       reconcileIdleExecution();
       void runQueuePollTick(fetchQueue, fetchHistory);
     }, 2000);

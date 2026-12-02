@@ -407,3 +407,31 @@ describe('isWildcardOnlyMatch', () => {
     expect(isWildcardOnlyMatch('OPT_CONNECTION', 'IMAGE')).toBe(false);
   });
 });
+
+describe('MatchType outputs in the add-source pickers', () => {
+  // Stock searchableSlotTypes.ts: a MatchType output can produce what its
+  // template group's inputs allow, unioned across the group and found inside
+  // dynamic controls too.
+  const def = (name: string, input: Record<string, unknown>, matchtypes: (string | null)[]) => ({
+    input, output: matchtypes.map(() => 'COMFY_MATCHTYPE_V3'), output_name: matchtypes.map((_, i) => `out${i}`),
+    output_matchtypes: matchtypes, name, display_name: name, description: '', python_module: '', category: 'test',
+  });
+  const nodeTypes = {
+    Scoped: def('Scoped', { required: {
+      a: ['COMFY_MATCHTYPE_V3', { template: { template_id: 'one', allowed_types: 'IMAGE' } }],
+      b: ['COMFY_MATCHTYPE_V3', { template: { template_id: 'one', allowed_types: 'MASK' } }],
+    } }, ['one']),
+    Nested: def('Nested', { required: {
+      mode: ['COMFY_DYNAMICCOMBO_V3', { options: [{ key: 'x', inputs: { required: {
+        v: ['COMFY_MATCHTYPE_V3', { template: { template_id: 'deep', allowed_types: 'LATENT' } }],
+      } } }] }],
+    } }, ['deep']),
+    Open: def('Open', { required: { v: ['COMFY_MATCHTYPE_V3', { template: { template_id: 'any', allowed_types: '*' } }] } }, ['any']),
+  } as unknown as NodeTypes;
+
+  it('lists a MatchType output only for an input one of its allowed types fits', () => {
+    expect(findCompatibleNodeTypesForInput(nodeTypes, 'STRING').map((r) => r.typeName)).toEqual(['Open']);
+    expect(findCompatibleNodeTypesForInput(nodeTypes, 'MASK').map((r) => r.typeName)).toEqual(['Scoped', 'Open']);
+    expect(findCompatibleNodeTypesForInput(nodeTypes, 'LATENT').map((r) => r.typeName)).toEqual(['Nested', 'Open']);
+  });
+});

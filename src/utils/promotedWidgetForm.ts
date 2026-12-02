@@ -4,16 +4,19 @@ import type {
   WorkflowNode,
   WorkflowSubgraphDefinition,
 } from '@/api/types';
-import { SUBGRAPH_INPUT_NODE_ID, type ScopeFrame } from '@/utils/canonicalWorkflowOps';
+import { SUBGRAPH_INPUT_NODE_ID, type ScopeFrame, findSubgraph } from '@/utils/canonicalWorkflowOps';
 import {
+  getSubgraphDefinitionsMap,
   getInputWidgetDefinitions,
   getPlaceholderValueIndexForBoundarySlot,
   getSubgraphBoundaryWidgetIndexForSlot,
   getWidgetDefinitions,
+  getDynamicGroupFieldDefinitions,
   type LinkedWidgetRoute,
 } from '@/utils/widgetDefinitions';
 import { getNodePropertyWidgetIndexMap } from '@/utils/workflowInputs';
 import { collectSubgraphInstances } from '@/utils/boundarySlotLabels';
+import { fillWidgetValueGap, type WidgetValueGapContext } from '@/utils/widgetValueGap';
 
 export function resolvePromotedInstance(
   workflow: Workflow,
@@ -210,6 +213,7 @@ export function setInnerWidgetValue(
   widgetName: string,
   widgetIndex: number | null,
   value: unknown,
+  gapContext?: WidgetValueGapContext,
 ): WorkflowNode {
   const values = node.widgets_values;
   if (values && !Array.isArray(values) && typeof values === 'object') {
@@ -219,8 +223,8 @@ export function setInnerWidgetValue(
     };
   }
   if (widgetIndex == null || widgetIndex < 0) return node;
-  const next = Array.isArray(values) ? [...values] : [];
-  while (next.length <= widgetIndex) next.push(null);
+  const base = Array.isArray(values) ? node : { ...node, widgets_values: [] };
+  const next = [...(fillWidgetValueGap(base, widgetIndex, gapContext).widgets_values as unknown[])];
   next[widgetIndex] = value;
   return { ...node, widgets_values: next };
 }
@@ -237,11 +241,12 @@ export function readInstancePromotedValue(
   instanceNodeId: number | null,
   boundarySlot: number,
   parentSubgraphId?: string | null,
+  nodeTypes: NodeTypes | null = null,
 ): unknown {
-  const definition = (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === subgraphId);
+  const definition = findSubgraph(workflow, subgraphId);
   const instance = resolvePromotedInstance(workflow, subgraphId, instanceNodeId, parentSubgraphId);
   if (!instance) return undefined;
-  return readPromotedValueOfInstance(definition, instance, boundarySlot);
+  return readPromotedValueOfInstance(definition, instance, boundarySlot, nodeTypes, workflow);
 }
 
 /** The value one already-resolved instance holds for a promoted boundary slot. */
@@ -249,12 +254,14 @@ function readPromotedValueOfInstance(
   definition: WorkflowSubgraphDefinition | undefined,
   instance: WorkflowNode,
   boundarySlot: number,
+  nodeTypes: NodeTypes | null,
+  workflow: Workflow,
 ): unknown {
   // Resolved through the instance's OWN proxy order, which is what the card
   // reads and what execution reads. Counting widget-backed boundary inputs
   // instead lands on a different value the moment the instance also carries
   // direct proxy entries — and it then carries THAT value home.
-  const index = getPlaceholderValueIndexForBoundarySlot(instance, definition, boundarySlot);
+  const index = getPlaceholderValueIndexForBoundarySlot(instance, definition, boundarySlot, nodeTypes, getSubgraphDefinitionsMap(workflow));
   const values = instance.widgets_values;
   if (index != null && Array.isArray(values)) return values[index];
   return undefined;
@@ -281,14 +288,15 @@ export function collectInstancePromotedValues(
   workflow: Workflow,
   subgraphId: string,
   boundarySlot: number,
+  nodeTypes: NodeTypes | null = null,
 ): InstancePromotedValue[] {
   // One scan: the instances are already in hand, so each value is read off its
   // node directly rather than re-resolving the instance per entry.
-  const definition = (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === subgraphId);
+  const definition = findSubgraph(workflow, subgraphId);
   return collectSubgraphInstances(workflow, subgraphId).map(({ node, parentSubgraphId }) => ({
     instanceNodeId: node.id,
     parentSubgraphId,
-    value: readPromotedValueOfInstance(definition, node, boundarySlot),
+    value: readPromotedValueOfInstance(definition, node, boundarySlot, nodeTypes, workflow),
   }));
 }
 
@@ -323,20 +331,6 @@ export function instancesLosingPromotedValue(
   return values.filter(
     (entry) => entry !== kept && shape(entry.value) !== keptShape,
   );
-}
-
-/** An inner node's own value for one of its widgets. */
-export function readNodeWidgetValue(
-  node: WorkflowNode,
-  widgetName: string,
-  widgetIndex: number | null,
-): unknown {
-  const values = node.widgets_values;
-  if (values && !Array.isArray(values) && typeof values === 'object') {
-    return (values as Record<string, unknown>)[widgetName];
-  }
-  if (widgetIndex == null || !Array.isArray(values)) return undefined;
-  return values[widgetIndex];
 }
 
 /** One of this node's widgets, as seen from inside the subgraph that promotes it. */
@@ -393,13 +387,13 @@ export function collectPromotedWidgetViews(
   if (!workflow) return [];
   const frame = scopeStack[scopeStack.length - 1];
   if (frame?.type !== 'subgraph') return [];
-  const definition = (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === frame.id);
+  const definition = findSubgraph(workflow, frame.id);
   if (!definition) return [];
 
   const parentFrame = scopeStack[scopeStack.length - 2];
   const parentSubgraphId = parentFrame?.type === 'subgraph' ? parentFrame.id : null;
   const parentNodes = parentSubgraphId
-    ? ((workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === parentSubgraphId)?.nodes ?? [])
+    ? (findSubgraph(workflow, parentSubgraphId)?.nodes ?? [])
     : (workflow.nodes ?? []);
   const placeholder = parentNodes.find((candidate) => candidate.id === frame.placeholderNodeId);
 
@@ -421,6 +415,7 @@ export function collectPromotedWidgetViews(
       placeholder,
       definition,
       link.origin_slot,
+      nodeTypes, getSubgraphDefinitionsMap(workflow),
     );
     const drivenByConnection = placeholder?.inputs?.[link.origin_slot]?.link != null;
 
@@ -430,7 +425,7 @@ export function collectPromotedWidgetViews(
         : undefined;
 
     const widgetSlots = (definition.inputs ?? []).flatMap((slot, index) =>
-      getSubgraphBoundaryWidgetIndexForSlot(definition, index) === null ? [] : [index],
+      getSubgraphBoundaryWidgetIndexForSlot(definition, index, nodeTypes, getSubgraphDefinitionsMap(workflow)) === null ? [] : [index],
     );
     const position = widgetSlots.indexOf(link.origin_slot);
 
@@ -473,7 +468,8 @@ function resolveInnerWidgetIndex(
     getNodePropertyWidgetIndexMap(node)?.[widgetName]
     ?? (nodeTypes
       ? (getWidgetDefinitions(nodeTypes, node).find(byName)
-        ?? getInputWidgetDefinitions(nodeTypes, node).find(byName))?.widgetIndex
+        ?? getInputWidgetDefinitions(nodeTypes, node).find(byName)
+        ?? getDynamicGroupFieldDefinitions(nodeTypes, node).find(byName))?.widgetIndex
       : undefined)
     ?? null
   );

@@ -19,29 +19,6 @@ export function isMarketingNote(node: WorkflowNode): boolean {
   return Boolean(props?.[MARKETING_NOTE_MARKER]);
 }
 
-/**
- * Remove the credit note from a workflow, including any link that references
- * one (notes carry no links; that is defensive).
- *
- * NOT the ingestion path, despite the shape: loading filters inline with
- * isMarketingNote over nodes only (useWorkflow's normalizeWorkflowNodes), and
- * never touches links. Kept because v3.1.1 consumes it — don't assume load-time
- * link cleanup exists because this function does.
- */
-export function stripMarketingNotes(workflow: Workflow): Workflow {
-  const noteIds = new Set(
-    (workflow.nodes ?? []).filter(isMarketingNote).map((n) => n.id),
-  );
-  if (noteIds.size === 0) return workflow;
-  return {
-    ...workflow,
-    nodes: (workflow.nodes ?? []).filter((n) => !noteIds.has(n.id)),
-    links: (workflow.links ?? []).filter(
-      (link) => !noteIds.has(link[1]) && !noteIds.has(link[3]),
-    ),
-  };
-}
-
 // The top-left-most root node: smallest x, breaking ties by smallest y. Null for
 // an empty workflow.
 function findTopLeftNode(nodes: WorkflowNode[]): WorkflowNode | null {

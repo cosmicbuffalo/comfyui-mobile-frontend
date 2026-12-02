@@ -131,18 +131,22 @@ function getCfgValue(node: PromptNode | null): string | number | undefined {
   return undefined;
 }
 
+/**
+ * The executed prompt's node map, from either shape it travels in: the bare
+ * `{ node_id: { class_type, inputs } }` graph, or a history entry's array
+ * `[number, string, promptGraph, ...]`.
+ */
+function getPromptGraph(prompt: unknown): Record<string, PromptNode> | null {
+  if (Array.isArray(prompt) && prompt.length >= 3 && isRecord(prompt[2])) {
+    return prompt[2] as Record<string, PromptNode>;
+  }
+  if (isRecord(prompt)) return prompt as Record<string, PromptNode>;
+  return null;
+}
+
 export function extractMetadata(prompt: unknown): Metadata {
   const metadata: Metadata = {};
-  
-  if (!isRecord(prompt) && !Array.isArray(prompt)) return metadata;
-
-  // Handle History format where prompt is an array: [number, string, promptGraph, ...]
-  let graph: Record<string, PromptNode> | null = null;
-  if (Array.isArray(prompt) && prompt.length >= 3 && isRecord(prompt[2])) {
-    graph = prompt[2] as Record<string, PromptNode>;
-  } else if (isRecord(prompt)) {
-    graph = prompt as Record<string, PromptNode>;
-  }
+  const graph = getPromptGraph(prompt);
   if (!graph) return metadata;
 
   // ComfyUI prompt is a dictionary of nodes: { "node_id": { class_type: "...", inputs: {...} } }

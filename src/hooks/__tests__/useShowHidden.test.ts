@@ -19,16 +19,20 @@ describe('useShowHiddenStore', () => {
   });
 
   it('persists and rehydrates the preference for the next page load', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_700_000_000_000);
     useShowHiddenStore.getState().setShowHidden(true);
+    vi.useRealTimers();
 
     const persisted = JSON.parse(localStorage.getItem('show-hidden-storage') ?? '{}');
-    // The auto-hide wait rides along, and so does the mark left by the last
-    // exit — a cold start is judged as time away, so it has to survive the
-    // page going away.
+    // The auto-hide wait rides along, and so do the mark left by the last
+    // exit and the last moment the page was seen — a cold start is judged as
+    // time away, so both have to survive the page going away.
     expect(persisted.state).toEqual({
       showHidden: true,
       autoHideMinutes: DEFAULT_AUTO_HIDE_MINUTES,
       backgroundedAt: null,
+      seenAt: 1_700_000_000_000,
     });
 
     useShowHiddenStore.setState({ showHidden: false });

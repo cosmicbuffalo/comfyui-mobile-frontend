@@ -12,7 +12,8 @@ import {
   resolveInnerWidgetForBoundaryName,
   resolveSubgraphPlaceholderInputWidgetDefs,
 } from "@/utils/widgetDefinitions";
-import { isSubgraphPlaceholder } from "@/utils/canonicalWorkflowOps";
+import { findSubgraph, isSubgraphPlaceholder } from "@/utils/canonicalWorkflowOps";
+import { mapScopeNodes } from "@/utils/workflowNodes";
 import { annotateInputPath, splitPathAnnotation, type AnnotatedPath } from "@/utils/annotatedPath";
 
 const INPUT_KEYS = ["image", "filename", "file"] as const;
@@ -97,7 +98,7 @@ function resolveBoundaryOwnerNode(
   if (!isSubgraphPlaceholder(target, workflow)) return target;
   const nestedBoundary = target.inputs?.[link.target_slot]?.name;
   if (!nestedBoundary) return null;
-  const nested = (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === target.type);
+  const nested = findSubgraph(workflow, target.type);
   return resolveBoundaryOwnerNode(nested, nestedBoundary, workflow, seen);
 }
 
@@ -136,7 +137,7 @@ function placeholderInputFileWidgets(
   // Bypassed: excluded from the prompt, so its file may legitimately be gone.
   if (node.mode === 4) return [];
   if (!Array.isArray(node.widgets_values)) return [];
-  const definition = (workflow.definitions?.subgraphs ?? []).find((sg) => sg.id === node.type);
+  const definition = findSubgraph(workflow, node.type);
   if (!definition) return [];
 
   const found: Array<{ widgetIndex: number; value: string }> = [];
@@ -496,30 +497,12 @@ function replaceWorkflowPaths(
   // loaded rather than "healing" them with another instance's value.
   obfuscating = false,
 ): Workflow {
-  const nodes = workflow.nodes.map((node) => replaceNodePaths(node, workflow, nodeTypes, aliases));
-  const rootChanged = nodes.some((node, index) => node !== workflow.nodes[index]);
-  const subgraphs = workflow.definitions?.subgraphs?.map((subgraph) => {
-    const stale = obfuscating ? staleInnerWidgets(workflow, nodeTypes, subgraph) : undefined;
-    const originalNodes = subgraph.nodes ?? [];
-    const nextNodes = originalNodes.map((node) => replaceNodePaths(node, workflow, nodeTypes, aliases, stale));
-    return nextNodes.some((node, index) => node !== originalNodes[index])
-      ? { ...subgraph, nodes: nextNodes }
-      : subgraph;
+  return mapScopeNodes(workflow, (nodes, subgraphId) => {
+    const stale = obfuscating && subgraphId !== null
+      ? staleInnerWidgets(workflow, nodeTypes, findSubgraph(workflow, subgraphId)!)
+      : undefined;
+    return nodes.map((node) => replaceNodePaths(node, workflow, nodeTypes, aliases, stale));
   });
-  const subgraphsChanged = subgraphs?.some(
-    (subgraph, index) => subgraph !== workflow.definitions?.subgraphs?.[index],
-  ) ?? false;
-  if (!rootChanged && !subgraphsChanged) return workflow;
-  return {
-    ...workflow,
-    nodes,
-    ...(subgraphsChanged ? {
-      definitions: {
-        ...(workflow.definitions ?? {}),
-        subgraphs,
-      },
-    } : {}),
-  };
 }
 
 function collectNodeFilePrefixes(node: WorkflowNode, nodeTypes: NodeTypes, prefixes: Set<string>): void {
@@ -579,29 +562,7 @@ function replaceWorkflowFilePrefixes(
   nodeTypes: NodeTypes,
   aliases: Record<string, string>,
 ): Workflow {
-  const nodes = workflow.nodes.map((node) => replaceNodeFilePrefixes(node, nodeTypes, aliases));
-  const rootChanged = nodes.some((node, index) => node !== workflow.nodes[index]);
-  const subgraphs = workflow.definitions?.subgraphs?.map((subgraph) => {
-    const originalNodes = subgraph.nodes ?? [];
-    const nextNodes = originalNodes.map((node) => replaceNodeFilePrefixes(node, nodeTypes, aliases));
-    return nextNodes.some((node, index) => node !== originalNodes[index])
-      ? { ...subgraph, nodes: nextNodes }
-      : subgraph;
-  });
-  const subgraphsChanged = subgraphs?.some(
-    (subgraph, index) => subgraph !== workflow.definitions?.subgraphs?.[index],
-  ) ?? false;
-  if (!rootChanged && !subgraphsChanged) return workflow;
-  return {
-    ...workflow,
-    nodes,
-    ...(subgraphsChanged ? {
-      definitions: {
-        ...(workflow.definitions ?? {}),
-        subgraphs,
-      },
-    } : {}),
-  };
+  return mapScopeNodes(workflow, (nodes) => nodes.map((node) => replaceNodeFilePrefixes(node, nodeTypes, aliases)));
 }
 
 function collectWorkflowFilePrefixAliases(
@@ -770,29 +731,7 @@ export function annotateWorkflowInputPaths(
     return nextValues ? { ...node, widgets_values: nextValues } : node;
   };
 
-  const nodes = workflow.nodes.map(annotateNode);
-  const rootChanged = nodes.some((node, index) => node !== workflow.nodes[index]);
-  const subgraphs = workflow.definitions?.subgraphs?.map((subgraph) => {
-    const originalNodes = subgraph.nodes ?? [];
-    const nextNodes = originalNodes.map(annotateNode);
-    return nextNodes.some((node, index) => node !== originalNodes[index])
-      ? { ...subgraph, nodes: nextNodes }
-      : subgraph;
-  });
-  const subgraphsChanged = subgraphs?.some(
-    (subgraph, index) => subgraph !== workflow.definitions?.subgraphs?.[index],
-  ) ?? false;
-  if (!rootChanged && !subgraphsChanged) return workflow;
-  return {
-    ...workflow,
-    nodes,
-    ...(subgraphsChanged ? {
-      definitions: {
-        ...(workflow.definitions ?? {}),
-        subgraphs,
-      },
-    } : {}),
-  };
+  return mapScopeNodes(workflow, (nodes) => nodes.map(annotateNode));
 }
 
 export function hasRecognizedInputAliasShape(workflow: Workflow, nodeTypes: NodeTypes): boolean {

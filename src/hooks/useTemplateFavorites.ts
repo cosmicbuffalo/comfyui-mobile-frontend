@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
+import { accountLocalStorage } from '@/utils/accountLocalStorage';
 
 /**
  * Device-local favorites for workflow templates, keyed by "moduleName/templateName"
@@ -33,7 +34,7 @@ export const useTemplateFavoritesStore = create<TemplateFavoritesState>()(
     }),
     {
       name: 'template-favorites-storage',
-      storage: createJSONStorage(() => localStorage),
+      storage: createJSONStorage(accountLocalStorage),
     },
   ),
 );

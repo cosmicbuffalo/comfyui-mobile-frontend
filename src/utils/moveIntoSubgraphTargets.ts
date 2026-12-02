@@ -134,7 +134,7 @@ function preferConnectedInstances(
  * contain each other, and expansion then leaves an unexpanded subgraph node in
  * the prompt for the server to reject.
  */
-function subgraphContains(workflow: Workflow, rootId: string, targetId: string): boolean {
+export function subgraphContains(workflow: Workflow, rootId: string, targetId: string): boolean {
   const byId = new Map(
     (workflow.definitions?.subgraphs ?? []).map((definition) => [definition.id, definition]),
   );
@@ -150,4 +150,15 @@ function subgraphContains(workflow: Workflow, rootId: string, targetId: string):
     }
   }
   return false;
+}
+
+/**
+ * The subgraph types an instance can be added of in the given scope: all of
+ * them at root, and inside a subgraph every type but that one and the types
+ * holding it, which would nest a type inside itself.
+ */
+export function subgraphTypesAddableIn(workflow: Workflow, scopeSubgraphId: string | null): string[] {
+  return (workflow.definitions?.subgraphs ?? [])
+    .map((definition) => definition.id)
+    .filter((id) => scopeSubgraphId == null || (id !== scopeSubgraphId && !subgraphContains(workflow, id, scopeSubgraphId)));
 }

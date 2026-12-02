@@ -3,7 +3,9 @@ import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
 import { resolveLoadImagePreview } from '../loadImagePreview';
 
 const NODE_TYPES = {
-  LoadImage: { input: { required: { image: [['photo.png']] } }, output: ['IMAGE', 'MASK'] },
+  LoadImage: { input: { required: { image: [['photo.png', 'render [final].png']] } }, output: ['IMAGE', 'MASK'] },
+  LoadImageUpload: { input: { required: { image: [['photo.png'], { image_upload: true }] } }, output: ['IMAGE', 'MASK'] },
+  LoadImageOutput: { input: { required: { image: ['COMBO', { image_upload: true, image_folder: 'output', remote: { route: '/internal/files/output' } }] } }, output: ['IMAGE', 'MASK'] },
 } as unknown as NodeTypes;
 
 function workflowWith(value: unknown): { workflow: Workflow; node: WorkflowNode } {
@@ -40,6 +42,18 @@ describe('resolveLoadImagePreview', () => {
     });
   });
 
+  it('previews a bare mask save on an upload combo', () => {
+    // A save writes `clipspace/<name>` with no annotation; it is never one of
+    // the options, which list top-level input files only.
+    const { workflow, node } = workflowWith('clipspace/clipspace-painted-masked-43.png');
+    expect(resolveLoadImagePreview(workflow, NODE_TYPES, { ...node, type: 'LoadImageUpload' })).toEqual({
+      filename: 'clipspace-painted-masked-43.png',
+      subfolder: 'clipspace',
+      type: 'input',
+    });
+    expect(resolveLoadImagePreview(workflow, NODE_TYPES, node)).toBeNull();
+  });
+
   it('takes the directory from the annotation rather than assuming input', () => {
     const { workflow, node } = workflowWith('run_00012_.png [output]');
     expect(resolveLoadImagePreview(workflow, NODE_TYPES, node))
@@ -50,5 +64,23 @@ describe('resolveLoadImagePreview', () => {
     const { workflow, node } = workflowWith('render [final].png');
     expect(resolveLoadImagePreview(workflow, NODE_TYPES, node))
       .toEqual({ filename: 'render [final].png', subfolder: '', type: 'input' });
+  });
+
+  it('asks for no preview of a value the server does not offer', () => {
+    // The card flags it "Missing on ComfyUI server"; its preview could only 404.
+    const { workflow, node } = workflowWith('not-uploaded-yet.png');
+    expect(resolveLoadImagePreview(workflow, NODE_TYPES, node)).toBeNull();
+  });
+
+  it("asks for no preview of stock's placeholder for options still loading", () => {
+    const { workflow, node } = workflowWith('Loading...');
+    expect(resolveLoadImagePreview(workflow, NODE_TYPES, { ...node, type: 'LoadImageOutput' })).toBeNull();
+    expect(resolveLoadImagePreview(workflow, NODE_TYPES, node)).toBeNull();
+  });
+
+  it('keeps the preview of a remote combo, whose options are not in object_info', () => {
+    const { workflow, node } = workflowWith('run_00012_.png [output]');
+    expect(resolveLoadImagePreview(workflow, NODE_TYPES, { ...node, type: 'LoadImageOutput' }))
+      .toEqual({ filename: 'run_00012_.png', subfolder: '', type: 'output' });
   });
 });

@@ -271,56 +271,6 @@ def test_folder_moves_and_deletes_never_fail_the_operation():
     assert mobile_auth.folder_deleted("a") is None
 
 
-# --- public route registration --------------------------------------------
-
-
-def test_the_presence_probe_is_registered_with_the_gate():
-    recorded = []
-    _install_fake_auth_node(
-        allow_public_route=lambda method, path, source=None: recorded.append(
-            (method, path, source)
-        )
-    )
-    assert mobile_auth.allow_public_route("GET", "/mobile/api/presence")
-    # The source is how an operator reading a boot log knows which node opened
-    # the hole, so it is part of the call, not decoration.
-    assert recorded == [("GET", "/mobile/api/presence",
-                        "comfyui-mobile-frontend")]
-
-
-def test_registering_is_a_no_op_without_the_auth_node():
-    """No gate, so the route already answers; there is nothing to exempt."""
-    assert mobile_auth.allow_public_route("GET", "/mobile/api/presence") is False
-
-
-def test_an_auth_node_predating_the_registry_leaves_the_probe_gated():
-    """Refusing to force ourselves open is the right failure: the probe stays
-    behind the gate, which is where every other route of ours already is."""
-    _install_fake_auth_node()  # no allow_public_route attribute
-    assert mobile_auth.allow_public_route("GET", "/mobile/api/presence") is False
-
-
-def test_a_refused_registration_is_reported_and_survived(capsys):
-    def refuse(method, path, source=None):
-        raise ValueError("admin-only routes cannot be made public")
-
-    _install_fake_auth_node(allow_public_route=refuse)
-    assert mobile_auth.allow_public_route("GET", "/manager/queue/install") is False
-    assert "refused" in capsys.readouterr().out
-
-
-def test_an_attribute_error_inside_allow_public_route_is_a_refusal(capsys):
-    """An AttributeError raised INSIDE a present allow_public_route is a bug
-    or refusal to report — not evidence that the auth node predates the
-    registration API, which used to swallow it silently."""
-    def broken(method, path, source=None):
-        raise AttributeError("internal bug in the auth node")
-
-    _install_fake_auth_node(allow_public_route=broken)
-    assert mobile_auth.allow_public_route("GET", "/mobile/api/presence") is False
-    assert "refused" in capsys.readouterr().out
-
-
 def test_a_raising_provider_registration_never_propagates(capsys):
     """Registration happens at node load; a raising register() must be
     reported and answered False, never allowed to take the node down."""
@@ -410,3 +360,49 @@ def test_a_broken_auth_node_may_not_change_server_settings():
         raise RuntimeError("auth layer down")
     _install_fake_auth_node(is_enabled=broken)
     assert not mobile_auth.may_change_server_settings()
+
+
+# --- workflows a model's Used in searches ------------------------------------
+
+
+def test_usage_files_are_empty_without_the_auth_node_or_with_the_gate_off():
+    assert mobile_auth.workflow_usage_files({"id": "u1"}) == []
+    _install_fake_auth_node(is_enabled=lambda: False,
+                            workflow_usage_files=lambda user=None: [{"rel": "x"}])
+    assert mobile_auth.workflow_usage_files({"id": "u1"}) == []
+
+
+def test_usage_files_come_with_their_owner_when_the_auth_node_names_them():
+    owner = {"id": "u2", "username": "other"}
+    _install_fake_auth_node(workflow_usage_files=lambda user=None: [
+        {"rel": "shared/other/a.json", "path": "/w/a.json",
+         "rulePath": "u_u2/workflows/a.json", "owner": owner},
+        {"rel": "shared/other/b.json", "path": "/w/b.json", "owner": "nonsense"},
+        {"rel": 3, "path": "/w/c.json"},
+    ])
+    assert mobile_auth.workflow_usage_files({"id": "u1"}) == [
+        {"rel": "shared/other/a.json", "path": "/w/a.json",
+         "rulePath": "u_u2/workflows/a.json", "owner": owner},
+        {"rel": "shared/other/b.json", "path": "/w/b.json", "rulePath": None, "owner": None},
+    ]
+
+
+def test_an_auth_node_predating_usage_files_falls_back_to_the_shared_listing():
+    _install_fake_auth_node(shared_workflow_files=lambda user=None: [
+        ("shared/other/a.json", "/w/a.json")])
+    assert mobile_auth.workflow_usage_files({"id": "u1"}) == [
+        {"rel": "shared/other/a.json", "path": "/w/a.json", "rulePath": None, "owner": None}]
+
+
+def test_a_raising_usage_listing_lists_nothing():
+    _install_fake_auth_node(workflow_usage_files=_boom)
+    assert mobile_auth.workflow_usage_files({"id": "u1"}) == []
+
+
+def test_an_account_label_drops_the_details_an_auth_node_adds():
+    _install_fake_auth_node(account_label=lambda user_id, user=None: {
+        "id": user_id, "username": "other", "isAdmin": False,
+        "roles": ["artists", 7], "disabled": True,
+        "publishesAs": {"id": "u3", "username": "persona"}, "secret": "x"})
+    assert mobile_auth.account_label("u2", user={"id": "u1"}) == {
+        "id": "u2", "username": "other", "isAdmin": False}

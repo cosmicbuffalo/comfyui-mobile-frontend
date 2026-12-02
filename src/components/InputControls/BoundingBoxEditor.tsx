@@ -20,7 +20,9 @@ const CORNERS = ['nw', 'ne', 'sw', 'se'] as const;
  * The card shows a preview that scrolls with the page; boxes are placed in a
  * full-screen editor it opens, where drags belong to the boxes.
  */
-export default function BoundingBoxEditor({ value, onChange, width = 1024, height = 1024, background, disabled = false }: {
+export default function BoundingBoxEditor({
+  value, onChange, width = 1024, height = 1024, background, disabled = false,
+}: {
   value: unknown; onChange: (boxes: LayoutBox[]) => void; width?: number; height?: number; background?: string; disabled?: boolean;
 }) {
   const { t } = useI18n();

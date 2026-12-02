@@ -52,7 +52,7 @@ export function resolveViewerItemWorkflowLoad(
       promptId,
       ...(hidden ? { hidden: true } : {}),
     };
-    filename = `history-${promptId}.json`;
+    filename = item.file?.name ?? item.filename ?? `history-${promptId}.json`;
   } else if (item.file) {
     const assetSource = resolveFileSource(item.file);
     const filePath = resolveFilePath(item.file, assetSource);

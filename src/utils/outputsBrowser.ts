@@ -181,3 +181,4 @@ export function collapseBreadcrumbs(crumbs: Crumb[]): DisplayCrumb[] {
   }
   return displayCrumbs;
 }
+

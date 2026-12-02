@@ -1,4 +1,4 @@
-import type { NodeTypeDefinition, WorkflowNode } from '@/api/types';
+import type { NodeTypeDefinition } from '@/api/types';
 import type { DynamicComboSubInput } from './comboValues';
 
 export const DYNAMIC_GROUP_V3 = 'COMFY_DYNAMICGROUP_V3';
@@ -11,8 +11,8 @@ export function groupLimits(options?: Record<string, unknown>) {
 }
 
 export function groupRowCount(value: unknown, options?: Record<string, unknown>): number {
-  const { min, max } = groupLimits(options);
-  return Math.max(min, Math.min(max, typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : min));
+  const { min } = groupLimits(options);
+  return Math.max(min, typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : min);
 }
 
 export function groupFields(options?: Record<string, unknown>) {
@@ -26,13 +26,5 @@ export function getDynamicGroupSubInputs(options: Record<string, unknown> | unde
   }))).flat();
 }
 
-/** Stock persists the hidden count, then each row's widget values in template order. */
-export function readGroupRows(node: WorkflowNode, name: string, index: number, options?: Record<string, unknown>): GroupRow[] {
-  const values = node.widgets_values;
-  const count = groupRowCount(Array.isArray(values) ? values[index] : values?.[name], options);
-  const definitions = groupFields(options);
-  const fields = Object.keys(definitions);
-  return Array.from({ length: count }, (_, row) => Object.fromEntries(fields.map((field, column) => [
-    field, Array.isArray(values) ? values[index + 1 + row * fields.length + column] : values?.[`${name}.${row}.${field}`],
-  ])));
-}
+// Kept here for callers that read persisted group rows.
+export { readGroupRows } from './dynamicComboRebuild';

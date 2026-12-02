@@ -23,6 +23,7 @@ import {
   stripMobileDefMeta,
   withMobileDefMeta,
   type ScopeFrame,
+  scopeGroups,
 } from '@/utils/canonicalWorkflowOps';
 import { numberSubgraphInstances } from '@/utils/subgraphInstanceNumbers';
 import {
@@ -269,9 +270,7 @@ export function applyClipboardPaste(
   //    group and steal its membership.
   const base = getBottomPlacementForScope(nextWorkflow, { subgraphId: targetSubgraphId });
   const existingGroupsForBottom =
-    targetSubgraphId == null
-      ? nextWorkflow.groups ?? []
-      : nextWorkflow.definitions?.subgraphs?.find((sg) => sg.id === targetSubgraphId)?.groups ?? [];
+    scopeGroups(nextWorkflow, targetSubgraphId);
   let baseY = base[1];
   for (const g of existingGroupsForBottom) {
     baseY = Math.max(baseY, g.bounding[1] + g.bounding[3] + 80);

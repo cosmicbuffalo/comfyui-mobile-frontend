@@ -1,21 +1,27 @@
+import { upperTypeName } from '@/utils/workflowInputs/typeName';
 import { mentionsSeed } from '@/utils/seedUtils';
 import type { WorkflowInput, WorkflowLink, WorkflowNode, NodeTypes, NodeTypeDefinition, NodeInputEntry, Workflow, WorkflowSubgraphLink, WorkflowSubgraphDefinition } from '@/api/types';
-import { getDefaultWidgetValue, getNodePropertyWidgetIndexMap, getWidgetValue, isComboType, isV3ComboType, isWidgetInputType, getComboOptions, getDynamicComboSubInputs, hasSeedControlSlot, occupiesWidgetSlot } from '@/utils/workflowInputs';
+import { branchInputNames } from './branchNode';
+import { getDefaultWidgetValue, getNodePropertyWidgetIndexMap, getWidgetValue, isComboType, isV3ComboType, isWidgetInputType, getComboOptions, getDynamicComboSubInputs, hasFormatWidgets, valueControlSlotCount, occupiesWidgetSlot } from '@/utils/workflowInputs';
 import { findLoraListIndex, isLoraList, isLoraManagerNodeType, isPowerLoraLoaderNodeType } from '@/utils/loraManager';
 import { isPowerPuterNodeType, readPowerPuterWidgets, POWER_PUTER_MAX_OUTPUTS, POWER_PUTER_OUTPUT_TYPES } from '@/utils/powerPuter';
 import { modelWidgetKind } from '@/utils/modelWidgetKind';
-import { isDynamicGroup, groupRowCount, readGroupRows, groupFields } from './workflowInputs/dynamicGroups';
+import { isDynamicGroup, readGroupRows } from './workflowInputs/dynamicGroups';
+import { getGroupRowLayouts, getActiveNodeInputDefinitions } from './workflowInputs/dynamicComboRebuild';
 import { isAutogrow } from './workflowInputs/autogrow';
 import { isEditorOnlyWidgetType, isViewportWidgetType } from './workflowInputs/defaultInputs';
+import { stockNumberWidgetOptions } from './workflowInputs/numberWidgetOptions';
+import { primitiveWidgetSpec } from './wiredNumbers';
 import {
   extractTriggerWordList,
   extractTriggerWordListLoose,
   findTriggerWordListIndex,
   isTriggerWordToggleNodeType
 } from '@/utils/triggerWordToggle';
-import { SUBGRAPH_INPUT_NODE_ID, getInstanceNumber, getLinkId, getLinkOriginId, getLinkOriginSlot, getMobileDefMeta } from '@/utils/canonicalWorkflowOps';
+import { SUBGRAPH_INPUT_NODE_ID, getInstanceNumber, getLinkId, getLinkOriginId, getLinkOriginSlot, getMobileDefMeta, findSubgraph } from '@/utils/canonicalWorkflowOps';
 import { interpolateInstanceLabel } from '@/utils/subgraphInstanceLabels';
 import { collectSubgraphInstances, getInstanceProxyLabel, getInstanceSlotLabel } from '@/utils/boundarySlotLabels';
+import { isUninstalledNodeType } from '@/utils/missingNodes';
 
 export interface WidgetDefinition {
   name: string;
@@ -30,6 +36,20 @@ export interface WidgetDefinition {
   inputIndex: number;
 }
 
+/** Individual stock widgets inside the row editor remain valid promotion targets. */
+export function getDynamicGroupFieldDefinitions(nodeTypes: NodeTypes | null, node: WorkflowNode): WidgetDefinition[] {
+  const typeDef = nodeTypes && getNodeTypeDefinition(nodeTypes, node.type);
+  if (!typeDef) return [];
+  const active = getActiveNodeInputDefinitions(typeDef, node);
+  const groups = active.filter(def => isDynamicGroup(def.inputDef[0])).map(def => `${def.qualifiedName}.`);
+  return active.filter(def => def.widgetIndex !== null && !isDynamicGroup(def.inputDef[0])
+    && groups.some(prefix => def.qualifiedName.startsWith(prefix))).map(def => ({
+    name: def.qualifiedName, inputName: def.qualifiedName, type: isComboType(def.inputDef[0]) ? 'COMBO' : String(def.inputDef[0]),
+    options: isComboType(def.inputDef[0]) ? { ...def.inputDef[1], options: getComboOptions(...def.inputDef) } : stockNumberWidgetOptions(def.inputDef[0], def.inputDef[1]),
+    value: def.value, widgetIndex: def.widgetIndex!, isCombo: isComboType(def.inputDef[0]), connected: def.connected, inputIndex: def.inputIndex,
+  }));
+}
+
 function getNodeTypeDefinition(
   nodeTypes: NodeTypes | null,
   nodeType: string
@@ -38,7 +58,32 @@ function getNodeTypeDefinition(
   return nodeTypes[nodeType] || null;
 }
 
-function getStandardLoraOptions(nodeTypes: NodeTypes | null): unknown[] {
+// Python round() ties to even; Math.round ties up.
+function roundHalfToEven(value: number): number {
+  const floor = Math.floor(value);
+  if (value - floor !== 0.5) return Math.round(value);
+  return floor % 2 === 0 ? floor : floor + 1;
+}
+
+/**
+ * The stock WidgetResolutionPreview's math, which mirrors
+ * ResolutionSelector.execute: the W × H the node will output, or null.
+ */
+export function resolutionPreview(ratio: unknown, megapixels: unknown, multiple: unknown): { width: number; height: number } | null {
+  const match = typeof ratio === 'string' ? /^(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)/.exec(ratio) : null;
+  const mp = typeof megapixels === 'number' ? megapixels : NaN;
+  const step = typeof multiple === 'number' && multiple > 0 ? multiple : null;
+  if (!match || !Number.isFinite(mp) || mp <= 0 || step === null) return null;
+  const wRatio = Number(match[1]);
+  const hRatio = Number(match[2]);
+  if (!(wRatio > 0) || !(hRatio > 0)) return null;
+  const scale = Math.sqrt((mp * 1024 * 1024) / (wRatio * hRatio));
+  const width = roundHalfToEven((wRatio * scale) / step) * step;
+  const height = roundHalfToEven((hRatio * scale) / step) * step;
+  return width && height ? { width, height } : null;
+}
+
+export function getStandardLoraOptions(nodeTypes: NodeTypes | null): unknown[] {
   if (!nodeTypes) return [];
   const standardLoraNode = getNodeTypeDefinition(nodeTypes, 'LoraLoader');
   const inputDef = standardLoraNode?.input?.required?.['lora_name'];
@@ -139,7 +184,8 @@ function buildTriggerWordToggleWidgetDefinitions(
 
 function collectWidgetDefinitions(
   nodeTypes: NodeTypes | null,
-  node: WorkflowNode
+  node: WorkflowNode,
+  workflow?: Workflow | null,
 ): WidgetDefinition[] {
   try {
     // Handle PrimitiveNode specially - it's a frontend-only node type
@@ -149,6 +195,9 @@ function collectWidgetDefinitions(
 
       const normalizedType = String(outputType).toUpperCase();
       const value = Array.isArray(node.widgets_values) ? node.widgets_values[0] : undefined;
+      const spec = workflow && nodeTypes && (normalizedType === 'INT' || normalizedType === 'FLOAT')
+        ? primitiveWidgetSpec(workflow, node, nodeTypes)
+        : undefined;
 
       // Determine widget name from the output name or connected target
       const outputName = node.outputs?.[0]?.name || 'value';
@@ -156,7 +205,7 @@ function collectWidgetDefinitions(
       return [{
         name: outputName,
         type: normalizedType,
-        options: undefined,
+        options: spec?.[0] === normalizedType ? stockNumberWidgetOptions(normalizedType, spec[1]) : undefined,
         value,
         widgetIndex: 0,
         isCombo: false,
@@ -320,11 +369,16 @@ function collectWidgetDefinitions(
       if (!input) return; // Defensive check
       const [typeOrOptions, inputOptions] = input;
       if (isAutogrow(typeOrOptions)) return;
+      if (inputOptions?.widgetType === 'COMFY_BRANCH_INPUT_NAMES') { widgetIndex += 1; return; }
       if (isDynamicGroup(typeOrOptions)) {
-        const count = groupRowCount(getWidgetValue(node, qualifiedName, widgetIndex), inputOptions);
         definitions.push({ name, inputName: qualifiedName, type: 'DYNAMIC_GROUP', value: readGroupRows(node, qualifiedName, widgetIndex, inputOptions), widgetIndex, isCombo: false, connected: false, inputIndex: -1,
           options: { ...inputOptions, __connected: node.inputs.filter(i => i.link != null).map(i => i.name) } });
-        widgetIndex += 1 + count * Object.keys(groupFields(inputOptions)).length;
+        widgetIndex = getGroupRowLayouts(node, qualifiedName, widgetIndex, inputOptions).at(-1)?.end ?? widgetIndex + 1;
+        return;
+      }
+      // ResolutionSelector's live W × H, worked out from its siblings below.
+      if (upperTypeName(typeOrOptions) === 'RESOLUTION_PREVIEW') {
+        definitions.push({ name, inputName: qualifiedName, type: 'RESOLUTION_PREVIEW', options: inputOptions, value: null, widgetIndex: -1, isCombo: false, connected: false, inputIndex: -1 });
         return;
       }
       // The camera preview edits these; CameraAngle's view still holds its saved slot.
@@ -357,13 +411,14 @@ function collectWidgetDefinitions(
         typeOrOptions,
         inputOptions,
       );
-      const isCombo = isComboType(typeOrOptions) && !isAutocompleteTextInput;
+      const isBranchSelector = inputOptions?.widgetType === 'COMFY_BRANCH_SELECTOR';
+      const isCombo = (isBranchSelector || isComboType(typeOrOptions)) && !isAutocompleteTextInput;
       const resolvedWidgetIndex = propertyWidgetIndexMap?.[qualifiedName]
         ?? (qualifiedName === name ? propertyWidgetIndexMap?.[name] : undefined)
         ?? widgetIndex;
       const comboOptions: Record<string, unknown> = isCombo
-        ? { ...(inputOptions ?? {}), options: getComboOptions(typeOrOptions, inputOptions) }
-        : { ...(inputOptions ?? {}) };
+        ? { ...(inputOptions ?? {}), options: isBranchSelector ? branchInputNames(node) : getComboOptions(typeOrOptions, inputOptions) }
+        : { ...stockNumberWidgetOptions(normalizedType, inputOptions) };
       // PrimitiveString holds free text (often popped out of a multiline widget
       // like CLIP text) — render it as a multiline textarea, not a one-line box.
       const isPrimitiveStringValue =
@@ -372,7 +427,8 @@ function collectWidgetDefinitions(
         comboOptions.multiline = true;
       }
       if (isWidgetType) {
-        const value = getWidgetValue(node, qualifiedName, resolvedWidgetIndex);
+        // Show the default the prompt falls back to when the slot holds nothing.
+        const value = getWidgetValue(node, qualifiedName, resolvedWidgetIndex) ?? inputOptions?.default;
         definitions.push({
           name,
           inputName: qualifiedName,
@@ -388,7 +444,8 @@ function collectWidgetDefinitions(
 
       if (isWidgetType) {
         widgetIndex = Math.max(widgetIndex + 1, resolvedWidgetIndex + 1);
-        if (hasSeedControlSlot(node, name, normalizedType, inputOptions, resolvedWidgetIndex + 1)) {
+        const controlSlots = valueControlSlotCount(node, name, typeOrOptions, inputOptions, resolvedWidgetIndex + 1);
+        if (controlSlots) {
           // ComfyUI auto-adds a control_after_generate widget after every INT
           // seed input. Some custom nodes (Efficient KSampler family) strip it
           // on the JS side, so widgets_values may be one slot shorter — or
@@ -397,13 +454,13 @@ function collectWidgetDefinitions(
           // strings ('fixed'/'randomize'/etc.), null, and out-of-bounds
           // (slot absent entirely), but NOT for numbers/booleans/objects
           // which would be the value of the next real widget.
-          widgetIndex = Math.max(widgetIndex, resolvedWidgetIndex + 2);
+          widgetIndex = Math.max(widgetIndex, resolvedWidgetIndex + 1 + controlSlots);
         }
         // COMFY_DYNAMICCOMBO_V3: the selected option exposes conditional
         // sub-inputs (e.g. width/height/crop) that appear as additional
         // widgets in widgets_values right after the combo value.
         // Process them recursively so they show up as widget definitions.
-        if (typeSignatureUpper === 'COMFY_DYNAMICCOMBO_V3') {
+        if (typeSignatureUpper === 'COMFY_DYNAMICCOMBO_V3' || hasFormatWidgets(inputOptions)) {
           const lastDef = definitions[definitions.length - 1];
           const subInputs = getDynamicComboSubInputs(
             typeOrOptions,
@@ -426,6 +483,12 @@ function collectWidgetDefinitions(
     for (const name of optionalOrder) {
       const input = typeDef.input.optional?.[name];
       if (input) processInput(name, name, input);
+    }
+
+    for (const preview of definitions.filter((def) => def.type === 'RESOLUTION_PREVIEW')) {
+      const options = preview.options as Record<string, unknown> | undefined;
+      const sibling = (key: string, fallback: string) => definitions.find((def) => def.name === (options?.[key] ?? fallback))?.value;
+      preview.value = resolutionPreview(sibling('ratio_widget', 'aspect_ratio'), sibling('megapixels_widget', 'megapixels'), sibling('multiple_widget', 'multiple'));
     }
 
     if (isLoraManagerNodeType(node.type)) {
@@ -457,9 +520,10 @@ function collectWidgetDefinitions(
 
 export function getWidgetDefinitions(
   nodeTypes: NodeTypes | null,
-  node: WorkflowNode
+  node: WorkflowNode,
+  workflow?: Workflow | null,
 ): Array<{ name: string; inputName?: string; type: string; options?: Record<string, unknown>; value: unknown; widgetIndex: number; connected: boolean; inputIndex: number }> {
-  return collectWidgetDefinitions(nodeTypes, node)
+  return collectWidgetDefinitions(nodeTypes, node, workflow)
     .filter((def) => !def.isCombo)
     .map((def) => ({
       name: def.name,
@@ -497,11 +561,14 @@ export function getInputWidgetDefinitions(
  */
 export const PROXY_INDEX_OFFSET = 10000;
 
+export function getSubgraphDefinitionsMap(workflow: Workflow | null | undefined): Map<string, WorkflowSubgraphDefinition> {
+  return new Map((workflow?.definitions?.subgraphs ?? []).map((definition) => [definition.id, definition]));
+}
+
 /**
- * Fallback widget-ness test for a boundary input whose interior link cannot be
- * followed (no `linkIds`, a dangling link id, or an inner node whose serialized
- * `inputs[]` is itself truncated). Mirrors the widget/socket split ComfyUI
- * applies to node schema types.
+ * Fallback widget-ness test for a boundary input whose interior link lands on
+ * an inner node whose serialized `inputs[]` is truncated. Mirrors the
+ * widget/socket split ComfyUI applies to node schema types.
  */
 function boundaryTypeLooksLikeWidget(type: unknown): boolean {
   const typeName = String(type ?? '');
@@ -518,34 +585,61 @@ function boundaryTypeLooksLikeWidget(type: unknown): boolean {
  * test: `COMFY_DYNAMICCOMBO_V3` boundary inputs are widgets, and a `STRING`
  * boundary feeding a `forceInput` socket is not.
  *
+ * With nodeTypes, resolve the live widget by name: a missing node or a renamed
+ * widget has no widgetId and consumes no value (SubgraphNode.ts:475-485,
+ * 580-617; LGraphNode.ts:4355-4357 in the shipped frontend source maps).
  * Link resolution wins when it is conclusive; the type test is only a fallback
  * for boundary inputs whose link cannot be followed.
  */
 function boundaryInputHasWidget(
   subgraph: WorkflowSubgraphDefinition,
   boundaryInputIndex: number,
+  nodeTypes?: NodeTypes | null,
+  subgraphMap?: Map<string, WorkflowSubgraphDefinition>,
+  seen = new Set<string>(),
 ): boolean {
   const input = subgraph.inputs?.[boundaryInputIndex];
   if (!input) return false;
 
   let resolvedAnyLink = false;
-  for (const linkId of input.linkIds ?? []) {
-    const link = (subgraph.links ?? []).find((candidate) => candidate.id === linkId);
-    if (!link) continue;
+  let unreadableTarget = false;
+  // The link table, which repairSubgraphLinkIds rebuilds `linkIds` from.
+  for (const link of subgraph.links ?? []) {
+    if (link.origin_id !== -10 || link.origin_slot !== boundaryInputIndex) continue;
     const innerNode = (subgraph.nodes ?? []).find((node) => node.id === link.target_id);
     const targetInput = innerNode?.inputs?.[link.target_slot];
-    if (!targetInput) continue;
+    if (!targetInput) {
+      unreadableTarget = true;
+      continue;
+    }
     // Stock iterates every link and takes the first that yields a widget.
     // It asks the node for the widget (getWidgetFromSlot), and a reroute has
     // none even when its input copied a `widget` marker from where it leads,
     // so a boundary feeding a reroute promotes nothing.
-    if (targetInput.widget != null && innerNode?.type !== 'Reroute' && innerNode?.type !== 'Reroute (rgthree)') return true;
+    if (innerNode && innerNode.type !== 'Reroute' && innerNode.type !== 'Reroute (rgthree)') {
+      if (!nodeTypes && targetInput.widget != null) return true;
+      const nested = subgraphMap?.get(innerNode.type);
+      if (nested && !seen.has(nested.id)) {
+        const slot = nested.inputs?.findIndex((entry) => entry.name === targetInput.name) ?? -1;
+        if (boundaryInputHasWidget(nested, slot, nodeTypes, subgraphMap, new Set([...seen, nested.id]))) return true;
+      } else if (nodeTypes?.[innerNode.type] && targetInput.widget) {
+        const name = targetInput.widget.name;
+        if ([...collectWidgetDefinitions(nodeTypes, innerNode), ...getDynamicGroupFieldDefinitions(nodeTypes, innerNode)].some((widget) => (widget.inputName ?? widget.name) === name)) return true;
+      } else if (targetInput.widget != null && !isUninstalledNodeType(innerNode, nodeTypes)) {
+        // A frontend-only node has no object_info entry but keeps its widgets.
+        return true;
+      }
+    }
     resolvedAnyLink = true;
   }
 
   // A link resolved to a real socket input: definitively not a widget.
   if (resolvedAnyLink) return false;
-  return boundaryTypeLooksLikeWidget(input.type);
+  // Stock only promotes through a link it can follow, so a boundary input
+  // with no interior link holds no widget slot. The type test
+  // stands in only when a link lands on an inner node whose serialized inputs
+  // are too short to show the target; the live node still has it.
+  return unreadableTarget && boundaryTypeLooksLikeWidget(input.type);
 }
 
 /**
@@ -559,15 +653,17 @@ function boundaryInputHasWidget(
 export function getSubgraphBoundaryWidgetIndexForSlot(
   subgraph: WorkflowSubgraphDefinition | undefined,
   boundaryInputIndex: number,
+  nodeTypes?: NodeTypes | null,
+  subgraphMap?: Map<string, WorkflowSubgraphDefinition>,
 ): number | null {
   if (!subgraph) return null;
   const inputs = subgraph.inputs ?? [];
   if (boundaryInputIndex < 0 || boundaryInputIndex >= inputs.length) return null;
-  if (!boundaryInputHasWidget(subgraph, boundaryInputIndex)) return null;
+  if (!boundaryInputHasWidget(subgraph, boundaryInputIndex, nodeTypes, subgraphMap)) return null;
 
   let widgetIndex = 0;
   for (let index = 0; index < boundaryInputIndex; index += 1) {
-    if (boundaryInputHasWidget(subgraph, index)) widgetIndex += 1;
+    if (boundaryInputHasWidget(subgraph, index, nodeTypes, subgraphMap)) widgetIndex += 1;
   }
   return widgetIndex;
 }
@@ -578,11 +674,13 @@ export function getSubgraphBoundaryWidgetIndexForSlot(
  */
 export function getSubgraphBoundaryWidgetSlots(
   subgraph: WorkflowSubgraphDefinition | undefined,
+  nodeTypes?: NodeTypes | null,
+  subgraphMap?: Map<string, WorkflowSubgraphDefinition>,
 ): Array<{ boundarySlot: number; widgetIndex: number }> {
   const slots: Array<{ boundarySlot: number; widgetIndex: number }> = [];
   if (!subgraph) return slots;
   (subgraph.inputs ?? []).forEach((_input, boundarySlot) => {
-    if (!boundaryInputHasWidget(subgraph, boundarySlot)) return;
+    if (!boundaryInputHasWidget(subgraph, boundarySlot, nodeTypes, subgraphMap)) return;
     slots.push({ boundarySlot, widgetIndex: slots.length });
   });
   return slots;
@@ -611,8 +709,10 @@ export function getPlaceholderValueIndexForBoundarySlot(
   placeholderNode: WorkflowNode | undefined,
   subgraph: WorkflowSubgraphDefinition | undefined,
   boundarySlot: number,
+  nodeTypes?: NodeTypes | null,
+  subgraphMap?: Map<string, WorkflowSubgraphDefinition>,
 ): number | null {
-  const boundaryWidgetIndex = getSubgraphBoundaryWidgetIndexForSlot(subgraph, boundarySlot);
+  const boundaryWidgetIndex = getSubgraphBoundaryWidgetIndexForSlot(subgraph, boundarySlot, nodeTypes, subgraphMap);
   if (boundaryWidgetIndex === null) return null;
 
   const name = (subgraph?.inputs ?? [])[boundarySlot]?.name;
@@ -641,6 +741,8 @@ function findProxyWidgetIndex(
 function getSubgraphBoundaryWidgetIndexForInput(
   subgraph: WorkflowSubgraphDefinition | undefined,
   input: WorkflowInput,
+  nodeTypes?: NodeTypes | null,
+  subgraphMap?: Map<string, WorkflowSubgraphDefinition>,
 ): number | null {
   if (!subgraph) return null;
   const boundaryInputIndex = (subgraph.inputs ?? []).findIndex(
@@ -648,7 +750,7 @@ function getSubgraphBoundaryWidgetIndexForInput(
   );
   return boundaryInputIndex === -1
     ? null
-    : getSubgraphBoundaryWidgetIndexForSlot(subgraph, boundaryInputIndex);
+    : getSubgraphBoundaryWidgetIndexForSlot(subgraph, boundaryInputIndex, nodeTypes, subgraphMap);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -751,6 +853,7 @@ function resolveBoundaryInputSource(
   boundarySlot: number,
   hint: InstanceHint,
   hops: number,
+  nodeTypes: NodeTypes | null,
 ): { route: LinkedWidgetRoute; value: unknown } | null {
   if (hops >= MAX_BOUNDARY_HOPS) return null;
   const instances = collectSubgraphInstances(canonical, subgraphId);
@@ -762,18 +865,18 @@ function resolveBoundaryInputSource(
   const outerInput = chosen.node.inputs?.[boundarySlot];
   if (!outerInput) return null;
   if (outerInput.link != null) {
-    return resolveLinkedWidgetRoute(chosen.node, outerInput, canonical, hint, hops + 1);
+    return resolveLinkedWidgetRoute(chosen.node, outerInput, canonical, hint, hops + 1, nodeTypes);
   }
 
   // Nothing feeds it out there either, so the value is the one typed onto the
   // placeholder itself.
-  const outerDef = canonical.definitions?.subgraphs?.find((sg) => sg.id === chosen.node.type);
+  const outerDef = findSubgraph(canonical, chosen.node.type);
   const outerSlot = (outerDef?.inputs ?? []).findIndex((slot) => slot.name === outerInput.name);
   const widgetIndex =
     (outerSlot === -1
       ? null
-      : getPlaceholderValueIndexForBoundarySlot(chosen.node, outerDef, outerSlot))
-    ?? getSubgraphBoundaryWidgetIndexForInput(outerDef, outerInput);
+      : getPlaceholderValueIndexForBoundarySlot(chosen.node, outerDef, outerSlot, nodeTypes, getSubgraphDefinitionsMap(canonical)))
+    ?? getSubgraphBoundaryWidgetIndexForInput(outerDef, outerInput, nodeTypes, getSubgraphDefinitionsMap(canonical));
   if (widgetIndex == null) return null;
   const value = resolvePlaceholderInlineWidgetValue(chosen.node, outerInput, widgetIndex);
   if (value === undefined) return null;
@@ -795,6 +898,7 @@ function resolveLinkedWidgetRoute(
   canonical: Workflow,
   hint?: InstanceHint,
   hops = 0,
+  nodeTypes: NodeTypes | null = null,
 ): { route: LinkedWidgetRoute; value: unknown } | null {
   if (input.link == null) return null;
   const parentScope = resolvePlaceholderParentScope(placeholderNode, canonical);
@@ -811,6 +915,7 @@ function resolveLinkedWidgetRoute(
       originSlot,
       hint,
       hops,
+      nodeTypes,
     );
   }
   if (originNodeId < 0) return null;
@@ -886,7 +991,8 @@ function findInnerWidgetTypeEntry(
     const typeDef = nodeTypes[resolved.innerNode.type];
     const entry =
       typeDef?.input?.required?.[resolved.widgetName] ??
-      typeDef?.input?.optional?.[resolved.widgetName];
+      typeDef?.input?.optional?.[resolved.widgetName]
+      ?? (typeDef && getActiveNodeInputDefinitions(typeDef, resolved.innerNode).find(def => def.qualifiedName === resolved.widgetName)?.inputDef);
     if (entry) return entry;
   }
 
@@ -936,20 +1042,20 @@ function resolveInnerBoundaryValue(
 ): unknown {
   if (visited.has(placeholder.type)) return undefined;
   visited.add(placeholder.type);
-  const definition = canonical.definitions?.subgraphs?.find((entry) => entry.id === placeholder.type);
+  const definition = findSubgraph(canonical, placeholder.type);
   const target = resolveInnerWidgetForBoundaryName(definition, boundaryName);
   if (!target) return undefined;
   const { innerNode, widgetName } = target;
-  const nested = canonical.definitions?.subgraphs?.find((entry) => entry.id === innerNode.type);
+  const nested = findSubgraph(canonical, innerNode.type);
   if (nested) {
     const input = innerNode.inputs.find((entry) => entry.widget?.name === widgetName);
     if (!input) return undefined;
     const slot = nested.inputs?.findIndex((entry) => entry.name === input.name) ?? -1;
-    const index = getPlaceholderValueIndexForBoundarySlot(innerNode, nested, slot);
+    const index = getPlaceholderValueIndexForBoundarySlot(innerNode, nested, slot, nodeTypes, getSubgraphDefinitionsMap(canonical));
     const ownValue = index == null ? undefined : resolvePlaceholderInlineWidgetValue(innerNode, input, index);
     return ownValue ?? resolveInnerBoundaryValue(innerNode, input.name, canonical, nodeTypes, visited);
   }
-  return [...getWidgetDefinitions(nodeTypes, innerNode), ...getInputWidgetDefinitions(nodeTypes, innerNode)]
+  return [...getWidgetDefinitions(nodeTypes, innerNode), ...getInputWidgetDefinitions(nodeTypes, innerNode), ...getDynamicGroupFieldDefinitions(nodeTypes, innerNode)]
     .find((widget) => (widget.inputName ?? widget.name) === widgetName)?.value;
 }
 
@@ -962,7 +1068,7 @@ function resolveAllSubgraphPlaceholderWidgetDefs(
   const promotedInputs = (placeholderNode.inputs ?? []).filter((inp) => inp.widget != null);
   if (promotedInputs.length === 0) return { widgets: [], inputWidgets: [] };
 
-  const sg = canonical.definitions?.subgraphs?.find((s) => s.id === placeholderNode.type);
+  const sg = findSubgraph(canonical, placeholderNode.type);
   const instanceNumber = getInstanceNumber(placeholderNode);
 
   const widgets: ReturnType<typeof getWidgetDefinitions> = [];
@@ -970,7 +1076,9 @@ function resolveAllSubgraphPlaceholderWidgetDefs(
 
   promotedInputs.forEach((inp, promotedIndex) => {
     const typeName = String(inp.type);
-    const isCombo = isV3ComboType(typeName);
+    const branchSelector = findInnerWidgetTypeEntry(sg, inp.name, nodeTypes)?.[1]?.widgetType === 'COMFY_BRANCH_SELECTOR';
+    const innerBranch = branchSelector ? resolveInnerWidgetForBoundaryName(sg, inp.name)?.innerNode : undefined;
+    const isCombo = isV3ComboType(typeName) || Boolean(branchSelector);
     const widgetName = inp.widget!.name;
     // `label` is the template author's explicit display override (e.g.
     // "audio_vae" for a second vae_name_1 input, "duration" for value_1) --
@@ -993,7 +1101,7 @@ function resolveAllSubgraphPlaceholderWidgetDefs(
     const rawName =
       instanceLabel || defSlot?.label || inp.label || inp.localized_name || inp.name;
     const name = interpolateInstanceLabel(rawName ?? '', instanceNumber) || inp.name;
-    const linkedSource = resolveLinkedWidgetRoute(placeholderNode, inp, canonical, instances);
+    const linkedSource = resolveLinkedWidgetRoute(placeholderNode, inp, canonical, instances, 0, nodeTypes);
     // `name` above is the display label -- an instance override, the boundary
     // slot's label, `{n}`-interpolated. `inputName` is the canonical schema
     // name of the widget the boundary actually drives, which is what a caller
@@ -1007,9 +1115,10 @@ function resolveAllSubgraphPlaceholderWidgetDefs(
     const boundarySlot = (sg?.inputs ?? []).findIndex((b) => b.name === inp.name);
     const widgetIndex = (boundarySlot === -1
       ? null
-      : getPlaceholderValueIndexForBoundarySlot(placeholderNode, sg, boundarySlot))
-      ?? getSubgraphBoundaryWidgetIndexForInput(sg, inp)
-      ?? promotedIndex;
+      : getPlaceholderValueIndexForBoundarySlot(placeholderNode, sg, boundarySlot, nodeTypes, getSubgraphDefinitionsMap(canonical)))
+      ?? getSubgraphBoundaryWidgetIndexForInput(sg, inp, nodeTypes, getSubgraphDefinitionsMap(canonical))
+      ?? (sg?.inputs && boundarySlot !== -1 && nodeTypes ? null : promotedIndex);
+    if (widgetIndex === null) return;
     const inlineValue = resolvePlaceholderInlineWidgetValue(placeholderNode, inp, widgetIndex);
     // No entry on the placeholder (templates ship widgets_values: []) means the
     // inner widget's value is the one that runs -- show it rather than an empty
@@ -1028,7 +1137,7 @@ function resolveAllSubgraphPlaceholderWidgetDefs(
     if (isCombo) {
       let options: Record<string, unknown> | unknown[] = [];
       const entry = findInnerWidgetTypeEntry(sg, inp.name, nodeTypes);
-      options = getComboEntryOptions(entry) ?? options;
+      options = branchSelector && innerBranch ? { options: branchInputNames(innerBranch), widgetType: 'COMFY_BRANCH_SELECTOR' } : getComboEntryOptions(entry) ?? options;
       // The promoted widget is shown under its display label (e.g. "Checkpoint"),
       // but the rich model picker is detected from the ComfyUI input name. Carry
       // the kind detected from the inner widget name (e.g. ckpt_name) so the
@@ -1053,7 +1162,7 @@ function resolveAllSubgraphPlaceholderWidgetDefs(
       let options: Record<string, unknown> | undefined = undefined;
       const entry = findInnerWidgetTypeEntry(sg, inp.name, nodeTypes);
       if (entry && !isComboType(entry[0])) {
-        options = entry[1] as Record<string, unknown> | undefined;
+        options = stockNumberWidgetOptions(entry[0], entry[1] as Record<string, unknown> | undefined);
       }
       widgets.push({
         name,
@@ -1083,21 +1192,21 @@ export function getPlaceholderWidgetIndexForInput(
   placeholderNode: WorkflowNode,
   inputIndex: number,
   canonical?: Workflow,
+  nodeTypes: NodeTypes | null = null,
 ): number | null {
   const inputs = placeholderNode.inputs ?? [];
   const input = inputs[inputIndex];
   if (!input || input.widget == null) return null;
 
-  const subgraph = canonical?.definitions?.subgraphs?.find(
-    (candidate) => candidate.id === placeholderNode.type,
-  );
+  const subgraph = findSubgraph(canonical, placeholderNode.type);
   const boundarySlot = (subgraph?.inputs ?? []).findIndex((b) => b.name === input.name);
   const valueIndex = boundarySlot === -1
     ? null
-    : getPlaceholderValueIndexForBoundarySlot(placeholderNode, subgraph, boundarySlot);
+    : getPlaceholderValueIndexForBoundarySlot(placeholderNode, subgraph, boundarySlot, nodeTypes, getSubgraphDefinitionsMap(canonical));
   if (valueIndex !== null) return valueIndex;
-  const boundaryWidgetIndex = getSubgraphBoundaryWidgetIndexForInput(subgraph, input);
+  const boundaryWidgetIndex = getSubgraphBoundaryWidgetIndexForInput(subgraph, input, nodeTypes, getSubgraphDefinitionsMap(canonical));
   if (boundaryWidgetIndex !== null) return boundaryWidgetIndex;
+  if (subgraph?.inputs && boundarySlot !== -1 && nodeTypes) return null;
 
   let widgetIndex = 0;
   for (let i = 0; i < inputIndex; i += 1) {
@@ -1172,7 +1281,7 @@ export function resolveAllSubgraphProxyWidgetDefs(
   const proxyWidgets = (placeholderNode.properties as Record<string, unknown>)?.proxyWidgets;
   if (!Array.isArray(proxyWidgets) || proxyWidgets.length === 0) return { widgets: [], inputWidgets: [] };
 
-  const sg = canonical.definitions?.subgraphs?.find((s) => s.id === placeholderNode.type);
+  const sg = findSubgraph(canonical, placeholderNode.type);
   if (!sg) return { widgets: [], inputWidgets: [] };
   const instanceNumber = getInstanceNumber(placeholderNode);
   const proxyLabels = getMobileDefMeta(sg).proxyLabels ?? {};
@@ -1336,10 +1445,10 @@ export function resolveAllSubgraphBoundaryWidgetDefs(
   canonical: Workflow,
   nodeTypes: NodeTypes | null
 ): { widgets: ReturnType<typeof getWidgetDefinitions>; inputWidgets: ReturnType<typeof getInputWidgetDefinitions> } {
-  const sg = canonical.definitions?.subgraphs?.find((s) => s.id === placeholderNode.type);
+  const sg = findSubgraph(canonical, placeholderNode.type);
   if (!sg) return { widgets: [], inputWidgets: [] };
 
-  const boundaryWidgetSlots = getSubgraphBoundaryWidgetSlots(sg);
+  const boundaryWidgetSlots = getSubgraphBoundaryWidgetSlots(sg, nodeTypes, getSubgraphDefinitionsMap(canonical));
   if (boundaryWidgetSlots.length === 0) return { widgets: [], inputWidgets: [] };
 
   // Names already resolved via slot promotion — skip those to avoid duplicates.
@@ -1360,7 +1469,9 @@ export function resolveAllSubgraphBoundaryWidgetDefs(
     if (!boundaryInput || !boundaryName || alreadyCovered.has(boundaryName)) return;
 
     const typeName = String(boundaryInput.type);
-    const isCombo = isV3ComboType(typeName);
+    const branchSelector = findInnerWidgetTypeEntry(sg, boundaryName, nodeTypes)?.[1]?.widgetType === 'COMFY_BRANCH_SELECTOR';
+    const innerBranch = branchSelector ? resolveInnerWidgetForBoundaryName(sg, boundaryName)?.innerNode : undefined;
+    const isCombo = isV3ComboType(typeName) || Boolean(branchSelector);
     const name =
       interpolateInstanceLabel(
         boundaryInput.label || boundaryInput.localized_name || boundaryName,
@@ -1373,7 +1484,7 @@ export function resolveAllSubgraphBoundaryWidgetDefs(
     if (isCombo) {
       let options: Record<string, unknown> | unknown[] = [];
       const entry = findInnerWidgetTypeEntry(sg, boundaryName, nodeTypes);
-      options = getComboEntryOptions(entry) ?? options;
+      options = branchSelector && innerBranch ? { options: branchInputNames(innerBranch), widgetType: 'COMFY_BRANCH_SELECTOR' } : getComboEntryOptions(entry) ?? options;
       const modelKind = modelWidgetKind(boundaryName);
       inputWidgets.push({
         name,
@@ -1390,7 +1501,7 @@ export function resolveAllSubgraphBoundaryWidgetDefs(
       let options: Record<string, unknown> | undefined;
       const entry = findInnerWidgetTypeEntry(sg, boundaryName, nodeTypes);
       if (entry && !isComboType(entry[0])) {
-        options = entry[1] as Record<string, unknown> | undefined;
+        options = stockNumberWidgetOptions(entry[0], entry[1] as Record<string, unknown> | undefined);
       }
       widgets.push({
         name,

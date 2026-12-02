@@ -1,10 +1,12 @@
 import { create } from 'zustand';
-import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
+import type { NodeTypes, Workflow } from '@/api/types';
 import type { MobileLayout } from '@/utils/mobileLayout';
 import type { HierarchicalKey } from '@/utils/workflowHierarchy';
 import { useWorkflowStore } from '@/hooks/useWorkflow';
 import { useGenerationSettingsStore } from '@/hooks/useGenerationSettings';
-import { diffWorkflowChange, type WorkflowChangeTarget } from '@/utils/workflowUndoDiff';
+import { diffWorkflowChange, type WorkflowChangeDiff, type WorkflowChangeTarget } from '@/utils/workflowUndoDiff';
+import { preserveCurrentSeeds, seedWidgetKey } from '@/utils/undoSeeds';
+import { inRunRecord, inSeedBump } from '@/utils/seedBump';
 import { reconcileScopeStack } from '@/utils/subgraphInstanceNavigation';
 import type { WorkflowJumpTarget } from '@/utils/workflowJumpTargets';
 import {
@@ -28,12 +30,15 @@ import {
   isUndoTransactionRecorded,
   markUndoTransactionRecorded,
 } from '@/utils/undoTransaction';
+import { scopeGroups, scopeNodes } from '@/utils/canonicalWorkflowOps';
+import { collectAllWorkflowNodes } from '@/utils/workflowNodes';
 
 // Snapshot-based undo/redo. Each step is a clone of the prior canonical state —
 // restored atomically, so we never reason about per-action inverses. Captured
-// through a single store subscription (can't miss an edit), seed-only changes
-// excluded, rapid widget edits coalesced, separate history per workflow tab,
-// and persisted (see utils/undoHistoryStorage) so a refresh keeps it.
+// through a single store subscription (can't miss an edit), seed bumps
+// excluded (and kept as they are by a restore, see utils/undoSeeds), rapid
+// widget edits coalesced, separate history per workflow tab, and persisted (see
+// utils/undoHistoryStorage) so a refresh keeps it.
 
 const MAX_STEPS = 10;
 const undoStepLimit = () => useGenerationSettingsStore.getState().lowResourceMode ? 3 : MAX_STEPS;
@@ -52,6 +57,11 @@ interface UndoSnapshot {
   // What the edit touched, for the scroll-and-flash after a restore.
   changedTargets: WorkflowChangeTarget[];
   actionLabel?: string;
+  /**
+   * The seeds this step's edit set by hand (`seedWidgetKey`). A restore takes
+   * these from the snapshot; every other seed stays as it is on screen.
+   */
+  manualSeeds?: string[];
 }
 
 /** The subtitle line of the toast: which item the step moved, and how many more. */
@@ -121,6 +131,7 @@ function cloneCanonical(
   changedNodeIds: number[],
   changedTargets: WorkflowChangeTarget[],
   actionLabel?: string,
+  manualSeeds?: string[],
 ): UndoSnapshot {
   return {
     id: nextSnapshotId(),
@@ -131,6 +142,7 @@ function cloneCanonical(
     changedNodeIds,
     changedTargets,
     actionLabel,
+    ...(manualSeeds?.length ? { manualSeeds } : {}),
   };
 }
 
@@ -174,6 +186,68 @@ function describeWorkflowChange(
   return structural ? 'Edit workflow' : 'Edit node';
 }
 
+/** The workflow a restore puts back: the snapshot's, with the seeds on screen. */
+function restoreSnapshotWorkflow(snapshot: UndoSnapshot, current: Workflow, nodeTypes: NodeTypes | null): Workflow {
+  const restored = structuredClone(snapshot.workflow);
+  return preserveCurrentSeeds(restored, current, nodeTypes, new Set(snapshot.manualSeeds ?? []));
+}
+
+/**
+ * The diff as an undo step sees it: a seed set outside a seed bump is the user's
+ * edit, so it counts — and is reported as the widget row it changed.
+ */
+function withManualSeeds(diff: WorkflowChangeDiff): { diff: WorkflowChangeDiff; manualSeeds: string[] } {
+  if (diff.seedChanges.length === 0 || inSeedBump()) return { diff, manualSeeds: [] };
+  const manualSeeds = diff.seedChanges.map((seed) => seedWidgetKey(seed.subgraphId, seed.nodeId, seed.widget));
+  const changedNodeIds = [...diff.changedNodeIds];
+  const changedTargets = [...diff.changedTargets];
+  for (const seed of diff.seedChanges) {
+    const existing = changedTargets.findIndex((target) => target.kind === 'node'
+      && target.subgraphId === seed.subgraphId && target.nodeId === seed.nodeId);
+    if (existing >= 0) {
+      // The node already changed in another row too: no single row to point at.
+      const target = changedTargets[existing];
+      if (target.kind === 'node' && target.widgetIndex !== undefined && target.widgetIndex !== seed.widgetIndex) {
+        changedTargets[existing] = { ...target, widgetIndex: undefined };
+      }
+      continue;
+    }
+    if (!changedNodeIds.includes(seed.nodeId)) changedNodeIds.push(seed.nodeId);
+    const sameNode = diff.seedChanges.filter((other) => other.subgraphId === seed.subgraphId && other.nodeId === seed.nodeId);
+    changedTargets.push({
+      kind: 'node',
+      subgraphId: seed.subgraphId,
+      nodeId: seed.nodeId,
+      change: 'edited',
+      widgetIndex: sameNode.length === 1 ? seed.widgetIndex : undefined,
+    });
+  }
+  return { diff: { ...diff, meaningful: true, changedNodeIds, changedTargets }, manualSeeds };
+}
+
+function mergeSeeds(existing: string[] | undefined, incoming: string[]): string[] | undefined {
+  const merged = Array.from(new Set([...(existing ?? []), ...incoming]));
+  return merged.length === (existing?.length ?? 0) ? existing : merged;
+}
+
+/**
+ * The last step of a tab's undo stack, widened to seeds a later change in the
+ * same step set by hand. Re-identified so the persisted body (written once per
+ * id) is rewritten with them.
+ */
+function extendLastStepSeeds(sessionId: string, manualSeeds: string[]): void {
+  if (manualSeeds.length === 0) return;
+  useWorkflowUndoStore.setState((s) => {
+    const history = s.histories[sessionId];
+    if (!history || history.undo.length === 0) return s;
+    const last = history.undo[history.undo.length - 1];
+    const merged = mergeSeeds(last.manualSeeds, manualSeeds);
+    if (merged === last.manualSeeds) return s;
+    const undo = [...history.undo.slice(0, -1), { ...last, id: nextSnapshotId(), manualSeeds: merged }];
+    return { histories: { ...s.histories, [sessionId]: { ...history, undo } } };
+  });
+}
+
 // Pull the canonical fields out of the live store state (or null when no workflow).
 function canonicalFromState(state: ReturnType<typeof useWorkflowStore.getState>): CanonicalState | null {
   if (!state.workflow) return null;
@@ -187,12 +261,6 @@ function canonicalFromState(state: ReturnType<typeof useWorkflowStore.getState>)
 
 // ─── Revealing what changed ──────────────────────────────────────────────────
 
-function nodesInScope(workflow: Workflow, subgraphId: string | null): WorkflowNode[] {
-  if (subgraphId === null) return workflow.nodes ?? [];
-  const definition = workflow.definitions?.subgraphs?.find((sg) => sg.id === subgraphId);
-  return definition?.nodes ?? [];
-}
-
 function isSubgraphType(workflow: Workflow, type: string | undefined): boolean {
   if (!type) return false;
   return (workflow.definitions?.subgraphs ?? []).some((sg) => sg.id === type);
@@ -205,11 +273,6 @@ interface ResolvedChange {
   name: string;
   id: number;
   widgetLabel?: string;
-}
-
-function groupsInScope(workflow: Workflow, subgraphId: string | null) {
-  if (subgraphId === null) return workflow.groups ?? [];
-  return workflow.definitions?.subgraphs?.find((sg) => sg.id === subgraphId)?.groups ?? [];
 }
 
 /**
@@ -228,7 +291,7 @@ function resolveChangeIn(
   target: WorkflowChangeTarget,
 ): ResolvedChange | null {
   if (target.kind === 'node') {
-    const node = nodesInScope(workflow, target.subgraphId).find((n) => n.id === target.nodeId);
+    const node = scopeNodes(workflow, target.subgraphId).find((n) => n.id === target.nodeId);
     if (!node) return null;
     const name = resolveNodeDisplayName(workflow, nodeTypes, node);
     if (!node.itemKey) return { jump: null, name, id: node.id };
@@ -267,7 +330,7 @@ function resolveChangeIn(
   }
 
   if (target.kind === 'group') {
-    const group = groupsInScope(workflow, target.subgraphId).find((g) => g.id === target.groupId);
+    const group = scopeGroups(workflow, target.subgraphId).find((g) => g.id === target.groupId);
     if (!group) return null;
     const name = resolveGroupDisplayName(group);
     const suffix = `group:${target.groupId}`;
@@ -286,19 +349,15 @@ function resolveChangeIn(
   // leaving the scope the user is standing in, so only the name is given.
   const currentFrame = useWorkflowStore.getState().scopeStack.at(-1);
   const inside = currentFrame?.type === 'subgraph' && currentFrame.id === target.subgraphId;
-  for (const scopeId of [null, ...(workflow.definitions?.subgraphs ?? []).map((sg) => sg.id)]) {
-    const placeholder = nodesInScope(workflow, scopeId).find((n) => n.type === target.subgraphId);
-    if (!placeholder) continue;
-    const name = resolveNodeDisplayName(workflow, nodeTypes, placeholder);
-    return {
-      jump: inside || !placeholder.itemKey
-        ? null
-        : { kind: 'subgraph', itemKey: placeholder.itemKey },
-      name,
-      id: placeholder.id,
-    };
-  }
-  return null;
+  const placeholder = collectAllWorkflowNodes(workflow).find((n) => n.type === target.subgraphId);
+  if (!placeholder) return null;
+  return {
+    jump: inside || !placeholder.itemKey
+      ? null
+      : { kind: 'subgraph', itemKey: placeholder.itemKey },
+    name: resolveNodeDisplayName(workflow, nodeTypes, placeholder),
+    id: placeholder.id,
+  };
 }
 
 /**
@@ -324,7 +383,7 @@ function resolveProxyExposureInScope(
   if (target.kind !== 'node' || target.widgetName === undefined) return null;
   const targetScope = target.subgraphId ?? null;
   if (targetScope === null || targetScope === currentScopeId) return null;
-  for (const placeholder of nodesInScope(workflow, currentScopeId)) {
+  for (const placeholder of scopeNodes(workflow, currentScopeId)) {
     if (placeholder.type !== targetScope || !placeholder.itemKey) continue;
     const proxyWidgets = (placeholder.properties as Record<string, unknown> | undefined)
       ?.proxyWidgets;
@@ -336,7 +395,7 @@ function resolveProxyExposureInScope(
         && entry[1] === target.widgetName,
     );
     if (proxyIndex < 0) continue;
-    const inner = nodesInScope(workflow, targetScope).find((n) => n.id === target.nodeId);
+    const inner = scopeNodes(workflow, targetScope).find((n) => n.id === target.nodeId);
     if (!inner) continue;
     const widgetRow = target.widgetIndex === undefined
       ? null
@@ -496,10 +555,11 @@ export const useWorkflowUndoStore = create<WorkflowUndoState>((set, get) => ({
       target.changedNodeIds,
       target.changedTargets,
       actionLabel,
+      target.manualSeeds,
     );
 
     applyingUndoRedo = true;
-    const restoredWorkflow = structuredClone(target.workflow);
+    const restoredWorkflow = restoreSnapshotWorkflow(target, current.workflow, wf.nodeTypes);
     useWorkflowStore.setState({
       workflow: restoredWorkflow,
       mobileLayout: structuredClone(target.mobileLayout),
@@ -546,10 +606,11 @@ export const useWorkflowUndoStore = create<WorkflowUndoState>((set, get) => ({
       target.changedNodeIds,
       target.changedTargets,
       actionLabel,
+      target.manualSeeds,
     );
 
     applyingUndoRedo = true;
-    const restoredWorkflow = structuredClone(target.workflow);
+    const restoredWorkflow = restoreSnapshotWorkflow(target, current.workflow, wf.nodeTypes);
     useWorkflowStore.setState({
       workflow: restoredWorkflow,
       mobileLayout: structuredClone(target.mobileLayout),
@@ -795,6 +856,8 @@ useWorkflowStore.subscribe((state, prev) => {
   if (!sessionId || !state.workflow || !prev.workflow) return;
   // A tab switch swaps in another tab's workflow — not an edit.
   if (sessionId !== prev.activeSessionId) return;
+  // A run's record (the seed it used, in a node's history list) — not an edit.
+  if (inRunRecord()) return;
   // A fresh load/reload/revert into this tab resets its history.
   if (state.workflowLoadedAt !== prev.workflowLoadedAt) {
     useWorkflowUndoStore.setState((s) => {
@@ -807,8 +870,8 @@ useWorkflowStore.subscribe((state, prev) => {
     return;
   }
 
-  const diff = diffWorkflowChange(prev.workflow, state.workflow, state.nodeTypes);
-  if (!diff.meaningful) return; // seed-only or no real change
+  const { diff, manualSeeds } = withManualSeeds(diffWorkflowChange(prev.workflow, state.workflow, state.nodeTypes));
+  if (!diff.meaningful) return; // a seed bump, or no real change
 
   // A composite action (e.g. pop-out: materialize slot + add node + set value
   // + connect) runs inside an undo transaction: the first meaningful change
@@ -821,8 +884,10 @@ useWorkflowStore.subscribe((state, prev) => {
       if (!history || history.undo.length === 0) return s;
       const last = history.undo[history.undo.length - 1];
       const merged = Array.from(new Set([...last.changedNodeIds, ...diff.changedNodeIds]));
+      const seeds = mergeSeeds(last.manualSeeds, manualSeeds);
       const undo = [...history.undo.slice(0, -1), {
         ...last,
+        ...(seeds !== last.manualSeeds ? { id: nextSnapshotId(), manualSeeds: seeds } : {}),
         changedNodeIds: merged,
         changedTargets: mergeTargets(
           last.changedTargets,
@@ -838,15 +903,23 @@ useWorkflowStore.subscribe((state, prev) => {
 
   const now = Date.now();
   const singleNode = diff.changedNodeIds.length === 1 ? diff.changedNodeIds[0] : null;
+  // A run's control advance is its own step, as stock captures it on promptQueued:
+  // it neither joins the edit before it nor takes in the one after it.
+  const automatic = inSeedBump();
   const coalesce =
     !diff.structural &&
+    !automatic &&
     singleNode != null &&
     lastRecord.sessionId === sessionId &&
     lastRecord.nodeId === singleNode &&
     !lastRecord.structural &&
     now - lastRecord.time < COALESCE_MS;
-  lastRecord = { sessionId, time: now, structural: diff.structural, nodeId: singleNode };
-  if (coalesce) return; // extend the current step (its snapshot already brackets the burst start)
+  lastRecord = { sessionId, time: now, structural: diff.structural || automatic, nodeId: singleNode };
+  if (coalesce) {
+    // Extend the current step: its snapshot already brackets the burst start.
+    extendLastStepSeeds(sessionId, manualSeeds);
+    return;
+  }
 
   const prevCanonical = canonicalFromState(prev);
   if (!prevCanonical) return;
@@ -860,6 +933,7 @@ useWorkflowStore.subscribe((state, prev) => {
     // and so the one the reveal will resolve the index in.
     nameWidgetTargets(diff.changedTargets, prevCanonical.workflow, state.nodeTypes),
     actionLabel,
+    manualSeeds,
   );
   useWorkflowUndoStore.setState((s) => {
     const history = s.histories[sessionId] ?? { undo: [], redo: [] };
@@ -884,7 +958,7 @@ function nameWidgetTargets(
 ): WorkflowChangeTarget[] {
   return targets.map((target) => {
     if (target.kind !== 'node' || target.widgetIndex === undefined) return target;
-    const node = nodesInScope(workflow, target.subgraphId).find((n) => n.id === target.nodeId);
+    const node = scopeNodes(workflow, target.subgraphId).find((n) => n.id === target.nodeId);
     if (!node) return target;
     const row = resolveWidgetRow(nodeTypes, node, target.widgetIndex);
     return row ? { ...target, widgetName: row.name } : target;

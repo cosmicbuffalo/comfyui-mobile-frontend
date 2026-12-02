@@ -1,7 +1,8 @@
+import { isHiddenControlsEnabled } from '@/hooks/useHiddenControls';
 import { create } from 'zustand';
 import { model3dMetadata, standardize3dOutput } from '@/utils/model3d';
 import * as api from '@/api/client';
-import type { HistoryItem, HistoryOutputImage, Workflow } from '@/api/types';
+import type { History, HistoryItem, HistoryOutputImage, Workflow } from '@/api/types';
 import type { PromptQueueRequest } from '@/api/client';
 import { useWorkflowStore, getWorkflowSignature } from '@/hooks/useWorkflow';
 import { useQueueStore } from '@/hooks/useQueue';
@@ -33,7 +34,7 @@ function historySignature(entries: HistoryEntry[]): string {
       .map((i) => `${i.filename}/${i.subfolder}/${i.type}`)
       .join(',');
     parts.push(
-      `${e.prompt_id}:${e.timestamp}:${e.success ? 1 : 0}:${e.interrupted ? 1 : 0}:${e.hidden ? 1 : 0}:${e.errorMessage ?? ''}:${imgs}`,
+      `${e.prompt_id}:${e.timestamp}:${e.success ? 1 : 0}:${e.interrupted ? 1 : 0}:${e.hidden ? 1 : 0}:${e.hiddenOutput ? 1 : 0}:${e.errorMessage ?? ''}:${imgs}`,
     );
   }
   return parts.join('|');
@@ -65,6 +66,7 @@ export interface HistoryEntry {
   prompt: Record<string, unknown>;
   workflow?: Workflow;
   hidden?: boolean;
+  hiddenOutput?: boolean;
   queueRequest?: PromptQueueRequest;
   outputsToExecute?: string[];
 }
@@ -72,30 +74,37 @@ export interface HistoryEntry {
 interface HistoryState {
   history: HistoryEntry[];
   isLoading: boolean;
-  // Current number of newest history items being loaded. Grows as the user
-  // scrolls the queue (the /history endpoint takes max_items, not an offset, so
-  // "load more" refetches a larger newest-N window).
+  // How many runs the loaded list spans: the newest page plus every older page
+  // requested. Changes on each successful page.
   historyLimit: number;
-  // False once the server returned fewer items than requested — no older items
-  // remain to load.
+  // False once the server says no older runs remain to load.
   hasMoreHistory: boolean;
   // Real total run count from the backend (independent of how many pages are
   // loaded). Null until first resolved / when the count endpoint is unavailable.
   historyTotal: number | null;
-  // How many of historyTotal came from hidden workflows, from the same request.
-  historyHiddenTotal: number;
+  // How many of `historyTotal` came from a hidden workflow. Null on a server
+  // that doesn't report the tally. Counting hidden runs client-side would only
+  // ever see the loaded page, so the header count would drift from the list.
+  historyHiddenTotal: number | null;
+  // One older run loaded by id (a ⌘K history pick) and kept listed beside the
+  // newest-N window, so showing it never widens the window.
+  pinnedRunId: string | null;
 
   // Actions
   // Resolves true only after a response was fetched and processed. Failures are
   // reported as false (rather than thrown) because websocket handlers also call
   // this fire-and-forget; the queue panel uses the flag to retry initial load.
   fetchHistory: (maxItems?: number) => Promise<boolean>;
-  // Grow the loaded window and refetch. Callers may request a smaller page for
+  // Fetch the next older page and append it. Callers may request a smaller page for
   // latency-sensitive surfaces (the fullscreen viewer uses five); the queue
   // panel defaults to the standard ten-item page.
   loadMoreHistory: (pageSize?: number) => Promise<void>;
-  // Internal: the actual fetch body, wrapped by fetchHistory's in-flight dedupe.
+  // Load one run by id and keep it listed (replacing any earlier pinned run).
+  // Resolves false when the run is not in the viewer's history.
+  showHistoryRun: (promptId: string) => Promise<boolean>;
+  // Internal: the actual fetch bodies, wrapped by the in-flight serialization.
   _runFetchHistory: (maxItems: number) => Promise<boolean>;
+  _runLoadOlderHistory: (pageSize: number) => Promise<boolean>;
   deleteItem: (promptId: string) => Promise<void>;
   // Reverse lookup for deleted output files. Given the file ids
   // (`type/subfolder/filename`, matching getHistoryImageFileId) of outputs that
@@ -117,25 +126,40 @@ export const INITIAL_HISTORY_PAGE_SIZE = 10;
 // How many more items each "load more" (scroll near the bottom) pulls in.
 const HISTORY_PAGE_SIZE = 10;
 
-// Only one history payload may be in flight, regardless of requested page size.
-// The endpoint returns a newest-N window, so racing (for example) N=10 and N=20
-// wastes bandwidth and can let the smaller response overwrite the larger one.
-// A larger request waits for the active smaller request, then runs; a smaller
-// request simply shares the active larger result.
-let historyFetchInFlight: { limit: number; promise: Promise<boolean> } | null = null;
+// Only one history request may be in flight. A newest-page refresh racing an
+// older-page fetch could interleave their merges, and two newest-page requests
+// of different sizes would let the smaller response land last. A larger
+// newest-page request waits for the active one, then runs; a smaller one shares
+// the active larger result; anything waits for an older-page fetch.
+let historyFetchInFlight: { kind: 'newest' | 'older'; limit: number; promise: Promise<boolean> } | null = null;
 
-// Cheap signature of the latest RAW /history payload, so the recurring
-// ~2s poll during a run can bail out before the expensive part — building ~50
+// How "load more" reaches older runs. 'cursor': the mobile backend's
+// history-page route returns just the page older than the client's oldest runs,
+// and the periodic refresh fetches only the newest page and merges it above the
+// older pages already loaded. 'window': the route is missing (a server not
+// restarted after an update), so every page refetches core's newest-N /history
+// window with a larger max_items, as before the route existed.
+let historyPagingMode: 'cursor' | 'window' = 'cursor';
+// Restricted viewers receive a revision that changes when a scoped run is
+// denied or restored, including ones outside the newest page.
+let historyVisibilityRevision: string | undefined;
+
+// The cursor sent with an older-page request: this many of the oldest loaded
+// runs. The server anchors on the earliest one still present, so a few of them
+// being deleted between pages neither skips nor repeats runs.
+const HISTORY_CURSOR_CANDIDATES = 5;
+// All candidates deleted: drop them locally and retry with the next oldest,
+// at most this many times per "load more".
+const HISTORY_CURSOR_RETRIES = 3;
+
+// Cheap signature of the latest RAW newest-page payload, so the recurring
+// ~2s poll during a run can bail out before the expensive part — building
 // HistoryEntry objects (each parsing an embedded workflow), the per-entry
 // side-effect pass, and the two list signatures — whenever nothing changed.
 // Captures exactly the fields that gate that work: which prompts exist, their
 // completion status, and their output count. A real change (a run finishing,
 // an item cleared) flips the signature and the full rebuild runs as before.
-// Keep only the active window. Retaining one full signature for every 10-item
-// pagination step made memory grow quadratically as users scrolled deep history.
-// A single entry is sufficient only because refreshes go through
-// fetchHistory() with no explicit size (the current window): a smaller-limit
-// refetch would both miss this cache and truncate the loaded list.
+// Keyed by the requested size: a refetch of another size must not match it.
 let lastRawHistorySignature: { limit: number; value: string } | null = null;
 
 /**
@@ -151,6 +175,8 @@ let lastRawHistorySignature: { limit: number; value: string } | null = null;
  */
 export function resetHistoryModuleState(): void {
   historyFetchInFlight = null;
+  historyPagingMode = 'cursor';
+  historyVisibilityRevision = undefined;
   lastRawHistorySignature = null;
   notifiedFailedHistoryPromptIds.clear();
   markedHiddenOutputIds.clear();
@@ -158,14 +184,14 @@ export function resetHistoryModuleState(): void {
   abandonedHiddenOutputIds.clear();
 }
 
-function rawHistorySignature(data: Record<string, { status?: { status_str?: string; completed?: boolean }; outputs?: Record<string, unknown> }>): string {
+function rawHistorySignature(data: History): string {
   const parts: string[] = [];
   for (const id of Object.keys(data)) {
     const item = data[id];
     const status = item.status;
     const completed = status?.completed === false ? 0 : 1;
     const outputCount = item.outputs ? Object.keys(item.outputs).length : 0;
-    parts.push(`${id}:${status?.status_str ?? ''}:${completed}:${outputCount}`);
+    parts.push(`${id}:${status?.status_str ?? ''}:${completed}:${outputCount}:${item.mobile_hidden_output === true ? 1 : 0}`);
   }
   return parts.join('|');
 }
@@ -181,8 +207,8 @@ function isHistoryOutputImage(value: unknown): value is HistoryOutputImage {
 }
 
 /**
- * Queue media comes only from the standard UI keys (`images`, `gifs`,
- * `videos`, `3d`). Extensions publish other file arrays with the same descriptor
+ * Queue media comes from the standard UI keys (`images`, `gifs`, `videos`,
+ * `3d`). Extensions publish other file arrays with the same descriptor
  * shape — Image Compare's `a_images`/`b_images` temp copies (already handled
  * by the dedicated comparer store), audio and text — and none of those
  * belong on queue cards.
@@ -192,7 +218,7 @@ const HISTORY_MEDIA_KEYS = ['images', 'gifs', 'videos', '3d'] as const;
 function collectHistoryOutputImages(
   outputs: HistoryItem['outputs'],
   executionCacheToken: string,
-  promptId: string = executionCacheToken,
+  promptId: string,
 ): HistoryOutputImage[] {
   const images: HistoryOutputImage[] = [];
   const seen = new Set<string>();
@@ -268,6 +294,8 @@ const HIDDEN_OUTPUT_RETRY_DELAYS_MS = [100, 250, 500, 1000, 2000, 4000, 8000] as
 // write that still fails by then (e.g. the file was deleted out-of-band) will
 // never succeed, and retrying it for the rest of the session is pure waste.
 const MAX_HIDDEN_OUTPUT_PERSIST_ATTEMPTS = 75;
+// A file still missing this long after its run ended was deleted, not delayed.
+const HIDDEN_OUTPUT_MISSING_GRACE_MS = 60_000;
 
 function markFailedNotified(promptId: string): void {
   notifiedFailedHistoryPromptIds.add(promptId);
@@ -279,7 +307,7 @@ function markFailedNotified(promptId: string): void {
   }
 }
 
-function persistHiddenOutput(key: string, path: string, attempt = 0): void {
+function persistHiddenOutput(key: string, path: string, endedAt: number, attempt = 0): void {
   if (markedHiddenOutputIds.has(key) || abandonedHiddenOutputIds.has(key)) {
     pendingHiddenOutputIds.delete(key);
     return;
@@ -301,7 +329,9 @@ function persistHiddenOutput(key: string, path: string, attempt = 0): void {
       // storage. After the fast retry window, keep retrying at the capped delay
       // instead of dropping the pending marker at the first hiccup — but give
       // up eventually so a permanently failing write doesn't poll all session.
-      if (attempt + 1 >= MAX_HIDDEN_OUTPUT_PERSIST_ATTEMPTS) {
+      const gone = error instanceof api.FileStateError && error.status === 404
+        && Date.now() - endedAt > HIDDEN_OUTPUT_MISSING_GRACE_MS;
+      if (gone || attempt + 1 >= MAX_HIDDEN_OUTPUT_PERSIST_ATTEMPTS) {
         pendingHiddenOutputIds.delete(key);
         // Record the give-up. Dropping only the pending marker makes the
         // caller's dedupe guard false again, so the next history rebuild starts
@@ -313,7 +343,7 @@ function persistHiddenOutput(key: string, path: string, attempt = 0): void {
           if (oldest === undefined) break;
           abandonedHiddenOutputIds.delete(oldest);
         }
-        console.warn('Failed to hide output from hidden workflow after retries:', error);
+        if (!gone) console.warn('Failed to hide output from hidden workflow after retries:', error);
         return;
       }
       const delay = HIDDEN_OUTPUT_RETRY_DELAYS_MS[
@@ -322,8 +352,189 @@ function persistHiddenOutput(key: string, path: string, attempt = 0): void {
       if (attempt === HIDDEN_OUTPUT_RETRY_DELAYS_MS.length) {
         console.warn('Still waiting to hide output from hidden workflow; retries will continue:', error);
       }
-      window.setTimeout(() => persistHiddenOutput(key, path, attempt + 1), delay);
+      window.setTimeout(() => persistHiddenOutput(key, path, endedAt, attempt + 1), delay);
     });
+}
+
+/** One /history item as a queue entry. */
+function toHistoryEntry(prompt_id: string, item: HistoryItem): HistoryEntry {
+  const asText = (value: unknown): string | null => {
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      return trimmed.length > 0 ? trimmed : null;
+    }
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return value.toString();
+    }
+    return null;
+  };
+  const getExecutionErrorMessage = (msgData: Record<string, unknown>): string | null => {
+    const direct = asText(msgData.exception_message) ??
+      asText(msgData.error) ??
+      asText(msgData.message) ??
+      asText(msgData.exception_type);
+    if (direct) return direct;
+    const details = asText((msgData as { details?: unknown }).details);
+    if (details) return details;
+    const traceback = asText(msgData.traceback);
+    const node = asText(msgData.node_id) || asText(msgData.node);
+    if (traceback && node) return `${node}: ${traceback}`;
+    if (traceback) return traceback;
+    if (node) return `${node}: execution error`;
+    return null;
+  };
+
+  const images = collectHistoryOutputImages(item.outputs, prompt_id, prompt_id);
+
+  // Extract timestamp and duration from status messages if available
+  let timestamp = Date.now();
+  let startTime: number | null = null;
+  let endTime: number | null = null;
+  let failed = false;
+  let interrupted = false;
+  let errorMessage: string | null = null;
+  if (item.status?.messages) {
+    for (const [msgType, msgData] of item.status.messages) {
+      if (msgType === 'execution_start' && msgData.timestamp) {
+        timestamp = msgData.timestamp as number;
+        startTime = msgData.timestamp as number;
+      }
+      if ((msgType === 'execution_end' || msgType === 'execution_success') && msgData.timestamp) {
+        endTime = msgData.timestamp as number;
+      }
+      if (msgType === 'execution_error') {
+        failed = true;
+        if (typeof msgData === 'object' && msgData !== null && !Array.isArray(msgData)) {
+          const nextError = getExecutionErrorMessage(msgData as Record<string, unknown>);
+          if (nextError) errorMessage = nextError;
+        } else {
+          const nextError = asText(msgData as unknown);
+          if (nextError) errorMessage = nextError;
+        }
+      }
+      if (msgType === 'execution_interrupted') {
+        interrupted = true;
+      }
+    }
+  }
+
+  if (startTime === null && timestamp) {
+    startTime = timestamp;
+  }
+
+  const durationSeconds = (startTime !== null && endTime !== null && endTime >= startTime)
+    ? (endTime - startTime) / 1000
+    : undefined;
+  const statusStr = item.status?.status_str?.toLowerCase() || '';
+  const success =
+    !failed &&
+    !interrupted &&
+    item.status?.completed !== false &&
+    !statusStr.includes('error');
+  if (!success && !errorMessage) {
+    const displayStatus = interrupted
+      ? t('interrupted')
+      : item.status?.status_str?.trim();
+    errorMessage = displayStatus
+      ? t('Execution did not complete ({status}). Some outputs may be missing.', { status: displayStatus })
+      : t('Execution did not complete. Some outputs may be missing.');
+  }
+  const executedPrompt = item.prompt[2] as Record<string, unknown>;
+  const workflow = (item.prompt?.[3] as { extra_pnginfo?: { workflow?: Workflow } } | undefined)?.extra_pnginfo?.workflow;
+  const extraData = (item.prompt?.[3] ?? {}) as Record<string, unknown>;
+  const hidden = extraData[HIDDEN_WORKFLOW_EXTRA_DATA_KEY] === true;
+
+  return {
+    prompt_id,
+    timestamp,
+    durationSeconds,
+    success,
+    interrupted,
+    errorMessage,
+    outputs: { images },
+    prompt: executedPrompt,
+    workflow,
+    hidden,
+    hiddenOutput: item.mobile_hidden_output === true,
+    queueRequest: {
+      prompt: item.prompt[2] as Record<string, unknown>,
+      extra_data: extraData,
+    },
+    outputsToExecute: item.prompt[4],
+  };
+}
+
+function buildHistoryEntries(data: History): HistoryEntry[] {
+  const entries = Object.entries(data).map(([prompt_id, item]) => toHistoryEntry(prompt_id, item));
+  entries.sort((a, b) => b.timestamp - a.timestamp);
+  return entries;
+}
+
+function activeQueuePromptIds(): Set<string> {
+  const { running, pending } = useQueueStore.getState();
+  return new Set([...running, ...pending].map((item) => item.prompt_id));
+}
+
+// The newest page laid over the loaded list: runs it holds replace theirs,
+// loaded runs newer than its oldest known run but missing from it were
+// deleted, and everything older (earlier pages) is kept as it is. Null when the
+// page shares no run with the list (first load, or more new runs than one page
+// holds), so the caller restarts from this page instead of leaving a gap.
+function mergeNewestPage(current: HistoryEntry[], newest: HistoryEntry[]): HistoryEntry[] | null {
+  const position = new Map(current.map((entry, index) => [entry.prompt_id, index]));
+  let anchor = -1;
+  for (let i = newest.length - 1; i >= 0 && anchor < 0; i--) {
+    anchor = position.get(newest[i].prompt_id) ?? -1;
+  }
+  if (anchor < 0) return null;
+  const newestIds = new Set(newest.map((entry) => entry.prompt_id));
+  const older = current.slice(anchor + 1).filter((entry) => !newestIds.has(entry.prompt_id));
+  return older.length === 0 ? newest : [...newest, ...older].sort((a, b) => b.timestamp - a.timestamp);
+}
+
+// First-appearance work for freshly fetched entries. Idempotent, so running it
+// again for an unchanged entry is harmless.
+function ingestHistoryEntries(entries: HistoryEntry[], queuePromptIds: Set<string>): void {
+  const queueStore = useQueueStore.getState();
+  const durationUpdates: DeferredDurationStat[] = [];
+  for (const entry of entries) {
+    if (entry.hidden) {
+      const endedAt = entry.timestamp + (entry.durationSeconds ?? 0) * 1000;
+      for (const output of entry.outputs.images) {
+        if (output.type !== 'output') continue;
+        const path = output.subfolder
+          ? `${output.subfolder}/${output.filename}`
+          : output.filename;
+        const key = `output/${path}`;
+        if (markedHiddenOutputIds.has(key) || pendingHiddenOutputIds.has(key)) continue;
+        persistHiddenOutput(key, path, endedAt);
+      }
+    }
+    queueStore.markPromptCompleted(entry.prompt_id);
+    // Only surface a failure toast for a prompt the user is actively
+    // tracking in the queue (running/pending) — never for past history items.
+    // Re-fetching history (e.g. the two-phase initial load, or a websocket
+    // refresh) must not resurface an old item's error and mislead the user
+    // into thinking it relates to their current workflow. Real-time errors
+    // for the current run still come through the websocket execution_error
+    // handler.
+    if (
+      entry.success === false &&
+      !entry.interrupted &&
+      !notifiedFailedHistoryPromptIds.has(entry.prompt_id) &&
+      queuePromptIds.has(entry.prompt_id)
+    ) {
+      markFailedNotified(entry.prompt_id);
+      useWorkflowErrorsStore
+        .getState()
+        .setError(entry.errorMessage || t('Execution did not complete. Some outputs may be missing.'));
+    }
+    ensureHistoryItemExpandedByDefault(entry.prompt_id);
+    if (entry.workflow && entry.durationSeconds) {
+      durationUpdates.push({ workflow: entry.workflow, durationMs: entry.durationSeconds * 1000 });
+    }
+  }
+  scheduleDurationStatUpdates(durationUpdates);
 }
 
 export const useHistoryStore = create<HistoryState>((set, get) => ({
@@ -332,7 +543,8 @@ export const useHistoryStore = create<HistoryState>((set, get) => ({
   historyLimit: INITIAL_HISTORY_PAGE_SIZE,
   hasMoreHistory: true,
   historyTotal: null,
-  historyHiddenTotal: 0,
+  historyHiddenTotal: null,
+  pinnedRunId: null,
 
   addHistoryEntry: (entry) => {
     set((state) => {
@@ -351,20 +563,22 @@ export const useHistoryStore = create<HistoryState>((set, get) => ({
   },
 
   fetchHistory: async (maxItems) => {
-    // No explicit size → refresh the current loaded window (so background polls
-    // and post-run refreshes don't shrink what the user already scrolled to).
-    const limit = maxItems ?? get().historyLimit;
+    // No explicit size → refresh the newest page (cursor paging) or the whole
+    // loaded window (window paging), so background polls and post-run
+    // refreshes never shrink what the user already scrolled to.
+    const limit = maxItems ?? (historyPagingMode === 'window' ? get().historyLimit : INITIAL_HISTORY_PAGE_SIZE);
     const active = historyFetchInFlight;
     if (active) {
       const success = await active.promise;
-      if (active.limit >= limit) return success;
-      // The requested window is larger. Run it only after the smaller active
-      // response settles, using fetchHistory again so a newer caller can share it.
-      return get().fetchHistory(limit);
+      if (active.kind === 'newest' && active.limit >= limit) return success;
+      // A larger window, or anything after an older-page fetch: run it only
+      // after the active request settles, through fetchHistory again so a
+      // newer caller can share it.
+      return get().fetchHistory(maxItems);
     }
 
     const run = get()._runFetchHistory(limit);
-    const record = { limit, promise: run };
+    const record = { kind: 'newest' as const, limit, promise: run };
     historyFetchInFlight = record;
     try {
       return await run;
@@ -375,43 +589,98 @@ export const useHistoryStore = create<HistoryState>((set, get) => ({
 
   loadMoreHistory: async (pageSize) => {
     const { historyLimit, hasMoreHistory, isLoading } = get();
-    if (!hasMoreHistory || isLoading) return;
+    if (!hasMoreHistory || isLoading || historyFetchInFlight) return;
     const increment = typeof pageSize === 'number' && Number.isFinite(pageSize)
       ? Math.max(1, Math.floor(pageSize))
       : HISTORY_PAGE_SIZE;
-    await get().fetchHistory(historyLimit + increment);
+    if (historyPagingMode === 'window') {
+      await get().fetchHistory(historyLimit + increment);
+      return;
+    }
+    const run = get()._runLoadOlderHistory(increment);
+    const record = { kind: 'older' as const, limit: 0, promise: run };
+    historyFetchInFlight = record;
+    try {
+      await run;
+    } finally {
+      if (historyFetchInFlight === record) historyFetchInFlight = null;
+    }
+  },
+
+  showHistoryRun: async (promptId) => {
+    if (get().history.some((entry) => entry.prompt_id === promptId)) return true;
+    let item: HistoryItem | undefined;
+    try {
+      item = (await api.getHistoryItem(promptId, isHiddenControlsEnabled()))[promptId];
+    } catch (err) {
+      console.error('Failed to fetch history item:', err);
+      return false;
+    }
+    if (!item) return false;
+    const entry = toHistoryEntry(promptId, item);
+    set((state) => {
+      const pinnedId = state.pinnedRunId;
+      const kept = state.history.filter(
+        (existing) => existing.prompt_id !== promptId && existing.prompt_id !== pinnedId,
+      );
+      if (state.history.some((existing) => existing.prompt_id === promptId)) {
+        return { pinnedRunId: null };
+      }
+      return {
+        pinnedRunId: promptId,
+        history: [...kept, entry].sort((a, b) => b.timestamp - a.timestamp),
+      };
+    });
+    ensureHistoryItemExpandedByDefault(promptId);
+    return true;
   },
 
   _runFetchHistory: async (maxItems: number) => {
     set({ isLoading: true });
     try {
-      const queuePromptIds = new Set(
-        [
-          ...useQueueStore.getState().running,
-          ...useQueueStore.getState().pending,
-        ].map((item) => item.prompt_id),
-      );
-      const data = await api.getHistory(maxItems);
-
-      // Track the loaded window and whether older items remain. The endpoint
-      // returns the newest min(total, maxItems); fewer than requested ⇒ no more.
-      const rawCount = Object.keys(data).length;
-      set({ historyLimit: maxItems, hasMoreHistory: rawCount >= maxItems });
+      const queuePromptIds = activeQueuePromptIds();
+      let data: History | null = null;
+      let hasMore = false;
+      let visibilityChanged = false;
+      if (historyPagingMode === 'cursor') {
+        // No cursor: the newest page, scoped to the viewer like /history.
+        const page = await api.getHistoryPage([], maxItems);
+        if (page) {
+          data = page.history;
+          hasMore = page.hasMore;
+          visibilityChanged = page.visibilityRevision !== historyVisibilityRevision;
+          historyVisibilityRevision = page.visibilityRevision;
+        } else {
+          if (!isHiddenControlsEnabled()) return false;
+          historyPagingMode = 'window';
+        }
+      }
+      if (data === null) {
+        if (!isHiddenControlsEnabled()) return false;
+        data = await api.getHistory(maxItems);
+        // The endpoint returns the newest min(total, maxItems); fewer than
+        // requested ⇒ no more.
+        hasMore = Object.keys(data).length >= maxItems;
+      }
+      const windowed = historyPagingMode === 'window';
+      if (windowed) set({ historyLimit: maxItems, hasMoreHistory: hasMore });
 
       // Refresh the real total run count (cheap len-only endpoint) so the header
       // can show it rather than just the loaded page count. Fire-and-forget; a
       // missing endpoint resolves to null and the UI falls back to loaded count.
       void Promise.resolve(api.getHistoryCount?.()).then((counts) => {
-        if (counts != null) set({ historyTotal: counts.count, historyHiddenTotal: counts.hiddenCount });
+        if (counts != null) {
+          set({ historyTotal: counts.total, historyHiddenTotal: counts.hidden });
+        }
       });
 
       // Skip the heavy rebuild when this page's payload is byte-for-byte
       // equivalent to the last one we processed (the common case for the 2s
       // poll between completions). First appearance of any prompt flips the
       // signature, so completion side-effects still fire exactly once.
-      const rawSignature = rawHistorySignature(data);
+      const rawSignature = `${hasMore ? 1 : 0}|${rawHistorySignature(data)}`;
       if (
-        lastRawHistorySignature?.limit === maxItems &&
+        !visibilityChanged && lastRawHistorySignature?.limit === maxItems &&
         lastRawHistorySignature.value === rawSignature &&
         get().history.length > 0
       ) {
@@ -419,165 +688,106 @@ export const useHistoryStore = create<HistoryState>((set, get) => ({
       }
       lastRawHistorySignature = { limit: maxItems, value: rawSignature };
 
-      const asText = (value: unknown): string | null => {
-        if (typeof value === "string") {
-          const trimmed = value.trim();
-          return trimmed.length > 0 ? trimmed : null;
+      const entries = buildHistoryEntries(data);
+      const current = visibilityChanged ? [] : get().history;
+      if (visibilityChanged) set({ pinnedRunId: null });
+      const pinnedId = get().pinnedRunId;
+      let listed = entries;
+      if (windowed) {
+        // A pinned older run stays listed until the window itself reaches it.
+        if (pinnedId) {
+          const pinned = entries.some((entry) => entry.prompt_id === pinnedId)
+            ? undefined
+            : current.find((entry) => entry.prompt_id === pinnedId);
+          if (pinned) listed = [...entries, pinned].sort((a, b) => b.timestamp - a.timestamp);
+          else set({ pinnedRunId: null });
         }
-        if (typeof value === 'number' && Number.isFinite(value)) {
-          return value.toString();
+      } else {
+        // A newest page that is all of history replaces the list outright.
+        const merged = hasMore ? mergeNewestPage(current, entries) : null;
+        if (merged) {
+          listed = merged;
+          if (maxItems > get().historyLimit) set({ historyLimit: maxItems });
+        } else {
+          set({ historyLimit: maxItems, hasMoreHistory: hasMore });
         }
-        return null;
-      };
-      const getExecutionErrorMessage = (msgData: Record<string, unknown>): string | null => {
-        const direct = asText(msgData.exception_message) ??
-          asText(msgData.error) ??
-          asText(msgData.message) ??
-          asText(msgData.exception_type);
-        if (direct) return direct;
-        const details = asText((msgData as { details?: unknown }).details);
-        if (details) return details;
-        const traceback = asText(msgData.traceback);
-        const node = asText(msgData.node_id) || asText(msgData.node);
-        if (traceback && node) return `${node}: ${traceback}`;
-        if (traceback) return traceback;
-        if (node) return `${node}: execution error`;
-        return null;
-      };
-
-      const entries: HistoryEntry[] = Object.entries(data).map(([prompt_id, item]) => {
-        const images = collectHistoryOutputImages(item.outputs, prompt_id, prompt_id);
-
-        // Extract timestamp and duration from status messages if available
-        let timestamp = Date.now();
-        let startTime: number | null = null;
-        let endTime: number | null = null;
-        let failed = false;
-        let interrupted = false;
-        let errorMessage: string | null = null;
-        if (item.status?.messages) {
-          for (const [msgType, msgData] of item.status.messages) {
-            if (msgType === 'execution_start' && msgData.timestamp) {
-              timestamp = msgData.timestamp as number;
-              startTime = msgData.timestamp as number;
-            }
-            if ((msgType === 'execution_end' || msgType === 'execution_success') && msgData.timestamp) {
-              endTime = msgData.timestamp as number;
-            }
-            if (msgType === 'execution_error') {
-              failed = true;
-              if (typeof msgData === 'object' && msgData !== null && !Array.isArray(msgData)) {
-                const nextError = getExecutionErrorMessage(msgData as Record<string, unknown>);
-                if (nextError) errorMessage = nextError;
-              } else {
-                const nextError = asText(msgData as unknown);
-                if (nextError) errorMessage = nextError;
-              }
-            }
-            if (msgType === 'execution_interrupted') {
-              interrupted = true;
-            }
+        if (pinnedId && !entries.some((entry) => entry.prompt_id === pinnedId)) {
+          const pinned = current.find((entry) => entry.prompt_id === pinnedId);
+          if (!hasMore || !pinned) {
+            set({ pinnedRunId: null });
+          } else if (!listed.some((entry) => entry.prompt_id === pinnedId)) {
+            listed = [...listed, pinned].sort((a, b) => b.timestamp - a.timestamp);
           }
+        } else if (pinnedId) {
+          set({ pinnedRunId: null });
         }
-
-        if (startTime === null && timestamp) {
-          startTime = timestamp;
-        }
-
-        const durationSeconds = (startTime !== null && endTime !== null && endTime >= startTime)
-          ? (endTime - startTime) / 1000
-          : undefined;
-        const statusStr = item.status?.status_str?.toLowerCase() || '';
-        const success =
-          !failed &&
-          !interrupted &&
-          item.status?.completed !== false &&
-          !statusStr.includes('error');
-        if (!success && !errorMessage) {
-          const displayStatus = interrupted
-            ? t('interrupted')
-            : item.status?.status_str?.trim();
-          errorMessage = displayStatus
-            ? t('Execution did not complete ({status}). Some outputs may be missing.', { status: displayStatus })
-            : t('Execution did not complete. Some outputs may be missing.');
-        }
-        const executedPrompt = item.prompt[2] as Record<string, unknown>;
-        const workflow = (item.prompt?.[3] as { extra_pnginfo?: { workflow?: Workflow } } | undefined)?.extra_pnginfo?.workflow;
-        const extraData = (item.prompt?.[3] ?? {}) as Record<string, unknown>;
-        const hidden = extraData[HIDDEN_WORKFLOW_EXTRA_DATA_KEY] === true;
-
-        return {
-          prompt_id,
-          timestamp,
-          durationSeconds,
-          success,
-          interrupted,
-          errorMessage,
-          outputs: { images },
-          prompt: executedPrompt,
-          workflow,
-          hidden,
-          queueRequest: {
-            prompt: item.prompt[2] as Record<string, unknown>,
-            extra_data: extraData,
-          },
-          outputsToExecute: item.prompt[4],
-        };
-      });
-
-      // Sort by timestamp, newest first
-      entries.sort((a, b) => b.timestamp - a.timestamp);
+      }
 
       // Only replace the array (new object identities → re-renders every memoized
-      // queue card) when the content actually changed. The derived side-effects
-      // below still run on `entries`, but they're idempotent first-appearance work
-      // so re-running them while history is unchanged is harmless. Completed
-      // entries are stable, so a poll mid-run won't churn the list.
-      if (historySignature(entries) !== historySignature(get().history)) {
-        set({ history: entries });
+      // queue card) when the content actually changed. Completed entries are
+      // stable, so a poll mid-run won't churn the list.
+      if (historySignature(listed) !== historySignature(get().history)) {
+        set({ history: listed });
       }
-      const queueStore = useQueueStore.getState();
-      const durationUpdates: DeferredDurationStat[] = [];
-      for (const entry of entries) {
-        if (entry.hidden) {
-          for (const output of entry.outputs.images) {
-            if (output.type !== 'output') continue;
-            const path = output.subfolder
-              ? `${output.subfolder}/${output.filename}`
-              : output.filename;
-            const key = `output/${path}`;
-            if (markedHiddenOutputIds.has(key) || pendingHiddenOutputIds.has(key)) continue;
-            persistHiddenOutput(key, path);
-          }
-        }
-        queueStore.markPromptCompleted(entry.prompt_id);
-        // Only surface a failure toast for a prompt the user is actively
-        // tracking in the queue (running/pending) — never for past history items.
-        // Re-fetching history (e.g. the two-phase initial load, or a websocket
-        // refresh) must not resurface an old item's error and mislead the user
-        // into thinking it relates to their current workflow. Real-time errors
-        // for the current run still come through the websocket execution_error
-        // handler.
-        if (
-          entry.success === false &&
-          !entry.interrupted &&
-          !notifiedFailedHistoryPromptIds.has(entry.prompt_id) &&
-          queuePromptIds.has(entry.prompt_id)
-        ) {
-          markFailedNotified(entry.prompt_id);
-          useWorkflowErrorsStore
-            .getState()
-            .setError(entry.errorMessage || t('Execution did not complete. Some outputs may be missing.'));
-        }
-        ensureHistoryItemExpandedByDefault(entry.prompt_id);
-        if (entry.workflow && entry.durationSeconds) {
-          durationUpdates.push({ workflow: entry.workflow, durationMs: entry.durationSeconds * 1000 });
-        }
-      }
-      scheduleDurationStatUpdates(durationUpdates);
+      ingestHistoryEntries(entries, queuePromptIds);
       return true;
     } catch (err) {
       console.error('Failed to fetch history:', err);
+      return false;
+    } finally {
+      set({ isLoading: false });
+    }
+  },
+
+  _runLoadOlderHistory: async (pageSize: number) => {
+    set({ isLoading: true });
+    try {
+      for (let attempt = 0; attempt < HISTORY_CURSOR_RETRIES; attempt++) {
+        const pinnedId = get().pinnedRunId;
+        const before = get().history
+          .filter((entry) => entry.prompt_id !== pinnedId)
+          .slice(-HISTORY_CURSOR_CANDIDATES)
+          .map((entry) => entry.prompt_id);
+        const page = await api.getHistoryPage(before, pageSize);
+        if (!page) {
+          if (!isHiddenControlsEnabled()) return false;
+          historyPagingMode = 'window';
+          return await get()._runFetchHistory(get().historyLimit + pageSize);
+        }
+        if (page.visibilityRevision !== historyVisibilityRevision) {
+          return await get()._runFetchHistory(INITIAL_HISTORY_PAGE_SIZE);
+        }
+        if (!page.cursorFound) {
+          // Every candidate was deleted since it was loaded: drop them here too
+          // and anchor on the next oldest runs.
+          const gone = new Set(before);
+          set((state) => ({ history: state.history.filter((entry) => !gone.has(entry.prompt_id)) }));
+          continue;
+        }
+        const pageEntries = buildHistoryEntries(page.history);
+        set((state) => {
+          const pinned = state.pinnedRunId;
+          const reachedPin = pinned !== null && pageEntries.some((entry) => entry.prompt_id === pinned);
+          const kept = reachedPin
+            ? state.history.filter((entry) => entry.prompt_id !== pinned)
+            : state.history;
+          const known = new Set(kept.map((entry) => entry.prompt_id));
+          const fresh = pageEntries.filter((entry) => !known.has(entry.prompt_id));
+          return {
+            history: fresh.length === 0
+              ? kept
+              : [...kept, ...fresh].sort((a, b) => b.timestamp - a.timestamp),
+            historyLimit: state.historyLimit + pageSize,
+            hasMoreHistory: page.hasMore,
+            ...(reachedPin ? { pinnedRunId: null } : {}),
+          };
+        });
+        ingestHistoryEntries(pageEntries, activeQueuePromptIds());
+        return true;
+      }
+      return false;
+    } catch (err) {
+      console.error('Failed to fetch older history:', err);
       return false;
     } finally {
       set({ isLoading: false });
@@ -592,6 +802,10 @@ export const useHistoryStore = create<HistoryState>((set, get) => ({
       set((state) => ({
         history: state.history.filter((item) => item.prompt_id !== promptId),
         historyTotal: state.historyTotal != null ? Math.max(0, state.historyTotal - 1) : null,
+        historyHiddenTotal:
+          state.historyHiddenTotal != null && removed?.hidden
+            ? Math.max(0, state.historyHiddenTotal - 1)
+            : state.historyHiddenTotal,
       }));
     } catch (err) {
       console.error('Failed to delete history item:', err);
@@ -664,10 +878,12 @@ export const useHistoryStore = create<HistoryState>((set, get) => ({
     const emptied = new Set(emptiedPromptIds);
     set((state) => {
       let removedCount = 0;
+      let removedHiddenCount = 0;
       const filtered: HistoryEntry[] = [];
       for (const entry of state.history) {
         if (emptied.has(entry.prompt_id)) {
           removedCount += 1;
+          if (entry.hidden) removedHiddenCount += 1;
           continue;
         }
         const surviving = entry.outputs.images.filter(
@@ -684,6 +900,10 @@ export const useHistoryStore = create<HistoryState>((set, get) => ({
         historyTotal:
           state.historyTotal != null
             ? Math.max(0, state.historyTotal - removedCount)
+            : null,
+        historyHiddenTotal:
+          state.historyHiddenTotal != null
+            ? Math.max(0, state.historyHiddenTotal - removedHiddenCount)
             : null,
       };
     });
@@ -702,7 +922,7 @@ export const useHistoryStore = create<HistoryState>((set, get) => ({
         console.error('Failed to delete history items:', deleteErr);
       }
     } finally {
-      set({ history: [], historyTotal: 0, historyHiddenTotal: 0 });
+      set({ history: [], historyTotal: 0, historyHiddenTotal: 0, pinnedRunId: null });
     }
   },
   clearEmptyItems: async () => {
@@ -712,10 +932,16 @@ export const useHistoryStore = create<HistoryState>((set, get) => ({
     if (promptIds.length === 0) return;
     try {
       await api.deleteHistoryItems(promptIds);
+      const removedHidden = get().history.filter(
+        (item) => promptIds.includes(item.prompt_id) && item.hidden,
+      ).length;
       set((state) => ({
         history: state.history.filter((item) => !promptIds.includes(item.prompt_id)),
         historyTotal: state.historyTotal != null
           ? Math.max(0, state.historyTotal - promptIds.length)
+          : null,
+        historyHiddenTotal: state.historyHiddenTotal != null
+          ? Math.max(0, state.historyHiddenTotal - removedHidden)
           : null,
       }));
     } catch (err) {

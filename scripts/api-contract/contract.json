@@ -1,0 +1,647 @@
+{
+  "about": "Every stock ComfyUI surface CueForge depends on. check_static.py reads the python/route/ws entries against a ComfyUI source tree; check_live.py exercises the http/ws entries against a running server. `required: false` means the caller has a fallback (named in `fallback`); a missing optional entry is a warning, a missing required one fails the check. Each entry names the code that relies on it in `callers` (file + a substring that must appear in it), which tests/test_api_contract.py keeps honest. `since` is the first ComfyUI release that has the entry in the shape used, found from ComfyUI's git history and confirmed by running check_static.py on that tag and the one before it.",
+  "floor": "v0.3.46",
+  "entries": [
+    {
+      "id": "py.server.PromptServer",
+      "check": {"kind": "attr", "module": "server", "class": "PromptServer", "name": "instance", "class_level": true},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [{"file": "__init__.py", "needle": "server.PromptServer.instance.app.add_subapp('/mobile', mobile_app)"}]
+    },
+    {
+      "id": "py.server.PromptServer.app",
+      "check": {"kind": "attr", "module": "server", "class": "PromptServer", "name": "app"},
+      "required": true,
+      "since": "v0.0.1",
+      "note": "aiohttp Application: the node appends to on_startup/on_cleanup/middlewares, adds /mobile with router.add_get and mounts its sub-app with add_subapp, all before the app is frozen. That ordering is only observable live.",
+      "callers": [
+        {"file": "__init__.py", "needle": "server.PromptServer.instance.app.middlewares.append("},
+        {"file": "__init__.py", "needle": "server.PromptServer.instance.app.on_startup.append(mobile_push.on_startup)"},
+        {"file": "__init__.py", "needle": "server.PromptServer.instance.app.router.add_get('/mobile', redirect_to_mobile)"}
+      ]
+    },
+    {
+      "id": "py.server.PromptServer.prompt_queue",
+      "check": {"kind": "attr", "module": "server", "class": "PromptServer", "name": "prompt_queue"},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [
+        {"file": "mobile_routes_system.py", "needle": "prompt_queue = server.PromptServer.instance.prompt_queue"},
+        {"file": "mobile_push.py", "needle": "prompt_queue = getattr(inst, \"prompt_queue\", None)"}
+      ]
+    },
+    {
+      "id": "py.server.PromptServer.user_manager",
+      "check": {"kind": "attr", "module": "server", "class": "PromptServer", "name": "user_manager"},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [{"file": "mobile_routes_workflows.py", "needle": "server.PromptServer.instance.user_manager.get_request_user_filepath("}]
+    },
+    {
+      "id": "py.app.user_manager.UserManager.get_request_user_filepath",
+      "check": {"kind": "method", "module": "app.user_manager", "class": "UserManager", "name": "get_request_user_filepath", "positional": ["request", "file"], "params": ["create_dir"]},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [{"file": "mobile_routes_workflows.py", "needle": "request, 'workflows', create_dir=False)"}]
+    },
+    {
+      "id": "py.server.PromptServer.send_sync",
+      "check": {"kind": "method", "module": "server", "class": "PromptServer", "name": "send_sync", "positional": ["event", "data", "sid"]},
+      "required": true,
+      "since": "v0.0.1",
+      "note": "Called to emit mobile_latent_shape events, and wrapped (pass-through) to observe execution_cached.",
+      "callers": [
+        {"file": "mobile_progress_ws.py", "needle": "instance.send_sync = send_sync_observing_cached"},
+        {"file": "mobile_latent_shape.py", "needle": "instance.send_sync("}
+      ]
+    },
+    {
+      "id": "py.server.PromptServer.client_id",
+      "check": {"kind": "attr", "module": "server", "class": "PromptServer", "name": "client_id"},
+      "required": false,
+      "fallback": "Only addresses the latent-shape hint; without it the hint is not sent.",
+      "since": "v0.0.1",
+      "callers": [{"file": "mobile_latent_shape.py", "needle": "instance.client_id,"}]
+    },
+    {
+      "id": "py.server.PromptServer.last_node_id",
+      "check": {"kind": "attr", "module": "server", "class": "PromptServer", "name": "last_node_id"},
+      "required": false,
+      "fallback": "Second source for the executing node after comfy_execution.utils.get_executing_context.",
+      "since": "v0.0.1",
+      "callers": [{"file": "mobile_latent_shape.py", "needle": "getattr(instance, \"last_node_id\", None)"}]
+    },
+    {
+      "id": "py.main.last_prompt_id",
+      "check": {"kind": "assigned", "modules": ["main", "server"], "name": "last_prompt_id"},
+      "required": false,
+      "fallback": "Second source for the executing prompt after get_executing_context.",
+      "since": "v0.0.1",
+      "callers": [{"file": "mobile_latent_shape.py", "needle": "getattr(instance, \"last_prompt_id\", None)"}]
+    },
+    {
+      "id": "py.execution.PromptQueue.mutex",
+      "check": {"kind": "attr", "module": "execution", "class": "PromptQueue", "name": "mutex"},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [
+        {"file": "mobile_routes_system.py", "needle": "with prompt_queue.mutex:"}
+      ]
+    },
+    {
+      "id": "py.execution.PromptQueue.history",
+      "check": {"kind": "attr", "module": "execution", "class": "PromptQueue", "name": "history"},
+      "required": true,
+      "since": "v0.0.1",
+      "note": "A dict of prompt_id -> {prompt, outputs, status, meta}, read in insertion order.",
+      "callers": [
+        {"file": "mobile_routes_system.py", "needle": "entries = list(prompt_queue.history.items())"},
+        {"file": "mobile_push.py", "needle": "return getattr(prompt_queue, \"history\", None)"}
+      ]
+    },
+    {
+      "id": "py.execution.PromptQueue.get_history",
+      "check": {"kind": "method", "module": "execution", "class": "PromptQueue", "name": "get_history", "params": ["max_items", "offset", "prompt_id"]},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [{"file": "mobile_routes_system.py", "needle": "prompt_queue.get_history(max_items=end - start, offset=start)"}]
+    },
+    {
+      "id": "py.execution.PromptQueue.get_history.map_function",
+      "check": {"kind": "method", "module": "execution", "class": "PromptQueue", "name": "get_history", "params": ["prompt_id", "map_function"]},
+      "required": false,
+      "fallback": "Owner lookup for queue entries under comfyui-multiuser; a TypeError is caught and the viewer sees no foreign owners resolved.",
+      "since": "v0.3.46",
+      "callers": [{"file": "mobile_viewer_scope.py", "needle": "prompt_id=pid, map_function=_history_prompt"}]
+    },
+    {
+      "id": "py.execution.PromptQueue.get_current_queue",
+      "check": {"kind": "method", "module": "execution", "class": "PromptQueue", "name": "get_current_queue", "positional": []},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [{"file": "mobile_progress_ws.py", "needle": "get_current_queue = getattr(prompt_queue, \"get_current_queue\", None)"}]
+    },
+    {
+      "id": "py.execution.PromptQueue.get_current_queue_volatile",
+      "check": {"kind": "method", "module": "execution", "class": "PromptQueue", "name": "get_current_queue_volatile", "positional": []},
+      "required": false,
+      "fallback": "Owner lookup for pending prompts under comfyui-multiuser; caught, resolves no owners.",
+      "since": "v0.3.36",
+      "callers": [{"file": "mobile_viewer_scope.py", "needle": "running, pending = queue.get_current_queue_volatile()"}]
+    },
+    {
+      "id": "py.execution.PromptQueue.delete_history_item",
+      "check": {"kind": "method", "module": "execution", "class": "PromptQueue", "name": "delete_history_item", "positional": ["id_to_delete"]},
+      "required": false,
+      "fallback": "Wrapped so a run deleted from history loses its stored label; without it the label stays.",
+      "since": "v0.0.1",
+      "callers": [{"file": "mobile_queue_metadata.py", "needle": "for name in (\"delete_history_item\", \"wipe_history\"):"}]
+    },
+    {
+      "id": "py.execution.PromptQueue.wipe_history",
+      "check": {"kind": "method", "module": "execution", "class": "PromptQueue", "name": "wipe_history", "positional": []},
+      "required": false,
+      "fallback": "Wrapped so clearing history clears stored labels; without it they stay.",
+      "since": "v0.0.1",
+      "callers": [{"file": "mobile_queue_metadata.py", "needle": "for name in (\"delete_history_item\", \"wipe_history\"):"}]
+    },
+    {
+      "id": "py.nodes.NODE_CLASS_MAPPINGS",
+      "check": {"kind": "name", "module": "nodes", "name": "NODE_CLASS_MAPPINGS"},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [
+        {"file": "mobile_node_packs.py", "needle": "nodes.NODE_CLASS_MAPPINGS,"},
+        {"file": "mobile_validate_inputs.py", "needle": "nodes.NODE_CLASS_MAPPINGS)"}
+      ]
+    },
+    {
+      "id": "py.comfy_api.internal.first_real_override",
+      "check": {"kind": "name", "module": "comfy_api.internal", "name": "first_real_override"},
+      "required": false,
+      "fallback": "A V3 node's own validate_inputs is not reported, so its card can flag a value the node accepts as missing.",
+      "since": "v0.3.48",
+      "callers": [{"file": "mobile_validate_inputs.py", "needle": "from comfy_api.internal import _ComfyNodeInternal, first_real_override"}]
+    },
+    {
+      "id": "py.nodes.LOADED_MODULE_DIRS",
+      "check": {"kind": "name", "module": "nodes", "name": "LOADED_MODULE_DIRS"},
+      "required": false,
+      "fallback": "getattr default {}: packs resolve from sys.modules and web dirs only.",
+      "since": "v0.3.11",
+      "callers": [{"file": "mobile_node_packs.py", "needle": "getattr(nodes, \"LOADED_MODULE_DIRS\", {})"}]
+    },
+    {
+      "id": "py.nodes.EXTENSION_WEB_DIRS",
+      "check": {"kind": "name", "module": "nodes", "name": "EXTENSION_WEB_DIRS"},
+      "required": false,
+      "fallback": "getattr default {}.",
+      "since": "v0.0.1",
+      "callers": [{"file": "mobile_node_packs.py", "needle": "getattr(nodes, \"EXTENSION_WEB_DIRS\", {})"}]
+    },
+    {
+      "id": "py.latent_preview.prepare_callback",
+      "check": {"kind": "function", "module": "latent_preview", "name": "prepare_callback", "positional": ["model", "steps", "x0_output_dict"]},
+      "required": false,
+      "fallback": "install() logs and skips; latent shape hints (batch vs frames) are not sent.",
+      "since": "v0.0.1",
+      "callers": [{"file": "mobile_latent_shape.py", "needle": "def prepare_callback(model, steps, x0_output_dict=None, *args, **kwargs):"}]
+    },
+    {
+      "id": "py.latent_preview.set_preview_method",
+      "check": {"kind": "function", "module": "latent_preview", "name": "set_preview_method", "positional": ["override"]},
+      "required": false,
+      "fallback": "An older server never reads extra_data.preview_method, so the prompt runs with its --preview-method default; a value it does not know also falls back to that default.",
+      "since": "v0.5.0",
+      "note": "PromptExecutor.execute_async passes extra_data.preview_method; 'none' turns latent previews off for that prompt.",
+      "callers": [{"file": "src/hooks/useGenerationSettings.ts", "needle": "return { preview_method: effectivePreviewMethod() };"}]
+    },
+    {
+      "id": "py.latent_preview.prepare_callback.callback",
+      "check": {"kind": "inner_function", "module": "latent_preview", "outer": "prepare_callback", "name": "callback", "positional": ["step", "x0", "x", "total_steps"]},
+      "required": false,
+      "fallback": "Same as prepare_callback: a changed callback shape would only lose the hint, since the wrapper forwards *args/**kwargs.",
+      "since": "v0.0.1",
+      "callers": [{"file": "mobile_latent_shape.py", "needle": "def callback(step, x0, x, total_steps, *cb_args, **cb_kwargs):"}]
+    },
+    {
+      "id": "py.comfy.model_management.load_models_gpu",
+      "check": {"kind": "function", "module": "comfy.model_management", "name": "load_models_gpu", "positional": ["models"]},
+      "required": false,
+      "fallback": "Telemetry model-family tracking is skipped.",
+      "since": "v0.0.1",
+      "callers": [{"file": "mobile_telemetry.py", "needle": "original = model_management.load_models_gpu"}]
+    },
+    {
+      "id": "py.comfyui_version.__version__",
+      "check": {"kind": "name", "module": "comfyui_version", "name": "__version__"},
+      "required": false,
+      "fallback": "Telemetry reports the ComfyUI version as \"unknown\".",
+      "since": "v0.3.11",
+      "callers": [{"file": "mobile_telemetry.py", "needle": "import comfyui_version"}]
+    },
+    {
+      "id": "py.comfy_execution.utils.get_executing_context",
+      "check": {"kind": "function", "module": "comfy_execution.utils", "name": "get_executing_context", "positional": []},
+      "required": false,
+      "fallback": "Latent shape hints fall back to PromptServer.last_prompt_id/last_node_id; telemetry omits the model family.",
+      "since": "v0.3.45",
+      "callers": [
+        {"file": "mobile_latent_shape.py", "needle": "from comfy_execution.utils import get_executing_context"},
+        {"file": "mobile_telemetry.py", "needle": "from comfy_execution.utils import get_executing_context"}
+      ]
+    },
+    {
+      "id": "py.comfy_execution.utils.ExecutionContext",
+      "check": {"kind": "fields", "module": "comfy_execution.utils", "class": "ExecutionContext", "names": ["prompt_id", "node_id"]},
+      "required": false,
+      "fallback": "As get_executing_context.",
+      "since": "v0.3.45",
+      "callers": [{"file": "mobile_latent_shape.py", "needle": "prompt_id = context.prompt_id"}]
+    },
+    {
+      "id": "py.comfy_execution.progress.get_progress_state",
+      "check": {"kind": "function", "module": "comfy_execution.progress", "name": "get_progress_state", "positional": []},
+      "required": false,
+      "fallback": "The /mobile/ws/progress stream (native app Live Activity) sends nothing: each snapshot failure is caught and skipped. The web app's own progress comes from /ws and is unaffected.",
+      "since": "v0.3.45",
+      "callers": [{"file": "mobile_progress_ws.py", "needle": "from comfy_execution.progress import get_progress_state, NodeState"}]
+    },
+    {
+      "id": "py.comfy_execution.progress.NodeState",
+      "check": {"kind": "enum", "module": "comfy_execution.progress", "class": "NodeState", "names": ["Running", "Finished", "Error"]},
+      "required": false,
+      "fallback": "As get_progress_state.",
+      "since": "v0.3.45",
+      "callers": [{"file": "mobile_progress_ws.py", "needle": "done_states = (NodeState.Finished, NodeState.Error)"}]
+    },
+    {
+      "id": "py.comfy_execution.progress.ProgressRegistry",
+      "check": {"kind": "attrs", "module": "comfy_execution.progress", "class": "ProgressRegistry", "names": ["prompt_id", "nodes", "dynprompt"]},
+      "required": false,
+      "fallback": "As get_progress_state; dynprompt is read with getattr and only feeds the node total and name.",
+      "since": "v0.3.45",
+      "callers": [{"file": "mobile_progress_ws.py", "needle": "registry.nodes.items()"}]
+    },
+    {
+      "id": "py.comfy_execution.graph.DynamicPrompt",
+      "check": {"kind": "methods", "module": "comfy_execution.graph", "class": "DynamicPrompt", "names": ["get_node", "all_node_ids"]},
+      "required": false,
+      "fallback": "Progress stream reports total 0 and no node name.",
+      "since": "v0.1.0",
+      "callers": [{"file": "mobile_progress_ws.py", "needle": "total = len(dynprompt.all_node_ids())"}]
+    },
+    {
+      "id": "py.folder_paths.functions",
+      "check": {"kind": "functions", "module": "folder_paths", "names": ["get_user_directory", "get_input_directory", "get_output_directory", "get_temp_directory", "get_folder_paths"]},
+      "runtime": {"call": ["get_user_directory", "get_input_directory", "get_output_directory", "get_temp_directory"], "returns": "str"},
+      "required": true,
+      "since": "v0.2.3",
+      "note": "get_user_directory is the newest of these (v0.2.3); every store under user/ is resolved through it.",
+      "callers": [
+        {"file": "mobile_common.py", "needle": "import folder_paths"},
+        {"file": "mobile_routes_models.py", "needle": "folder_paths.get_folder_paths(key)"},
+        {"file": "mobile_bootstrap.py", "needle": "folder_paths.get_temp_directory()"}
+      ]
+    },
+    {
+      "id": "py.folder_paths.tables",
+      "check": {"kind": "names", "module": "folder_paths", "names": ["folder_names_and_paths", "filename_list_cache", "models_dir", "base_path"]},
+      "runtime": {"types": {"folder_names_and_paths": "dict", "filename_list_cache": "dict", "models_dir": "str", "base_path": "str"}, "folder_entry_is_paths_first": "folder_names_and_paths"},
+      "required": true,
+      "since": "v0.0.1",
+      "note": "folder_names_and_paths values are read as (paths, extensions) with the paths first.",
+      "callers": [
+        {"file": "mobile_models_tree.py", "needle": "for name, entry in folder_paths.folder_names_and_paths.items():"},
+        {"file": "mobile_models_tree.py", "needle": "os.path.realpath(folder_paths.models_dir)"}
+      ]
+    },
+    {
+      "id": "py.protocol.BinaryEventTypes",
+      "check": {"kind": "consts", "modules": ["protocol", "server"], "class": "BinaryEventTypes", "values": {"PREVIEW_IMAGE": 1}},
+      "required": true,
+      "since": "v0.0.1",
+      "note": "The binary websocket envelope: big-endian u32 type, then for type 1 a u32 image format and the image.",
+      "callers": [{"file": "src/hooks/useWebSocket/binaryPreview.ts", "needle": "const type = view.getUint32(0, false);"}]
+    },
+    {
+      "id": "py.protocol.BinaryEventTypes.TEXT",
+      "check": {"kind": "consts", "modules": ["protocol", "server"], "class": "BinaryEventTypes", "values": {"TEXT": 3}},
+      "required": false,
+      "fallback": "A server without it never sends text frames, so there is nothing to decode.",
+      "since": "v0.3.34",
+      "note": "Type 3: a u32 node-id length, the node id and the text.",
+      "callers": [{"file": "src/hooks/useWebSocket/binaryPreview.ts", "needle": "if (type === 3) {"}]
+    },
+
+    {
+      "id": "route.ws",
+      "check": {"kind": "route", "method": "GET", "path": "/ws"},
+      "required": true,
+      "since": "v0.0.1",
+      "note": "clientIdentity.ts also sends a plain GET (no upgrade) to read comfyui-multiuser's 409 socket_id_in_use; stock answers it 400 without registering a socket.",
+      "callers": [
+        {"file": "src/api/client/base.ts", "needle": "/ws?clientId=${encodeURIComponent(clientId)}"},
+        {"file": "src/api/client/clientIdentity.ts", "needle": "fetch(`/ws?clientId=${encodeURIComponent(id)}`"}
+      ]
+    },
+    {
+      "id": "route.object_info",
+      "check": {"kind": "route", "method": "GET", "path": "/object_info"},
+      "required": true,
+      "since": "v0.0.1",
+      "live": {"node_types": ["KSampler", "CheckpointLoaderSimple", "LoadImage", "SaveImage", "PreviewImage", "EmptyLatentImage", "CLIPTextEncode", "LoraLoader", "VAEDecode", "EmptyImage"], "type_fields": ["input", "output", "output_name", "name", "display_name", "category", "output_node"], "input_order": "optional"},
+      "note": "Every node type the app special-cases must be present with input.required and an output list; combo inputs may be the legacy [[options], {...}] or the V3 [\"COMBO\", {options: [...]}] shape, and both are accepted.",
+      "callers": [
+        {"file": "src/api/client/base.ts", "needle": "fetch(`/api/object_info`"},
+        {"file": "mobile_object_info.py", "needle": "path == '/object_info' or path.startswith('/object_info/')"}
+      ]
+    },
+    {
+      "id": "route.prompt.post",
+      "check": {"kind": "route", "method": "POST", "path": "/prompt"},
+      "required": true,
+      "since": "v0.0.1",
+      "live": {"response_fields": ["prompt_id", "number"]},
+      "callers": [
+        {"file": "src/api/client/queue.ts", "needle": "fetch('/api/prompt', {"},
+        {"file": "mobile_telemetry.py", "needle": "request.path in (\"/prompt\", \"/api/prompt\")"}
+      ]
+    },
+    {
+      "id": "route.queue.get",
+      "check": {"kind": "route", "method": "GET", "path": "/queue"},
+      "required": true,
+      "since": "v0.0.1",
+      "live": {"response_fields": ["queue_running", "queue_pending"]},
+      "callers": [{"file": "src/api/client/queue.ts", "needle": "fetch(`/api/queue`, { cache: 'no-store' })"}]
+    },
+    {
+      "id": "route.queue.post",
+      "check": {"kind": "route", "method": "POST", "path": "/queue"},
+      "required": true,
+      "since": "v0.0.1",
+      "note": "Body {clear: true} or {delete: [prompt_id]}.",
+      "callers": [{"file": "src/api/client/queue.ts", "needle": "body: JSON.stringify({ delete: [promptId] })"}]
+    },
+    {
+      "id": "route.history.get",
+      "check": {"kind": "route", "method": "GET", "path": "/history"},
+      "required": true,
+      "since": "v0.0.1",
+      "live": {"entry_fields": ["prompt", "outputs", "status"], "status_fields": ["status_str", "completed", "messages"], "output_image_fields": ["filename", "subfolder", "type"]},
+      "callers": [{"file": "src/api/client/queue.ts", "needle": "`/api/history?max_items=${maxItems}`"}]
+    },
+    {
+      "id": "route.history.item",
+      "check": {"kind": "route", "method": "GET", "path": "/history/{prompt_id}"},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [{"file": "src/api/client/queue.ts", "needle": "`/api/history/${encodeURIComponent(promptId)}`"}]
+    },
+    {
+      "id": "route.history.post",
+      "check": {"kind": "route", "method": "POST", "path": "/history"},
+      "required": true,
+      "since": "v0.0.1",
+      "note": "Body {clear: true} or {delete: [prompt_id]}.",
+      "callers": [{"file": "src/api/client/queue.ts", "needle": "const response = await fetch(`/api/history`, {"}]
+    },
+    {
+      "id": "route.interrupt",
+      "check": {"kind": "route", "method": "POST", "path": "/interrupt"},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [{"file": "src/api/client/queue.ts", "needle": "fetch(`/api/interrupt`, {"}]
+    },
+    {
+      "id": "py.execution.PromptQueue.interrupt_if_running",
+      "check": {"kind": "method", "module": "execution", "class": "PromptQueue", "name": "interrupt_if_running", "positional": ["prompt_id"]},
+      "required": false,
+      "fallback": "Before v0.26.0 /interrupt ignores the prompt_id in the body and stops whatever is running, so a late Stop can stop the next job instead.",
+      "since": "v0.26.0",
+      "callers": [{"file": "src/api/client/queue.ts", "needle": "body: promptId ? JSON.stringify({ prompt_id: promptId }) : undefined,"}]
+    },
+    {
+      "id": "route.view",
+      "check": {"kind": "route", "method": "GET", "path": "/view"},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [{"file": "src/api/client/base.ts", "needle": "const url = `/view?filename="}]
+    },
+    {
+      "id": "route.upload.image",
+      "check": {"kind": "route", "method": "POST", "path": "/upload/image"},
+      "required": true,
+      "since": "v0.0.1",
+      "live": {"response_fields": ["name", "subfolder", "type"]},
+      "callers": [{"file": "src/api/client/assets.ts", "needle": "fetch(`/upload/image`, {"}]
+    },
+    {
+      "id": "route.upload.mask",
+      "check": {"kind": "route", "method": "POST", "path": "/upload/mask"},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [{"file": "src/api/client/assets.ts", "needle": "uploadClipspaceLayer('/upload/mask', blob, filename, originalRef, options)"}]
+    },
+    {
+      "id": "route.system_stats",
+      "check": {"kind": "route", "method": "GET", "path": "/system_stats"},
+      "required": true,
+      "since": "v0.0.1",
+      "live": {"system_fields": ["os", "ram_total", "ram_free", "comfyui_version", "python_version", "pytorch_version", "embedded_python", "argv"], "device_fields": ["name", "type", "index", "vram_total", "vram_free", "torch_vram_total", "torch_vram_free"]},
+      "callers": [{"file": "src/api/client/system.ts", "needle": "fetch(`/system_stats`, { cache: 'no-store' })"}]
+    },
+    {
+      "id": "route.embeddings",
+      "check": {"kind": "route", "method": "GET", "path": "/embeddings"},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [{"file": "src/api/customScriptsClient.ts", "needle": "fetchNameList('/api/embeddings')"}]
+    },
+    {
+      "id": "route.extensions",
+      "check": {"kind": "route", "method": "GET", "path": "/extensions"},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [{"file": "src/domHost/loader.ts", "needle": "fetch('/api/extensions', { cache: 'no-store' })"}]
+    },
+    {
+      "id": "route.models",
+      "check": {"kind": "route", "method": "GET", "path": "/models"},
+      "required": true,
+      "since": "v0.2.3",
+      "callers": [{"file": "src/domHost/runtime/app.ts", "needle": "this.fetchApi('/models')"}]
+    },
+    {
+      "id": "route.models.folder",
+      "check": {"kind": "route", "method": "GET", "path": "/models/{folder}"},
+      "required": true,
+      "since": "v0.1.0",
+      "callers": [{"file": "src/domHost/runtime/app.ts", "needle": "this.fetchApi(`/models/${encodeURIComponent(folder)}`)"}]
+    },
+    {
+      "id": "route.userdata.list_v2",
+      "check": {"kind": "route", "method": "GET", "path": "/v2/userdata"},
+      "required": true,
+      "since": "v0.3.31",
+      "live": {"item_fields": ["name", "path", "type"]},
+      "note": "A 404 is read as an empty list, so a server without it shows no saved workflows: treated as required.",
+      "callers": [{"file": "src/api/client/userWorkflowList.ts", "needle": "fetch('/api/v2/userdata?path=workflows'"}]
+    },
+    {
+      "id": "route.userdata.get",
+      "check": {"kind": "route", "method": "GET", "path": "/userdata/{file}"},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [{"file": "src/api/client/workflows.ts", "needle": "fetch(`/api/userdata/${encodeUserDataPath('workflows/' + filename)}`, {"}]
+    },
+    {
+      "id": "route.userdata.post",
+      "check": {"kind": "route", "method": "POST", "path": "/userdata/{file}"},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [{"file": "src/api/client/workflows.ts", "needle": "`/api/userdata/${encodeUserDataPath(path)}?overwrite=true`"}]
+    },
+    {
+      "id": "route.userdata.delete",
+      "check": {"kind": "route", "method": "DELETE", "path": "/userdata/{file}"},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [{"file": "src/api/client/workflows.ts", "needle": "fetch(`/api/userdata/${encodeUserDataPath('workflows/' + filename)}`, {"}]
+    },
+    {
+      "id": "route.userdata.move",
+      "check": {"kind": "route", "method": "POST", "path": "/userdata/{file}/move/{dest}"},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [{"file": "src/api/client/workflows.ts", "needle": "/api/userdata/${src}/move/${dest}?overwrite=false"}]
+    },
+    {
+      "id": "route.settings",
+      "check": {"kind": "route", "method": "GET", "path": "/settings"},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [{"file": "src/api/comfySettingsClient.ts", "needle": "fetch('/api/settings', { cache: 'no-store' })"}]
+    },
+    {
+      "id": "route.settings.id.get",
+      "check": {"kind": "route", "method": "GET", "path": "/settings/{id}"},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [{"file": "src/api/comfySettingsClient.ts", "needle": "const settingUrl = (id: string) => `/api/settings/${encodeURIComponent(id)}`;"}]
+    },
+    {
+      "id": "route.settings.id.post",
+      "check": {"kind": "route", "method": "POST", "path": "/settings/{id}"},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [{"file": "src/api/comfySettingsClient.ts", "needle": "const response = await fetch(settingUrl(id), {"}]
+    },
+    {
+      "id": "route.workflow_templates",
+      "check": {"kind": "route", "method": "GET", "path": "/workflow_templates"},
+      "required": false,
+      "fallback": "The custom-node template section of the template browser fails to load; core templates are separate.",
+      "since": "v0.3.11",
+      "callers": [{"file": "src/api/client/workflows.ts", "needle": "fetch(`/api/workflow_templates`)"}]
+    },
+    {
+      "id": "route.default_workflow",
+      "check": {"kind": "route", "method": "GET", "path": "/default_workflow"},
+      "required": false,
+      "fallback": "A 404/405 makes the app build its own starter workflow (buildStarterWorkflow).",
+      "since": "v0.41.0",
+      "callers": [{"file": "src/api/client/workflows.ts", "needle": "if (response.status === 404 || response.status === 405) return buildStarterWorkflow(nodeTypes);"}]
+    },
+    {
+      "id": "route.internal.logs.raw",
+      "check": {"kind": "route", "method": "GET", "path": "/internal/logs/raw", "source_path": "/logs/raw"},
+      "required": false,
+      "fallback": "The server log viewer shows an error; nothing else depends on it.",
+      "since": "v0.3.0",
+      "live": {"response_fields": ["entries"]},
+      "callers": [{"file": "src/api/client/system.ts", "needle": "fetch(`/internal/logs/raw`, { cache: 'no-store' })"}]
+    },
+    {
+      "id": "route.internal.logs.subscribe",
+      "check": {"kind": "route", "method": "PATCH", "path": "/internal/logs/subscribe", "source_path": "/logs/subscribe"},
+      "required": false,
+      "fallback": "The log viewer does not follow new output.",
+      "since": "v0.3.0",
+      "callers": [{"file": "src/api/client/system.ts", "needle": "fetch(`/internal/logs/subscribe`, {"}]
+    },
+    {
+      "id": "route.templates.index",
+      "check": {"kind": "live_only"},
+      "required": false,
+      "fallback": "Served from the comfyui-workflow-templates package, not ComfyUI's source; missing means no core templates in the browser.",
+      "since": "package",
+      "callers": [{"file": "src/api/client/workflows.ts", "needle": "const CORE_TEMPLATE_INDEX_PATH = '/templates/index.json';"}]
+    },
+
+    {
+      "id": "ws.status",
+      "check": {"kind": "ws_event", "event": "status"},
+      "required": true,
+      "since": "v0.0.1",
+      "live": {"fields": ["status"], "path_fields": [["status", "exec_info", "queue_remaining"]], "first_has_sid": true},
+      "callers": [{"file": "src/hooks/useWebSocket.ts", "needle": "statusMsg.data.status.exec_info.queue_remaining"}]
+    },
+    {
+      "id": "ws.execution_start",
+      "check": {"kind": "ws_event", "event": "execution_start"},
+      "required": true,
+      "since": "v0.0.1",
+      "live": {"fields": ["prompt_id", "timestamp"]},
+      "callers": [{"file": "src/hooks/useHistory.ts", "needle": "msgType === 'execution_start' && msgData.timestamp"}]
+    },
+    {
+      "id": "ws.execution_cached",
+      "check": {"kind": "ws_event", "event": "execution_cached"},
+      "required": true,
+      "since": "v0.0.1",
+      "live": {"fields": ["nodes", "prompt_id"]},
+      "callers": [
+        {"file": "src/hooks/useWebSocket.ts", "needle": "case 'execution_cached': {"},
+        {"file": "mobile_progress_ws.py", "needle": "if event == \"execution_cached\" and isinstance(data, dict):"}
+      ]
+    },
+    {
+      "id": "ws.executing",
+      "check": {"kind": "ws_event", "event": "executing"},
+      "required": true,
+      "since": "v0.0.1",
+      "live": {"fields": ["node", "prompt_id"]},
+      "callers": [{"file": "src/hooks/useWebSocket.ts", "needle": "const nodeId = execMsg.data.node;"}]
+    },
+    {
+      "id": "ws.executed",
+      "check": {"kind": "ws_event", "event": "executed"},
+      "required": true,
+      "since": "v0.0.1",
+      "live": {"fields": ["node", "prompt_id", "output"]},
+      "callers": [{"file": "src/hooks/useWebSocket.ts", "needle": "const { node, prompt_id, output } = executedMsg.data;"}]
+    },
+    {
+      "id": "ws.execution_success",
+      "check": {"kind": "ws_event", "event": "execution_success"},
+      "required": true,
+      "since": "v0.0.3",
+      "live": {"fields": ["prompt_id", "timestamp"]},
+      "callers": [{"file": "src/hooks/useHistory.ts", "needle": "msgType === 'execution_success'"}]
+    },
+    {
+      "id": "ws.execution_error",
+      "check": {"kind": "ws_event", "event": "execution_error"},
+      "required": true,
+      "since": "v0.0.1",
+      "live": {"fields": ["prompt_id", "node_id", "node_type", "exception_message"]},
+      "callers": [{"file": "src/hooks/useWebSocket.ts", "needle": "asText(errorData.exception_message)"}]
+    },
+    {
+      "id": "ws.execution_interrupted",
+      "check": {"kind": "ws_event", "event": "execution_interrupted"},
+      "required": true,
+      "since": "v0.0.1",
+      "callers": [{"file": "src/hooks/useHistory.ts", "needle": "msgType === 'execution_interrupted'"}]
+    },
+    {
+      "id": "ws.progress",
+      "check": {"kind": "ws_event", "event": "progress"},
+      "required": true,
+      "since": "v0.0.1",
+      "note": "Only a sampler emits it, and the live layer queues no model, so its fields are checked statically only.",
+      "callers": [{"file": "src/hooks/useWebSocket.ts", "needle": "const { value, max, node, prompt_id } = progressMsg.data;"}]
+    },
+    {
+      "id": "ws.logs",
+      "check": {"kind": "ws_event", "event": "logs"},
+      "required": false,
+      "fallback": "As /internal/logs/subscribe.",
+      "since": "v0.3.0",
+      "callers": [{"file": "src/hooks/useWebSocket.ts", "needle": "case 'logs': {"}]
+    }
+  ]
+}

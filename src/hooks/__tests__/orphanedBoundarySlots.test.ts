@@ -9,21 +9,16 @@ vi.mock('@/api/client', async (importOriginal) => {
 });
 
 /**
- * Deleting a node inside a subgraph must take its orphaned boundary slot with
- * it — or stock rotates every promoted value after that slot.
+ * Deleting the node behind a promoted widget (or unplugging its interior link)
+ * keeps the boundary slot, as stock does: SubgraphNode's `input-disconnected`
+ * handler only demotes it, so the instance stops serializing a value for it and
+ * every promoted value after it moves up one. The slot itself goes only when
+ * the user removes it.
  *
- * Whether a slot is widget-backed is derived from its INTERIOR link on both
- * sides. Stock has no fallback: a slot whose link no longer resolves to an
- * inner input carrying `widget` consumes NO `widgets_values` entry, so
- * everything after it shifts up one. Mobile's resolver falls back to a type
- * check (deliberately — the issue-#69 truncated-serialization shape needs it),
- * so mobile keeps counting the dead slot and the two frontends read different
- * values from the same file.
- *
- * THE TEST TRAP, learned the hard way: never assert this through mobile's own
- * accessors (`getPlaceholderValueIndexForBoundarySlot` and friends) — the
- * writer and the reader share the fallback predicate, so they agree with each
- * other whether or not the file is right. `stockValueMapping` below models
+ * THE TEST TRAP, learned the hard way: never assert the values through
+ * mobile's own accessors (`getPlaceholderValueIndexForBoundarySlot` and
+ * friends) — the writer and the reader share one predicate, so they agree with
+ * each other whether or not the file is right. `stockValueMapping` below models
  * stock's rule inline instead: a boundary input consumes a value only if some
  * interior link resolves to an inner input carrying `widget`, values taken in
  * boundary order.
@@ -197,18 +192,19 @@ function loadWorkflow(workflow: Workflow) {
 const defById = (id: string) =>
   useWorkflowStore.getState().workflow!.definitions!.subgraphs!.find((sg) => sg.id === id)!;
 
-describe('deleting the node behind a promoted widget removes its boundary slot', () => {
+describe('deleting the node behind a promoted widget keeps its boundary slot', () => {
   beforeEach(() => loadWorkflow(makeWorkflow()));
 
-  it('drops the orphaned slot and keeps each instance on its OWN surviving values', () => {
+  it('keeps the orphaned slot and each instance on its OWN surviving values', () => {
     useWorkflowStore.getState().deleteNode(innerKey(100), false);
 
     const def = defById(SG);
-    expect((def.inputs ?? []).map((slot) => slot.name)).toEqual(['cfg']);
+    expect((def.inputs ?? []).map((slot) => slot.name)).toEqual(['width', 'cfg']);
 
     // Read through stock's rule, never mobile's resolver.
     const workflow = useWorkflowStore.getState().workflow!;
     const rootInstance = workflow.nodes.find((n) => n.id === 20)!;
+    expect(rootInstance.widgets_values).toEqual([7]);
     expect(stockValueMapping(def, rootInstance.widgets_values as unknown[]))
       .toEqual({ cfg: 7 });
     const nestedInstance = defById(OUTER).nodes.find((n) => n.id === 30)!;
@@ -216,56 +212,60 @@ describe('deleting the node behind a promoted widget removes its boundary slot',
       .toEqual({ cfg: 3 });
   });
 
-  it('every surviving widget-backed slot resolves through a real interior link', () => {
+  it('demotes the orphaned slot on every instance: its input loses the widget', () => {
     useWorkflowStore.getState().deleteNode(innerKey(100), false);
 
-    const def = defById(SG);
-    for (const [index, slot] of (def.inputs ?? []).entries()) {
-      const resolves = (def.links ?? []).some((link) =>
-        link.origin_id === -10
-        && link.origin_slot === index
-        && (def.nodes ?? []).find((n) => n.id === link.target_id)
-          ?.inputs?.[link.target_slot]?.widget?.name != null);
-      expect(resolves, `slot ${slot.name} must not survive on the type fallback`).toBe(true);
-    }
+    const workflow = useWorkflowStore.getState().workflow!;
+    const rootInstance = workflow.nodes.find((n) => n.id === 20)!;
+    expect(rootInstance.inputs.map((input) => input.name)).toEqual(['width', 'cfg']);
+    expect(rootInstance.inputs[0].widget).toBeUndefined();
+    expect(rootInstance.inputs[1].widget).toEqual({ name: 'cfg' });
+    const nestedInstance = defById(OUTER).nodes.find((n) => n.id === 30)!;
+    expect(nestedInstance.inputs[0].widget).toBeUndefined();
   });
 
-  it('disconnecting the interior link prunes the slot the same way', () => {
+  it('disconnecting the interior link keeps the slot the same way', () => {
     useWorkflowStore.getState().disconnectInput(innerKey(100), 0);
 
     const def = defById(SG);
-    expect((def.inputs ?? []).map((slot) => slot.name)).toEqual(['cfg']);
+    expect((def.inputs ?? []).map((slot) => slot.name)).toEqual(['width', 'cfg']);
+    expect(def.inputs![0].linkIds ?? []).toEqual([]);
     const rootInstance = useWorkflowStore.getState().workflow!.nodes.find((n) => n.id === 20)!;
     expect(stockValueMapping(def, rootInstance.widgets_values as unknown[]))
       .toEqual({ cfg: 7 });
   });
+
+  it('bulk delete keeps the slot too', () => {
+    useWorkflowStore.getState().deleteSelectedItems([innerKey(100), innerKey(101)]);
+
+    const def = defById(SG);
+    expect((def.inputs ?? []).map((slot) => slot.name)).toEqual(['width', 'cfg']);
+  });
 });
 
-describe('what the prune must NOT touch', () => {
+describe('what the demotion must NOT touch', () => {
   it('keeps a legacy slot that never had an interior link (issue-#69 shape)', () => {
     loadWorkflow(makeWorkflow({ legacySlot: true }));
 
     useWorkflowStore.getState().deleteNode(innerKey(100), false);
 
     const def = defById(SG);
-    expect((def.inputs ?? []).map((slot) => slot.name)).toEqual(['cfg', 'legacy_seed']);
+    expect((def.inputs ?? []).map((slot) => slot.name)).toEqual(['width', 'cfg', 'legacy_seed']);
   });
 });
 
-describe('outer wiring across a prune', () => {
-  it('drops the wire into the orphaned slot and re-seats the survivor', () => {
+describe('outer wiring across a demotion', () => {
+  it('keeps the wire into the orphaned slot and leaves the survivor where it was', () => {
     loadWorkflow(makeWorkflow({ outerLinks: true }));
 
     useWorkflowStore.getState().deleteNode(innerKey(100), false);
 
     const workflow = useWorkflowStore.getState().workflow!;
     const placeholder = workflow.nodes.find((n) => n.id === 20)!;
-    expect(placeholder.inputs.map((input) => input.name)).toEqual(['cfg']);
-    // The cfg feed survives, addressed at its NEW slot index.
-    expect(placeholder.inputs[0].link).toBe(71);
-    const cfgLink = (workflow.links ?? []).find((link) => link[0] === 71);
-    expect(cfgLink?.[4]).toBe(0);
-    // The width feed has nothing to feed; it must be gone, not dangling.
-    expect((workflow.links ?? []).some((link) => link[0] === 70)).toBe(false);
+    expect(placeholder.inputs.map((input) => input.name)).toEqual(['width', 'cfg']);
+    expect(placeholder.inputs[0].link).toBe(70);
+    expect(placeholder.inputs[1].link).toBe(71);
+    expect((workflow.links ?? []).find((link) => link[0] === 70)?.[4]).toBe(0);
+    expect((workflow.links ?? []).find((link) => link[0] === 71)?.[4]).toBe(1);
   });
 });

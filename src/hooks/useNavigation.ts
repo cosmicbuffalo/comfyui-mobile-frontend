@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
+import { accountLocalStorage } from '@/utils/accountLocalStorage';
 
 export type PanelMode = 'workflow' | 'queue' | 'outputs';
 
@@ -18,7 +19,7 @@ export const useNavigationStore = create<NavigationState>()(
     }),
     {
       name: 'navigation-storage',
-      storage: createJSONStorage(() => localStorage),
+      storage: createJSONStorage(accountLocalStorage),
       partialize: (state) => ({
         currentPanel: state.currentPanel
       })

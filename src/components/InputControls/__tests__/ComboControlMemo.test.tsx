@@ -63,8 +63,8 @@ describe('ComboControl option memoization', () => {
     };
 
     act(() => root.render(<ComboControl {...sharedProps} isPinned={false} />));
-    expect(container.querySelector('.combo-control-trigger-label')?.className).toContain('pr-6');
-    expect(container.querySelector('.combo-control-chevron')?.className).toContain('w-9');
+    expect(container.querySelector('.combo-control-trigger-label')?.className).toContain('pr-7');
+    expect(container.querySelector('.combo-control-chevron')?.className).toContain('w-10');
     expect(container.querySelector('.combo-control-chevron svg')?.classList).toContain('w-5');
     expect(container.querySelector('.combo-control-pin')).toBeNull();
 

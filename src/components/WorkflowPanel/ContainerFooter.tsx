@@ -1,5 +1,6 @@
 import { themeColors } from "@/theme/colors";
 import { hexToRgba } from "@/utils/grouping";
+import { jumpScrollBehavior } from '@/hooks/useGenerationSettings';
 
 interface ContainerFooterProps {
   id: string;
@@ -24,7 +25,7 @@ export function ContainerFooter({
 }: ContainerFooterProps) {
   const handleClick = () => {
     const header = document.getElementById(headerId);
-    header?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    header?.scrollIntoView({ behavior: jumpScrollBehavior(), block: 'start' });
   };
 
   return (

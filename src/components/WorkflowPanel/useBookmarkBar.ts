@@ -26,6 +26,7 @@ import {
   nodeCardBorderSurface,
   nodeCardSurface,
 } from "@/utils/workflowSurfaceColor";
+import { jumpScrollBehavior } from "@/hooks/useGenerationSettings";
 
 /** Highest the bookmark bar may sit inside the panel. */
 const BOOKMARK_BAR_MIN_TOP = 16;
@@ -504,7 +505,7 @@ export function useBookmarkBar(deps: BookmarkBarDeps) {
     (entry: BookmarkEntry, index: number) => () => {
       if (consumeBookmarkPressIntent()) return;
       setBookmarkCycleIndex(index);
-      revealBookmarkButton(entry.itemKey, "smooth");
+      revealBookmarkButton(entry.itemKey, jumpScrollBehavior());
       navigateToBookmarkEntry(entry);
     },
     [consumeBookmarkPressIntent, revealBookmarkButton, navigateToBookmarkEntry],
@@ -527,7 +528,7 @@ export function useBookmarkBar(deps: BookmarkBarDeps) {
       // Cycling can land on a bookmark scrolled out of the gutter; start moving
       // it into view now so it has settled by the time the jump arrives and
       // flashes.
-      revealBookmarkButton(entry.itemKey, "smooth");
+      revealBookmarkButton(entry.itemKey, jumpScrollBehavior());
       navigateToBookmarkEntry(entry);
     },
     [
@@ -563,7 +564,7 @@ export function useBookmarkBar(deps: BookmarkBarDeps) {
       }
       const parentEntry = bookmarkEntryByHierarchicalKey.get(itemKey);
       if (!parentEntry) return;
-      revealBookmarkButton(parentEntry.itemKey, "smooth");
+      revealBookmarkButton(parentEntry.itemKey, jumpScrollBehavior());
       navigateToBookmarkEntry(parentEntry);
     },
     [
@@ -1061,12 +1062,12 @@ export function useBookmarkBar(deps: BookmarkBarDeps) {
         .filter((entry) => entry.getBoundingClientRect().top < listBox.top - 1)
         .pop();
       if (!clipped) {
-        list.scrollTo({ top: 0, behavior: "smooth" });
+        list.scrollTo({ top: 0, behavior: jumpScrollBehavior() });
         return;
       }
       list.scrollBy({
         top: clipped.getBoundingClientRect().top - listBox.top - BOOKMARK_EDGE_FADE,
-        behavior: "smooth",
+        behavior: jumpScrollBehavior(),
       });
       return;
     }
@@ -1074,12 +1075,12 @@ export function useBookmarkBar(deps: BookmarkBarDeps) {
       (entry) => entry.getBoundingClientRect().bottom > listBox.bottom + 1,
     );
     if (!clipped) {
-      list.scrollTo({ top: list.scrollHeight, behavior: "smooth" });
+      list.scrollTo({ top: list.scrollHeight, behavior: jumpScrollBehavior() });
       return;
     }
     list.scrollBy({
       top: clipped.getBoundingClientRect().bottom - listBox.bottom + BOOKMARK_EDGE_FADE,
-      behavior: "smooth",
+      behavior: jumpScrollBehavior(),
     });
   }, []);
 

@@ -1,7 +1,8 @@
+import type { HistoryOutputImage } from '@/api/types';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
-  getImagePreviewUrl,
   getImageUrl,
+  getImagePreviewUrl,
   getMediaThumbnailUrl,
   getPlayableVideoUrl,
 } from '@/api/client';
@@ -16,6 +17,18 @@ import {
 } from '@/utils/mediaDiagnostics';
 import { useI18n } from '@/i18n';
 import { MaskIcon } from '@/components/MaskEditor/icons';
+import { useOutputsStore } from '@/hooks/useOutputs';
+import { MediaStateControls } from '@/components/buttons/MediaStateControls';
+import { contextualFileStateActions } from '@/utils/fileStateActions';
+import { useHoverActionShortcuts } from '@/hooks/useHoverActionShortcuts';
+import {
+  FILE_STATE_FRAME_COLOR,
+  FILE_STATE_OUTLINE_CLASS,
+  REJECTED_MEDIA_CLASS,
+  STATE_FRAME_INNER_CLASS,
+  useFileStateFrame,
+  stateFrameShadow,
+} from '@/utils/fileStateOutline';
 import { VideoPlaybackUnavailable } from '@/components/VideoPlaybackUnavailable';
 
 export interface NodeCardBatchPreview {
@@ -23,23 +36,19 @@ export interface NodeCardBatchPreview {
   alt: string;
   mediaType?: 'image' | 'video';
   poster?: string;
+  /**
+   * Stable file id, set only for results that actually live on the server and
+   * can therefore be marked (see FileItem.id / getHistoryImageFileId). Absent
+   * for anything transient, which leaves the tile without state affordances.
+   */
+  fileId?: string;
 }
 
 interface NodeCardOutputPreviewProps {
   show: boolean;
   /** 3D outputs, drawn first under the same heading. */
   models?: ReactNode;
-  previewImage: {
-    filename: string;
-    subfolder: string;
-    type: string;
-    cacheToken?: string | number;
-    frame_rate?: number;
-    width?: number;
-    height?: number;
-    frame_count?: number;
-    has_audio?: boolean;
-  } | null;
+  previewImage: HistoryOutputImage | null;
   // When the node produced more than one output (a batch), these thumbnails are
   // tiled into two columns so the whole batch is visible at once. null/empty
   // falls back to the single-image preview below.
@@ -50,6 +59,7 @@ interface NodeCardOutputPreviewProps {
    * and masking it is an edit to the workflow rather than to a result.
    */
   onEditMask?: () => void;
+  editMaskLabel?: string;
   frontendPreview?: FrontendNodeMediaPreview | null;
   latentPreviewUrl?: string | null;
   // A batched run previews every image at once; `latentPreviewUrl` is the first
@@ -326,6 +336,89 @@ function FrontendMediaPlaylist({
   );
 }
 
+/**
+ * One tile of a batch result. Carries the same favorite/reject affordances the
+ * queue card gives an output — the same buttons, the same frame — so a batch
+ * can be triaged where it is looked at instead of only from the outputs panel.
+ *
+ * Subscribed here rather than in the parent on purpose: the parent renders for
+ * every node card in the workflow, and reading the state up there would
+ * re-render all of them on any favorite toggle anywhere.
+ */
+function OutputBatchTile({
+  media,
+  index,
+  onSelect,
+}: {
+  media: NodeCardBatchPreview;
+  index: number;
+  onSelect: () => void;
+}) {
+  const favorites = useOutputsStore((s) => s.favorites);
+  const rejected = useOutputsStore((s) => s.rejected);
+  const toggleFavorite = useOutputsStore((s) => s.toggleFavorite);
+  const toggleRejected = useOutputsStore((s) => s.toggleRejected);
+
+  const fileId = media.fileId;
+  const isFavorited = Boolean(fileId && favorites.includes(fileId));
+  const isRejected = Boolean(fileId && rejected.includes(fileId));
+  const outline = useFileStateFrame(isFavorited, isRejected);
+  const actions = contextualFileStateActions({
+    fileId: fileId ?? '',
+    isFavorited,
+    toggleFavorite,
+    toggleRejected,
+  });
+  // `f`/`x` while the pointer is on the tile, same as the queue card's outputs.
+  const { hoverProps } = useHoverActionShortcuts({
+    enabled: Boolean(fileId),
+    onFavorite: actions.onToggleFavorite,
+    onReject: actions.onToggleReject,
+  });
+
+  return (
+    <div className="output-batch-tile group relative" {...hoverProps}>
+      {media.mediaType === 'video' ? (
+        <WorkflowVideoPreview
+          src={media.displaySrc}
+          poster={media.poster}
+          label={`${media.alt} output ${index + 1}`}
+          autoPlay={false}
+        />
+      ) : (
+        <img
+          src={media.displaySrc}
+          alt={media.alt}
+          className={`w-full h-auto rounded-lg border border-white/10 ${isRejected ? REJECTED_MEDIA_CLASS : ''}`}
+          loading="lazy"
+          onClick={onSelect}
+        />
+      )}
+      {/* Same frame as the queue card and the viewer. The tile is a rounded
+          element in its own right, so here the clipping parent takes the
+          tile's radius rather than inheriting a card's. */}
+      {outline && (
+        <div
+          aria-hidden="true"
+          className={`output-batch-tile-frame ${FILE_STATE_OUTLINE_CLASS[outline]} pointer-events-none absolute inset-0 overflow-hidden rounded-lg`}
+        >
+          <div
+            className={STATE_FRAME_INNER_CLASS}
+            style={{ boxShadow: stateFrameShadow(FILE_STATE_FRAME_COLOR[outline]) }}
+          />
+        </div>
+      )}
+      {fileId && (
+        <MediaStateControls
+          favorited={isFavorited}
+          rejected={isRejected}
+          {...actions}
+        />
+      )}
+    </div>
+  );
+}
+
 export function NodeCardOutputPreview({
   show,
   models = null,
@@ -346,6 +439,7 @@ export function NodeCardOutputPreview({
   videoPlaybackRate = 1,
   onFrontendPreviewStateChange,
   onEditMask,
+  editMaskLabel,
 }: NodeCardOutputPreviewProps) {
   const { t } = useI18n();
   // The still image that has actually loaded. A LoadImage reference can exist
@@ -366,30 +460,9 @@ export function NodeCardOutputPreview({
     ? latentPreviewTiles
     : null;
   const previewIsVideo = Boolean(previewImage && isVideoFilename(previewImage.filename));
-  const displaySrc = previewImage && !previewIsVideo
-    ? getImagePreviewUrl(
-      previewImage.filename,
-      previewImage.subfolder,
-      previewImage.type,
-      previewImage.cacheToken,
-    )
-    : latentPreviewUrl;
-  const videoSrc = previewImage && previewIsVideo
-    ? getPlayableVideoUrl(getImageUrl(
-      previewImage.filename,
-      previewImage.subfolder,
-      previewImage.type,
-      previewImage.cacheToken,
-    ))
-    : null;
-  const videoPoster = previewImage && previewIsVideo
-    ? getMediaThumbnailUrl(
-      previewImage.filename,
-      previewImage.subfolder,
-      previewImage.type,
-      previewImage.cacheToken,
-    )
-    : null;
+  const displaySrc = previewImage && !previewIsVideo ? getImagePreviewUrl(previewImage.filename, previewImage.subfolder, previewImage.type, previewImage.cacheToken) : latentPreviewUrl;
+  const videoSrc = previewImage && previewIsVideo ? getPlayableVideoUrl(getImageUrl(previewImage.filename, previewImage.subfolder, previewImage.type, previewImage.cacheToken)) : null;
+  const videoPoster = previewImage && previewIsVideo ? getMediaThumbnailUrl(previewImage.filename, previewImage.subfolder, previewImage.type, previewImage.cacheToken) : undefined;
 
   if (!show || (
     !previewImage && !previewText && !latentPreviewUrl && !isTiled && !frontendPreview && !models
@@ -404,27 +477,15 @@ export function NodeCardOutputPreview({
       {isTiled ? (
         <div className="output-batch-grid grid grid-cols-2 gap-2">
           {previewImages!.map((media, i) => (
-            media.mediaType === 'video' ? (
-              <WorkflowVideoPreview
-                key={media.displaySrc}
-                src={media.displaySrc}
-                poster={media.poster}
-                label={`${media.alt} output ${i + 1}`}
-                autoPlay={false}
-              />
-            ) : (
-              <img
-                key={media.displaySrc}
-                src={media.displaySrc}
-                alt={media.alt}
-                className="w-full h-auto rounded-lg border border-white/10"
-                loading="lazy"
-                onClick={() => onPreviewImageClick?.(i)}
-              />
-            )
+            <OutputBatchTile
+              key={media.displaySrc}
+              media={media}
+              index={i}
+              onSelect={() => onPreviewImageClick?.(i)}
+            />
           ))}
         </div>
-      ) : videoSrc && videoPoster ? (
+      ) : videoSrc ? (
         <WorkflowVideoPreview
           key={videoSrc}
           src={videoSrc}
@@ -489,7 +550,7 @@ export function NodeCardOutputPreview({
               className="node-card-edit-mask absolute right-2 top-2 flex items-center gap-2 rounded-lg border border-white/20 bg-slate-950/80 px-3 py-2.5 text-sm font-medium text-slate-100 backdrop-blur-sm"
             >
               <MaskIcon className="h-5 w-5" />
-              {t('Edit mask')}
+              {editMaskLabel ?? t('Edit mask')}
             </button>
           )}
           {isExecuting && overallProgress !== null && (

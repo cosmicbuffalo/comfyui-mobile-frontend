@@ -76,3 +76,12 @@ def test_previews_cache_hard_only_with_a_cache_bust_token(tmp_path, monkeypatch)
     assert get(routes.api_get_preview, filename='ref.png', type='input', cb='7') == 'public, max-age=86400'
     assert get(routes.api_get_thumbnail, filename='ref.png', source='input') == 'no-cache'
     assert get(routes.api_get_thumbnail, filename='ref.png', source='input', cb='7') == 'public, max-age=86400'
+
+    monkeypatch.setattr(routes._mobile_auth, 'is_enabled', lambda: True)
+    monkeypatch.setattr(routes, '_read_denied_async', _allow_read)
+    assert get(routes.api_get_preview, filename='ref.png', type='input', cb='7') == 'private, no-store'
+    assert get(routes.api_get_thumbnail, filename='ref.png', source='input', cb='7') == 'private, no-store'
+
+
+async def _allow_read(*_args):
+    return False

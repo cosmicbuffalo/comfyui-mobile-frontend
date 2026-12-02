@@ -38,8 +38,9 @@ export function useDismissOnOutsideClick({
 }: DismissOnOutsideClickOptions) {
   // A menu belongs to the panel it was opened on. Panels stay mounted as you
   // swipe between them, so without this an open menu rides along and sits over
-  // the outputs or the queue with nothing underneath it to act on.
-  const currentPanel = useNavigationStore((s) => s.currentPanel);
+  // the outputs or the queue with nothing underneath it to act on. A closed
+  // menu reads nothing, so switching panels re-renders only open ones.
+  const currentPanel = useNavigationStore((s) => (open ? s.currentPanel : null));
   const openedOnPanel = useRef(currentPanel);
   const openedAtRef = useRef(0);
   useEffect(() => {

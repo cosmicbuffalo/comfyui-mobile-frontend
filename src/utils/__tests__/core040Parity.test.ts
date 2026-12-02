@@ -68,7 +68,10 @@ it('switches a DynamicCombo away from and back to an option holding a group with
   expect(off.node.widgets_values).toEqual(['off', 9]);
   expect(buildWorkflowPromptInputs(workflow(off.node), { Switched: comboType }, off.node, 'Switched', new Set([1]), null)).toEqual({ mode: 'off', tail: 9 });
   const on = rebuildDynamicComboNode(off.node, comboType, 'mode', comboType.input!.required!.mode, 0, 'on')!;
-  expect(on.node.widgets_values).toEqual(['on', 1, 'a.safetensors', 1, true, 9]);
+  // Stock puts back what the option held when it was switched away.
+  expect(on.node.widgets_values).toEqual(['on', 2, 'a.safetensors', 0.25, true, 'b.safetensors', 0.5, false, 9]);
+  const reloaded = JSON.parse(JSON.stringify(off.node)) as typeof off.node;
+  expect(rebuildDynamicComboNode(reloaded, comboType, 'mode', comboType.input!.required!.mode, 0, 'on')!.node.widgets_values).toEqual(['on', 1, 'a.safetensors', 1, true, 9]);
 });
 
 describe('camera widget serialization', () => {
@@ -94,8 +97,8 @@ it('retains 3D output camera/transform metadata in the same order as the files',
 
 it('shows Preview3D\'s legacy result as an output-folder model with its camera', () => {
   const camera = { position: { x: 3, y: 2, z: 4 }, target: { x: 0, y: 0, z: 0 }, zoom: 1, cameraType: 'perspective' };
-  const files = collectExecutedMediaOutputs({ result: ['showcase\\knot.glb', camera, null] }, 'run-2');
-  expect(files).toEqual([{ filename: 'knot.glb', subfolder: 'showcase', type: 'output', cacheToken: 'run-2', model3d: { camera, transform: undefined } }]);
+  const files = collectExecutedMediaOutputs({ result: ['example-outputs\\knot.glb', camera, null] }, 'run-2');
+  expect(files).toEqual([{ filename: 'knot.glb', subfolder: 'example-outputs', type: 'output', cacheToken: 'run-2', model3d: { camera, transform: undefined } }]);
   expect(collectExecutedMediaOutputs({ result: ['not a model'] }, 'run-3')).toEqual([]);
 });
 
@@ -129,5 +132,48 @@ describe('the new 3D nodes', () => {
     expect(getWidgetDefinitions({ Preview3DAdvanced: preview }, n).map(w => [w.name, w.widgetIndex])).toEqual([['width', 1], ['height', 2]]);
     const inputs = buildWorkflowPromptInputs(workflow(n), { Preview3DAdvanced: preview }, n, n.type, new Set([1]), null);
     expect(inputs).toMatchObject({ viewport_state: '', width: 800, height: 600 });
+  });
+
+  // Core Load3D: stock's LOAD_3D widget adds three buttons ahead of the viewport
+  // when the node has a model_file widget, and saves their values.
+  const load3d = { name: 'Load3D', display_name: 'Load 3D', description: '', python_module: 'comfy_extras.nodes_load_3d', category: '3d', output_name: [], output: [],
+    input: { required: { model_file: ['COMBO', { options: ['none', '3d/a.glb'], file_upload: true }], image: ['LOAD_3D', {}], width: ['INT', { default: 1024, min: 1, max: 4096 }], height: ['INT', { default: 1024, min: 1, max: 4096 }] } },
+    input_order: { required: ['model_file', 'image', 'width', 'height'] } } as unknown as NodeTypeDefinition;
+  const load3dAdvanced = { ...load3d, name: 'Load3DAdvanced', input: { required: { model_file: load3d.input.required!.model_file, viewport_state: ['LOAD_3D', {}], width: load3d.input.required!.width, height: load3d.input.required!.height } },
+    input_order: { required: ['model_file', 'viewport_state', 'width', 'height'] } } as unknown as NodeTypeDefinition;
+  const widgetInputs = (names: string[], types: string[]) => names.map((name, i) => ({ name, type: types[i], link: null, widget: { name } }));
+  const stockLoad3d = (values: unknown[]): WorkflowNode => ({ ...node(values), type: 'Load3D',
+    inputs: widgetInputs(['model_file', 'image', 'width', 'height'], ['COMBO', 'LOAD_3D', 'INT', 'INT']) });
+
+  it('reads and sends a stock Load3D past its saved button values', () => {
+    const n = stockLoad3d(['3d/a.glb', 'upload3dmodel', 'uploadExtraResources', 'clear', '', 800, 600]);
+    expect(getWidgetDefinitions({ Load3D: load3d }, n).map(w => [w.name, w.widgetIndex, w.value]))
+      .toEqual([['width', 5, 800], ['height', 6, 600]]);
+    const inputs = buildWorkflowPromptInputs(workflow(n), { Load3D: load3d }, n, n.type, new Set([1]), null);
+    expect(inputs).toEqual({ model_file: '3d/a.glb', image: '', width: 800, height: 600 });
+  });
+
+  it('still reads a Load3D saved without the buttons in schema order', () => {
+    const n = stockLoad3d(['none', '', 800, 600]);
+    expect(getWidgetDefinitions({ Load3D: load3d }, n).map(w => [w.name, w.widgetIndex])).toEqual([['width', 2], ['height', 3]]);
+    // A node mobile created before holding its viewport as a plain socket.
+    const socket: WorkflowNode = { ...n, widgets_values: ['none', 800, 600], inputs: [{ name: 'image', type: 'LOAD_3D', link: null }] };
+    expect(getWidgetDefinitions({ Load3D: load3d }, socket).map(w => [w.name, w.widgetIndex])).toEqual([['width', 1], ['height', 2]]);
+    expect(buildWorkflowPromptInputs(workflow(socket), { Load3D: load3d }, socket, socket.type, new Set([1]), null)).toMatchObject({ width: 800, height: 600 });
+  });
+
+  it('creates 3D nodes with the slots stock gives them', () => {
+    expect(buildDefaultWidgetValues(load3d)).toEqual(['none', 'upload3dmodel', 'uploadExtraResources', 'clear', '', 1024, 1024]);
+    expect(buildDefaultConnectionInputs(load3d).find(i => i.name === 'image')).toMatchObject({ type: 'LOAD_3D', widget: { name: 'image' } });
+    // Stock retypes Load3DAdvanced's viewport, which then gets no buttons.
+    expect(buildDefaultWidgetValues(load3dAdvanced)).toEqual(['none', '', 1024, 1024]);
+    expect(buildDefaultWidgetValues(preview)).toEqual(['', 1024, 1024]);
+  });
+
+  it('edits a stock Load3D without disturbing its button slots', () => {
+    const n = stockLoad3d(['none', 'upload3dmodel', 'uploadExtraResources', 'clear', '', 1024, 1024]);
+    useWorkflowStore.setState({ workflow: workflow(n), nodeTypes: { Load3D: load3d }, scopeStack: [] });
+    useWorkflowStore.getState().updateNodeWidget(n.itemKey!, 5, 640, 'width');
+    expect(useWorkflowStore.getState().workflow?.nodes[0].widgets_values).toEqual(['none', 'upload3dmodel', 'uploadExtraResources', 'clear', '', 640, 1024]);
   });
 });

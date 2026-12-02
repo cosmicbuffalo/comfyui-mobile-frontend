@@ -77,8 +77,3 @@ export async function probeWorkflowAvailability(
   );
   return available;
 }
-
-/** Test hook: drop every cached answer. */
-export function resetWorkflowAvailabilityCache(): void {
-  workflowAvailabilityCache.clear();
-}

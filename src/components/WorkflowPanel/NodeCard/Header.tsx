@@ -19,6 +19,9 @@ interface NodeCardHeaderProps {
   // An uninstalled custom node — surfaces the same danger icon as an error node,
   // which opens a popover offering to install it.
   isMissing?: boolean;
+  // A Comfy.org partner node (object_info `api_node`). Stock tints these
+  // yellow; the card marks them in its header instead.
+  isApiNode?: boolean;
   errorIconRef: RefObject<HTMLButtonElement | null>;
   errorPopoverOpen: boolean;
   setErrorPopoverOpen: (next: boolean) => void;
@@ -45,6 +48,7 @@ export function NodeCardHeader({
   overallProgress,
   hasErrors,
   isMissing,
+  isApiNode,
   errorIconRef,
   errorPopoverOpen,
   setErrorPopoverOpen,
@@ -112,6 +116,16 @@ export function NodeCardHeader({
         )}
         <span id={`node-id-badge-${nodeId}`} className="text-xs text-slate-500 min-w-[2ch] text-right">#{nodeId}</span>
         {instanceBadge}
+        {isApiNode && (
+          <span
+            className="api-node-badge shrink-0 rounded-full border border-amber-400/40 bg-amber-400/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200"
+            title={t('API node: runs on Comfy.org and spends credits')}
+            aria-label={t('API node: runs on Comfy.org and spends credits')}
+            role="img"
+          >
+            API
+          </span>
+        )}
         {(hasErrors || isMissing) && (
           <button
             ref={errorIconRef}

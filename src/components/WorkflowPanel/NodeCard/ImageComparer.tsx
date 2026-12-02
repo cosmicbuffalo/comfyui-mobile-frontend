@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState } from 'react';
 import { getImageUrl, getImagePreviewUrl } from '@/api/client';
 import { useGenerationSettingsStore } from '@/hooks/useGenerationSettings';
-import { MenuIcon } from '@/components/icons/MenuIcon';
+import { CompareDivider } from '@/components/shared/CompareDivider';
 import type { ViewerImage } from '@/utils/viewerImages';
 import { useI18n } from '@/i18n';
 
@@ -207,7 +207,7 @@ export function NodeCardImageComparer({
         ref={containerRef}
         data-swipe-nav-ignore="true"
         data-swipe-nav-ignore-margin={SWIPE_DEAD_ZONE_PX}
-        className={`relative w-full overflow-hidden rounded-lg border border-white/10 select-none${
+        className={`image-comparer-stage relative w-full overflow-hidden rounded-lg border border-white/10 select-none${
           onOpenViewer ? ' cursor-zoom-in' : ''
         }`}
         onClick={onOpenViewer ? openInViewer : undefined}
@@ -236,28 +236,7 @@ export function NodeCardImageComparer({
           B
         </span>
 
-        {/* Divider line (inert) + draggable handle. Only the handle takes pointer
-            input (the container's `data-swipe-nav-ignore` keeps the drag from
-            also triggering app swipe-navigation). `touch-none` on the handle lets
-            it capture both axes so it can follow the finger up/down too. */}
-        <div
-          className="absolute top-0 bottom-0 w-0.5 bg-white/90 pointer-events-none"
-          style={{ left: `${position}%`, transform: 'translateX(-50%)' }}
-        >
-          {/* bg-[#fff], not bg-white: index.css globally remaps the `.bg-white`
-              utility to a dark surface, so use an arbitrary white that dodges that
-              rule and keeps the handle actually white. */}
-          <div
-            className="absolute left-1/2 -translate-x-1/2 -translate-y-1/2 w-14 h-14 rounded-full bg-[#fff] shadow-md flex items-center justify-center text-slate-600 touch-none cursor-ew-resize pointer-events-auto"
-            style={{ top: `${handleTop}%` }}
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            // Dragging/tapping the divider must not also open the full-screen viewer.
-            onClick={(e) => e.stopPropagation()}
-          >
-            <MenuIcon className="w-5 h-5 rotate-90" />
-          </div>
-        </div>
+        <CompareDivider position={position} handle={{ top: handleTop, onPointerDown: handlePointerDown, onPointerMove: handlePointerMove }} />
       </div>
       {thumbnailStrip}
     </div>

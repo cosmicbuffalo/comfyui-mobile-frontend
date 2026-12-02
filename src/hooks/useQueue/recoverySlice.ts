@@ -1,7 +1,12 @@
 import type { StateCreator } from 'zustand';
 import * as api from '@/api/client';
 import type { QueueState, ShadowQueueJob } from '../useQueue';
+import { migrateWorkflowDiff, WORKFLOW_DIFF_VERSION } from '@/utils/workflowDiff';
 import { touchBoundedMap, WORKFLOW_DIFF_CAP } from './queueHelpers';
+
+// Runs whose stored diff this session already upgraded: a failed write-back
+// is retried on the next load, not on every render.
+const upgradedDiffIds = new Set<string>();
 
 /**
  * Shadow-queue recovery: tracks queued prompts as "shadow jobs" so that, after a
@@ -17,6 +22,7 @@ export type QueueRecoverySlice = Pick<
   | 'autoRestoredPromptIds'
   | 'isRestoringLostJobs'
   | 'recordWorkflowDiff'
+  | 'upgradeWorkflowDiff'
   | 'recordQueuedPrompt'
   | 'markPromptCompleted'
   | 'detectRecoverableJobs'
@@ -44,6 +50,19 @@ export const createQueueRecoverySlice: StateCreator<
       return {
         workflowDiffs: touchBoundedMap(state.workflowDiffs, promptId, diff, WORKFLOW_DIFF_CAP),
       };
+    });
+  },
+
+  upgradeWorkflowDiff: (promptId, workflow, nodeTypes) => {
+    const diff = get().workflowDiffs[promptId];
+    if (!diff || diff.version === WORKFLOW_DIFF_VERSION || upgradedDiffIds.has(promptId)) return;
+    upgradedDiffIds.add(promptId);
+    const upgraded = migrateWorkflowDiff(diff, workflow, nodeTypes);
+    set((state) => ({ workflowDiffs: { ...state.workflowDiffs, [promptId]: upgraded } }));
+    const metadata = get().queueMetadata[promptId];
+    if (!metadata) return;
+    void api.upsertQueuePromptMetadata({ ...metadata, workflowDiff: upgraded }).catch((err) => {
+      console.warn('Failed to save upgraded queue workflow diff:', err);
     });
   },
 
@@ -181,6 +200,9 @@ export const createQueueRecoverySlice: StateCreator<
   restoreLostJobs: async (options) => {
     const { auto = false, onRestored } = options ?? {};
     const state = get();
+    // A restore already posting jobs covers them; a second caller (a
+    // replacement socket) must not post the same jobs again.
+    if (state.isRestoringLostJobs) return;
     const jobs = state.recoverableJobIds
       .map((id) => state.shadowQueueJobs[id])
       .filter((job): job is ShadowQueueJob => Boolean(job));

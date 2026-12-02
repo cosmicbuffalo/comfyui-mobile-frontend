@@ -1,3 +1,6 @@
+import { carryExecuted } from '@/utils/controlMode';
+import { syncWiredNumberValues } from '@/utils/wiredNumbers';
+import { restoreSchemaWidgetInputs } from '@/utils/restoreSchemaWidgetInputs';
 import {t} from "@/i18n";
 import type {Workflow} from "@/api/types";
 import {useImageViewerStore} from "@/hooks/useImageViewer";
@@ -13,53 +16,44 @@ import {useSeedStore} from "@/hooks/useSeed";
 import {annotateWorkflowInputPaths, hasRecognizedPathAliasShape, restoreWorkflowPathAliases} from "@/utils/inputPathAliases";
 import {buildWorkflowCacheKey} from "@/utils/workflowCacheKey";
 import {materializeControlledPromotedValues} from "@/utils/promotedSeedControls";
+import {applyQuarantinedHostValues} from "@/utils/proxyWidgetQuarantine";
 import {addInputFileOptionToNodeTypes} from "@/utils/nodeTypeOptions";
 import {computeTidyWorkflowGeometry} from "@/utils/tidyLayout";
 import {isMarketingNote} from "@/utils/marketingNote";
 import {collectOasisPreviewIoIds, ensureOasisPreviewIoIds} from "@/utils/nodeFrontendPreviews";
 import {maxNodeIdAcrossScopes, maxRootLinkId} from "@/utils/canonicalWorkflowOps";
 import {normalizeSubgraphPlaceholders} from "@/utils/normalizeSubgraphPlaceholders";
+import {isWorkflowModified} from "./signature";
+import {migrateProxyWidgets} from "@/utils/migrateProxyWidgets";
+import {runRecord} from "@/utils/seedBump";
 import {materializeSubgraphTitles} from "@/utils/materializeSubgraphTitles";
 import {annotateWorkflowWithHierarchicalKeys, canonicalizeWorkflowHierarchicalKeys, collectGroupHierarchicalKeys, findSubgraphHierarchicalKey, hasLayoutGroupKeyMismatch, hasMissingHierarchicalKeys, layoutRecordFromPointerRecord, normalizeManuallyHiddenNodeKeys, normalizeMobileLayoutGroupKeys, normalizePointerBooleanRecord, normalizePointerCollapsedRecord, pointerCollapsedRecordFromLayoutRecord, pointerRecordFromLayoutRecord, reconcilePointerRegistry} from "@/utils/workflowHierarchy";
 import {isWorkflowHidden} from "@/utils/workflowHidden";
+import {isPathAtOrUnder, remapRenamedPath} from "@/utils/pathPrefix";
 import {findWorkflowShapeProblem, normalizeWorkflowNodes} from "./metadataNormalization";
 import {buildLayoutForWorkflow, findPathToRepositionTarget} from "./layoutOps";
 import {deriveSeedModes} from "./seedExpansion";
 import {clearPersistedMaskHistory} from "@/utils/maskEditor/historyStorage";
 import {collectWorkflowLoadErrors, normalizeWorkflowComboValues} from "./comboValues";
-import {MAX_WORKFLOW_SESSIONS, SESSION_STATE_FIELDS, clearedWorkflowContent, generateSessionId, type SavedNodeState, type WorkflowSessionSnapshot} from "./sessions";
-import type {WorkflowGet, WorkflowSet, WorkflowState} from "./state";
+import {MAX_WORKFLOW_SESSIONS, SESSION_STATE_FIELDS, clearedWorkflowContent, findTabForSavedWorkflow, generateSessionId, snapshotFieldValue, type SavedNodeState, type WorkflowSessionSnapshot} from "./sessions";
+import type {WorkflowGet, WorkflowOrigin, WorkflowSet, WorkflowState} from "./state";
 import {createApplyNodeErrors} from "./nodeErrors";
 import {restoreExecutedSeedWidgets} from "@/utils/seedRestore";
 import { closeAnyRowMenu } from "@/hooks/useRowMenuStore";
+import { useConnectionOverflowStore } from "@/hooks/useConnectionOverflow";
+import { useLinkJumpStore } from "@/hooks/useLinkJump";
 
 let addNodeModalRequestId = 0;
 
+// Rows revealed by jumps, and the way back from the last link jump, describe
+// the workflow on screen; leaving it for another tab drops them.
+function dropLinkJumpTrail() {
+  useConnectionOverflowStore.getState().clearAllRevealed();
+  useLinkJumpStore.getState().clearJump();
+}
+
 export function createSessionActions(set: WorkflowSet, get: WorkflowGet) {
     const applyNodeErrors = createApplyNodeErrors(set, get);
-
-const setMobileLayout: WorkflowState["setMobileLayout"] = (layout) => {
-  set((state) => {
-    const normalized = normalizeMobileLayoutGroupKeys(layout);
-    const reconciled = reconcilePointerRegistry(
-      normalized,
-      state.itemKeyByPointer,
-      state.pointerByHierarchicalKey,
-    );
-    const nextWorkflow = state.workflow
-      ? annotateWorkflowWithHierarchicalKeys(
-          state.workflow,
-          reconciled.layoutToStable,
-        )
-      : state.workflow;
-    return {
-      workflow: nextWorkflow,
-      mobileLayout: normalized,
-      itemKeyByPointer: reconciled.layoutToStable,
-      pointerByHierarchicalKey: reconciled.stableToLayout,
-    };
-  });
-};
 
 const commitRepositionLayout: WorkflowState["commitRepositionLayout"] = (
   layout,
@@ -150,9 +144,44 @@ const flatFieldsFromSnapshot = (
     .setSeedLastValues({ ...(snapshot.seedLastValues ?? {}) });
   const slice: Record<string, unknown> = {};
   for (const field of SESSION_STATE_FIELDS) {
-    slice[field] = snapshot[field];
+    slice[field] = snapshotFieldValue(snapshot, field);
   }
   return slice as Partial<WorkflowState>;
+};
+
+// A tab's run failure and validation errors belong to that tab: keep what the
+// leaving tab is showing with it (or drop its stale entries), and bring back a
+// tab's own on entry without consuming them, so a second visit finds them too.
+const parkLeavingTabErrors = (leavingId: string | null) => {
+  if (!leavingId) return;
+  const errs = useWorkflowErrorsStore.getState();
+  // A dismissed banner was acknowledged; parking it would re-raise the toast
+  // on return and put a warning marker on the tab the user already dealt with.
+  if (errs.errorsDismissed) {
+    errs.clearSessionError(leavingId);
+    errs.setSessionNodeErrors(leavingId, null);
+    return;
+  }
+  if (errs.error && errs.errorKind === "prompt") errs.setSessionError(leavingId, errs.error);
+  else errs.clearSessionError(leavingId);
+  const hasRunNodeErrors =
+    errs.nodeErrorsFromRun && Object.keys(errs.nodeErrors).length > 0;
+  errs.setSessionNodeErrors(
+    leavingId,
+    hasRunNodeErrors
+      ? { errors: errs.nodeErrors, byItemKey: errs.nodeErrorsByItemKey }
+      : null,
+  );
+};
+
+const restoreEnteredTabErrors = (id: string) => {
+  const errStore = useWorkflowErrorsStore.getState();
+  const incomingNodeErrors = errStore.sessionNodeErrors[id];
+  if (incomingNodeErrors) {
+    errStore.setNodeErrors(incomingNodeErrors.errors, true, incomingNodeErrors.byItemKey);
+  }
+  const incomingError = errStore.sessionErrors[id];
+  if (incomingError) errStore.setError(incomingError);
 };
 
 const switchToSession: WorkflowState["switchToSession"] = (id) => {
@@ -162,6 +191,7 @@ const switchToSession: WorkflowState["switchToSession"] = (id) => {
   if (id === state.activeSessionId) return;
   const target = state.parkedSessions[id];
   if (!target) return;
+  dropLinkJumpTrail();
   // Persist outgoing session's per-cache-key UI state, then park it.
   if (state.currentFilename) get().saveCurrentWorkflowState();
   const outgoingSnapshot = captureActiveSnapshot();
@@ -170,6 +200,7 @@ const switchToSession: WorkflowState["switchToSession"] = (id) => {
     nextParked[state.activeSessionId] = outgoingSnapshot;
   }
   delete nextParked[id];
+  parkLeavingTabErrors(state.activeSessionId);
   useWorkflowErrorsStore.getState().clearNodeErrors();
   set({
     ...flatFieldsFromSnapshot(target),
@@ -188,14 +219,77 @@ const switchToSession: WorkflowState["switchToSession"] = (id) => {
       target.currentWorkflowKey ?? "",
       target.workflow ?? ({ nodes: [] } as unknown as Workflow),
     );
-  // If the tab we just entered had a background run error, surface it now
-  // (as the global banner) and clear its tab marker.
-  const errStore = useWorkflowErrorsStore.getState();
-  const incomingError = errStore.sessionErrors[id];
-  if (incomingError) {
-    errStore.setError(incomingError);
-    errStore.clearSessionError(id);
+  // If the tab we just entered had a run error, surface it now.
+  restoreEnteredTabErrors(id);
+};
+
+// R2·3 "New workflow tab": a tab with nothing loaded shows the start screen,
+// and loadWorkflow fills an active session that has no workflow in place, so
+// whatever is opened from that screen lands in this tab rather than another.
+const openEmptySession: WorkflowState["openEmptySession"] = () => {
+  closeAnyRowMenu();
+  const st = get();
+  // Already on a tab with nothing loaded (or no tabs at all): that is the
+  // empty tab.
+  if (st.workflow == null) return true;
+  if (st.sessions.length >= MAX_WORKFLOW_SESSIONS) return false;
+  dropLinkJumpTrail();
+  if (st.currentFilename) get().saveCurrentWorkflowState();
+  parkActiveSession();
+  parkLeavingTabErrors(st.activeSessionId);
+  useWorkflowErrorsStore.getState().clearNodeErrors();
+  const newId = generateSessionId();
+  set({
+    ...clearedWorkflowContent(),
+    sessions: [...st.sessions, { id: newId }],
+    activeSessionId: newId,
+    isLoading: false,
+    isExecuting: false,
+    executingNodeId: null,
+    executingNodeHierarchicalKey: null,
+    executingNodePath: null,
+    executingPromptId: null,
+    progress: 0,
+    expandedNodeIdMap: {},
+    expandedNodePathMap: {},
+    executionStartTime: null,
+  });
+  useSeedStore.getState().clearSeedState();
+  usePinnedWidgetStore.getState().clearCurrentPin();
+  useNavigationStore.getState().setCurrentPanel("workflow");
+  return true;
+};
+
+const repointSavedWorkflow: WorkflowState["repointSavedWorkflow"] = (fromRel, toRel) => {
+  type Fields = Pick<WorkflowState, "currentFilename" | "filenameIsPlaceholder" | "workflowSource">;
+  const repoint = (fields: Fields): Partial<Fields> | null => {
+    const source = fields.workflowSource;
+    if (source?.type !== "user" || !isPathAtOrUnder(source.filename, fromRel)) return null;
+    if (toRel === null) {
+      // The file is gone: the tab keeps its content and name, as an unsaved
+      // workflow, so Save becomes Save as.
+      return { workflowSource: { type: "other", ...(source.hidden ? { hidden: true } : {}) } };
+    }
+    const filename = remapRenamedPath(source.filename, fromRel, toRel);
+    return {
+      workflowSource: { ...source, filename },
+      currentFilename: fields.currentFilename === source.filename ? filename : fields.currentFilename,
+      filenameIsPlaceholder: false,
+    };
+  };
+  const st = get();
+  const patch: Partial<WorkflowState> = {};
+  const active = repoint(st);
+  if (active) Object.assign(patch, active);
+  let parked: WorkflowState["parkedSessions"] | null = null;
+  for (const [id, snapshot] of Object.entries(st.parkedSessions)) {
+    const changed = repoint(snapshot);
+    if (!changed) continue;
+    parked ??= { ...st.parkedSessions };
+    parked[id] = { ...snapshot, ...changed };
   }
+  if (parked) patch.parkedSessions = parked;
+  if (Object.keys(patch).length > 0) set(patch);
 };
 
 const closeSession: WorkflowState["closeSession"] = (id) => {
@@ -252,6 +346,7 @@ const closeSession: WorkflowState["closeSession"] = (id) => {
   for (const promptId of closedSessionPromptIds) clearLive(promptId);
   // Drop any background-error marker for the closed tab.
   useWorkflowErrorsStore.getState().clearSessionError(id);
+  useWorkflowErrorsStore.getState().setSessionNodeErrors(id, null);
   const nextIsLoadingBySession = { ...state.isLoadingBySession };
   delete nextIsLoadingBySession[id];
   const nextLastPromptSignatureBySession = {
@@ -276,6 +371,7 @@ const closeSession: WorkflowState["closeSession"] = (id) => {
 
   // Closing the active session: discard it and activate a neighbour.
   useWorkflowErrorsStore.getState().clearNodeErrors();
+  dropLinkJumpTrail();
   if (remaining.length === 0) {
     set({
       ...clearedWorkflowContent(),
@@ -297,7 +393,6 @@ const closeSession: WorkflowState["closeSession"] = (id) => {
       expandedNodeIdMap: {},
       expandedNodePathMap: {},
       executionStartTime: null,
-      currentNodeStartTime: null,
     });
     useSeedStore.getState().clearSeedState();
     usePinnedWidgetStore.getState().clearCurrentPin();
@@ -328,6 +423,7 @@ const closeSession: WorkflowState["closeSession"] = (id) => {
         target.workflow ?? ({ nodes: [] } as unknown as Workflow),
       );
   }
+  restoreEnteredTabErrors(nextActiveMeta.id);
 };
 
 const resolveCloseForNewWorkflow: WorkflowState["resolveCloseForNewWorkflow"] =
@@ -365,6 +461,17 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
       );
     return;
   }
+  // A saved workflow that is already open: go to its tab instead.
+  if (!options?.replaceActive && options?.source?.type === "user") {
+    const openTab = findTabForSavedWorkflow(get(), options.source.filename);
+    if (openTab) {
+      get().switchToSession(openTab);
+      if (options.navigate !== false) useNavigationStore.getState().setCurrentPanel("workflow");
+      if (!options.keepViewerOpen) useImageViewerStore.getState().setViewerState({ viewerOpen: false });
+      return;
+    }
+  }
+  dropLinkJumpTrail();
   // Output metadata stores the authored workflow and the concrete API prompt
   // separately. Restore random (-1) seed widgets from the latter before any
   // cache keys, dirty baselines, seed modes, or layouts are derived.
@@ -412,7 +519,8 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
   // widgets_values: []) is filled with the value it runs, so each instance
   // advances its own seed and a queue-time write is never read as an edit.
   // Before any baseline below, so the filled workflow IS the loaded one.
-  workflow = materializeControlledPromotedValues(workflow, aliasNodeTypes);
+  workflow = syncWiredNumberValues(workflow, aliasNodeTypes);
+  workflow = materializeControlledPromotedValues(applyQuarantinedHostValues(workflow, aliasNodeTypes), aliasNodeTypes);
 
   // Session bookkeeping: decide whether this load opens a new tab or
   // replaces the active one in place (reload/revert callers pass
@@ -445,6 +553,7 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
       // session so the body below builds a clean layout/registry.
       if (st.currentFilename) get().saveCurrentWorkflowState();
       parkActiveSession();
+      parkLeavingTabErrors(st.activeSessionId);
       const newId = generateSessionId();
       set({
         sessions: [...st.sessions, { id: newId }],
@@ -456,6 +565,7 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
         connectionHighlightModes: {},
         nodeOutputs: {},
         nodeComparerOutputs: {},
+        nodeKjPreviews: {},
         nodeTextOutputs: {},
         nodeBoundingBoxOutputs: {},
         latentPreviews: {},
@@ -473,7 +583,9 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
         expandedNodeIdMap: {},
         expandedNodePathMap: {},
         executionStartTime: null,
-        currentNodeStartTime: null,
+        // A new tab has taken in nothing yet. The outgoing tab's own mark
+        // was parked with it above.
+        consumedHiddenInput: false,
       });
     } else if (st.activeSessionId == null) {
       const newId = generateSessionId();
@@ -492,6 +604,19 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
   } = get();
   const fresh = options?.fresh ?? false;
   const source = options?.source ?? { type: "other" as const };
+  // A reload keeps where the tab first came from; any other load starts over.
+  const openedFrom: WorkflowOrigin | null = options?.replaceActive
+    ? get().openedFrom
+    : source.type === "file" && (source.assetSource === "output" || source.assetSource === "input")
+      ? { source: source.assetSource, filePath: source.filePath }
+      : null;
+  // Having taken in a hidden file is a fact about a tab's content. A reload
+  // or revert (replaceActive) is the same content and keeps its mark; any
+  // other load brings in different content and starts unmarked, unless the
+  // caller says it arrives marked (a duplicated tab).
+  const hiddenInputMark = options?.replaceActive
+    ? {}
+    : { consumedHiddenInput: options?.consumedHiddenInput ?? false };
   // History entries and output/image files name themselves ("history-<id>.json",
   // an image path); callers that mint their own stand-in name (paste, dropped
   // image) say so explicitly.
@@ -514,11 +639,11 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
   // the same in SubgraphNode.configure, and a serialized placeholder is
   // routinely a stale subset of its boundary.
   const placeholderNormalized = materializeSubgraphTitles(
-    normalizeSubgraphPlaceholders({
+    normalizeSubgraphPlaceholders(restoreSchemaWidgetInputs({
       ...workflow,
       nodes: normalizedNodes,
       links: workflow.links ?? [],
-    } as Workflow),
+    } as Workflow, nodeTypes), nodeTypes),
   );
 
   const normalizedWorkflow: Workflow = {
@@ -668,6 +793,7 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
 
     set({
       workflowSource: source,
+      openedFrom,
       workflow: restoredWorkflowWithHierarchicalKeys,
       originalWorkflow: structuredClone(
         restoredWorkflowWithHierarchicalKeys,
@@ -676,6 +802,7 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
       lastEnqueuedWorkflow: null,
       scopeStack: [{ type: "root" as const }],
       workflowPanelScrollTops: {},
+      workflowPanelScrollAnchors: {},
       currentFilename: filename || null,
       filenameIsPlaceholder: filename ? filenameIsPlaceholder : false,
       currentWorkflowKey: workflowKey,
@@ -700,6 +827,7 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
         : false,
       isStopping: false,
       workflowLoadedAt: Date.now(),
+      ...hiddenInputMark,
     });
     // Intentional: always derive seed modes from the loaded workflow.
     useSeedStore.getState().setSeedModes(seedModes);
@@ -707,13 +835,15 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
     if (options?.navigate !== false) {
       useNavigationStore.getState().setCurrentPanel("workflow");
     }
-    useImageViewerStore.getState().setViewerState({
-      viewerOpen: false,
-      viewerImages: [],
-      viewerIndex: 0,
-      viewerScale: 1,
-      viewerTranslate: { x: 0, y: 0 },
-    });
+    if (!options?.keepViewerOpen) {
+      useImageViewerStore.getState().setViewerState({
+        viewerOpen: false,
+        viewerImages: [],
+        viewerIndex: 0,
+        viewerScale: 1,
+        viewerTranslate: { x: 0, y: 0 },
+      });
+    }
   } else {
     const currentState = get();
     const shouldCarryFoldState =
@@ -753,8 +883,10 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
         finalWorkflow,
         reconciled.layoutToStable,
       );
+    finalWorkflow = normalizedWorkflowWithHierarchicalKeys;
     set({
       workflowSource: source,
+      openedFrom,
       workflow: normalizedWorkflowWithHierarchicalKeys,
       originalWorkflow: structuredClone(
         normalizedWorkflowWithHierarchicalKeys,
@@ -763,6 +895,7 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
       lastEnqueuedWorkflow: null,
       scopeStack: [{ type: "root" as const }],
       workflowPanelScrollTops: {},
+      workflowPanelScrollAnchors: {},
       currentFilename: filename || null,
       filenameIsPlaceholder: filename ? filenameIsPlaceholder : false,
       currentWorkflowKey: workflowKey,
@@ -784,6 +917,7 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
         : false,
       isStopping: false,
       workflowLoadedAt: Date.now(),
+      ...hiddenInputMark,
     });
     // Intentional: always derive seed modes from the loaded workflow.
     useSeedStore.getState().setSeedModes(seedModes);
@@ -791,13 +925,15 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
     if (options?.navigate !== false) {
       useNavigationStore.getState().setCurrentPanel("workflow");
     }
-    useImageViewerStore.getState().setViewerState({
-      viewerOpen: false,
-      viewerImages: [],
-      viewerIndex: 0,
-      viewerScale: 1,
-      viewerTranslate: { x: 0, y: 0 },
-    });
+    if (!options?.keepViewerOpen) {
+      useImageViewerStore.getState().setViewerState({
+        viewerOpen: false,
+        viewerImages: [],
+        viewerIndex: 0,
+        viewerScale: 1,
+        viewerTranslate: { x: 0, y: 0 },
+      });
+    }
   }
 
   // Re-seed the bookmarks held back from the `fresh` wipe above. Done here,
@@ -925,31 +1061,37 @@ const unloadWorkflow: WorkflowState["unloadWorkflow"] = () => {
 const setSavedWorkflow: WorkflowState["setSavedWorkflow"] = (
   workflow,
   filename,
+  sessionId = get().activeSessionId,
+  savedFrom,
 ) => {
-  useWorkflowErrorsStore.getState().setError(null);
+  const state = get();
+  const active = sessionId === state.activeSessionId;
+  const session = active ? state : sessionId ? state.parkedSessions[sessionId] : null;
+  if (!session) return;
+  if (active) useWorkflowErrorsStore.getState().setError(null);
   // Capture hidden-ness BEFORE we overwrite the source/filename below: if the
   // workflow being saved is hidden, the saved copy (e.g. a Save-As under a new
   // name) must stay hidden too, per "anything created from a hidden workflow
   // stays hidden".
-  const wasHidden = isWorkflowHidden(get().workflowSource, get().currentFilename);
-  const workflowKey = buildWorkflowCacheKey(workflow, get().nodeTypes);
+  const wasHidden = isWorkflowHidden(session.workflowSource, session.currentFilename);
+  const workflowKey = buildWorkflowCacheKey(workflow, state.nodeTypes);
   const nextLayout = buildLayoutForWorkflow(
     workflow,
     layoutRecordFromPointerRecord(
-      get().hiddenItems,
-      get().pointerByHierarchicalKey,
+      session.hiddenItems,
+      session.pointerByHierarchicalKey,
     ),
   );
   const reconciled = reconcilePointerRegistry(
     nextLayout,
-    get().itemKeyByPointer,
-    get().pointerByHierarchicalKey,
+    session.itemKeyByPointer,
+    session.pointerByHierarchicalKey,
   );
   const workflowWithHierarchicalKeys = annotateWorkflowWithHierarchicalKeys(
     workflow,
     reconciled.layoutToStable,
   );
-  set({
+  const saved = {
     workflow: workflowWithHierarchicalKeys,
     originalWorkflow: structuredClone(workflowWithHierarchicalKeys),
     diffBaseWorkflow: null,
@@ -957,14 +1099,38 @@ const setSavedWorkflow: WorkflowState["setSavedWorkflow"] = (
     currentFilename: filename,
     filenameIsPlaceholder: false,
     currentWorkflowKey: workflowKey,
-    workflowSource: { type: 'user', filename },
+    workflowSource: { type: 'user' as const, filename },
     mobileLayout: nextLayout,
     itemKeyByPointer: reconciled.layoutToStable,
     pointerByHierarchicalKey: reconciled.stableToLayout,
     // The saved copy was stamped before it was written (see performSave), so
     // the tab just follows whatever it now carries.
-    currentLineageId: readLineageStamp(workflow)?.lineage ?? get().currentLineageId,
-  });
+    currentLineageId: readLineageStamp(workflow)?.lineage ?? session.currentLineageId,
+  };
+  // Edits made in the session while the save was in flight stay: the saved copy
+  // becomes the baseline and the tab keeps its own newer working copy and layout.
+  const editedSince = !!savedFrom
+    && session.workflow !== savedFrom
+    && isWorkflowModified(session.workflow, savedFrom);
+  const applied = editedSince
+    ? {
+        originalWorkflow: saved.originalWorkflow,
+        diffBaseWorkflow: null,
+        currentFilename: filename,
+        filenameIsPlaceholder: false,
+        workflowSource: saved.workflowSource,
+        currentLineageId: saved.currentLineageId,
+      }
+    : saved;
+  carryExecuted(session.originalWorkflow, applied.originalWorkflow);
+  if (active) {
+    set(applied);
+  } else if (sessionId && state.parkedSessions[sessionId]) {
+    set({ parkedSessions: {
+      ...state.parkedSessions,
+      [sessionId]: { ...state.parkedSessions[sessionId], ...applied },
+    } });
+  }
   // Persist hidden provenance onto the saved file's path (no-op if it's
   // already hidden, e.g. saved into a hidden folder or a dot path).
   if (wasHidden) {
@@ -979,7 +1145,37 @@ const setSavedWorkflow: WorkflowState["setSavedWorkflow"] = (
 };
 
 const setNodeTypes: WorkflowState["setNodeTypes"] = (types) => {
-  set({ nodeTypes: types });
+  // Refreshed limits can clamp a Primitive number. Clamp the saved baseline the
+  // same way, as a load does before it takes the baseline, so the clamp alone
+  // never marks the tab modified.
+  // A legacy promoted-widget list that a load could not classify without the
+  // definitions is migrated now, in the baseline too, so it is not an edit.
+  const withDefinitions = (wf: Workflow): Workflow => {
+    const migrated = migrateProxyWidgets(wf, types).workflow;
+    return migrated === wf ? wf : normalizeSubgraphPlaceholders(migrated, types);
+  };
+  // The migration mints ids, so a clean tab's baseline takes the migrated copy
+  // rather than a second migration of its own.
+  const migratePair = (wf: Workflow | null | undefined, original: Workflow | null | undefined) => {
+    const next = wf ? withDefinitions(wf) : wf;
+    const clean = wf && original && !isWorkflowModified(wf, original);
+    return { workflow: next, originalWorkflow: clean ? next : original ? withDefinitions(original) : original };
+  };
+  runRecord(() => set(state => {
+    const active = migratePair(state.workflow, state.originalWorkflow);
+    const nextOriginal = active.originalWorkflow ? syncWiredNumberValues(active.originalWorkflow, types) : null;
+    carryExecuted(state.originalWorkflow, nextOriginal);
+    return {
+      nodeTypes: types,
+      ...(active.workflow ? { workflow: syncWiredNumberValues(active.workflow, types) } : {}),
+      ...(nextOriginal ? { originalWorkflow: nextOriginal } : {}),
+      parkedSessions: Object.fromEntries(Object.entries(state.parkedSessions).map(([id, tab]) => {
+        const pair = migratePair(tab.workflow, tab.originalWorkflow);
+        carryExecuted(tab.originalWorkflow, pair.originalWorkflow);
+        return [id, { ...tab, ...(pair.workflow ? pair : {}) }];
+      })),
+    };
+  }));
   const {
     workflow,
     currentWorkflowKey,
@@ -1293,6 +1489,7 @@ const ensureHierarchicalKeysAndRepair: WorkflowState["ensureHierarchicalKeysAndR
     if (hasMissingHierarchicalKeys(nextWorkflow)) return false;
     if (hasLayoutGroupKeyMismatch(nextWorkflow, nextLayout)) return false;
 
+    carryExecuted(originalWorkflow, nextOriginalWorkflow);
     set({
       workflow: nextWorkflow,
       originalWorkflow: nextOriginalWorkflow,
@@ -1308,5 +1505,5 @@ const ensureHierarchicalKeysAndRepair: WorkflowState["ensureHierarchicalKeysAndR
 
 // updates PrimitiveNode widget values after a generation completes, based on that node's control_after_generate mode
 
-  return { setMobileLayout, commitRepositionLayout, switchToSession, closeSession, resolveCloseForNewWorkflow, cancelCloseForNewWorkflow, loadWorkflow, unloadWorkflow, setSavedWorkflow, setNodeTypes, addInputComboOption, saveCurrentWorkflowState, setSearchQuery, setSearchOpen, requestAddNodeModal, clearAddNodeModalRequest, clearEditContainerLabelRequest, prepareRepositionScrollTarget, toggleConnectionButtonsVisible, updateWorkflowDuration, clearWorkflowCache, ensureHierarchicalKeysAndRepair };
+  return { commitRepositionLayout, switchToSession, closeSession, openEmptySession, repointSavedWorkflow, resolveCloseForNewWorkflow, cancelCloseForNewWorkflow, loadWorkflow, unloadWorkflow, setSavedWorkflow, setNodeTypes, addInputComboOption, saveCurrentWorkflowState, setSearchQuery, setSearchOpen, requestAddNodeModal, clearAddNodeModalRequest, clearEditContainerLabelRequest, prepareRepositionScrollTarget, toggleConnectionButtonsVisible, updateWorkflowDuration, clearWorkflowCache, ensureHierarchicalKeysAndRepair };
 }

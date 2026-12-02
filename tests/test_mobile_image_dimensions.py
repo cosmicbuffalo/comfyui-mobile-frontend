@@ -145,3 +145,16 @@ def test_a_transient_read_failure_is_not_remembered(tmp_path: Path, monkeypatch)
 
     monkeypatch.setattr(pil, "open", original_open)
     assert dims.get_dimensions(str(path)) == (640, 480)
+
+
+def test_batch_measures_videos_through_the_video_probe(tmp_path: Path, monkeypatch):
+    import mobile_video_metadata
+
+    (tmp_path / "clip.mp4").write_bytes(b"video")
+    _write_png(tmp_path / "a.png", (40, 30))
+    monkeypatch.setattr(mobile_video_metadata, "get_dimensions",
+                        lambda path: (1280, 720) if path.endswith("clip.mp4") else pytest.fail(path))
+    assert dims.get_dimensions_for_paths(str(tmp_path), ["clip.mp4", "a.png"]) == {
+        "clip.mp4": {"width": 1280, "height": 720},
+        "a.png": {"width": 40, "height": 30},
+    }

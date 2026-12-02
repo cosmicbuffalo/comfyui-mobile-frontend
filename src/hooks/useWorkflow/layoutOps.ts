@@ -11,6 +11,7 @@ import { findLayoutPath } from "@/utils/layoutTraversal";
 import type { ScopedNodeIdentity } from "@/utils/workflowHierarchy";
 import { dedupeScopedNodeIdentities } from "@/utils/workflowHierarchy";
 import { isPowerLoraLoaderNodeType } from "@/utils/loraManager";
+import { fillWidgetValueGap, type WidgetValueGapContext } from "@/utils/widgetValueGap";
 
 /**
  * Pure layout/navigation helpers over the mobile layout tree and the raw
@@ -191,9 +192,12 @@ export function updateNodeWidgetValues(
   widgetIndex: number,
   value: unknown,
   widgetName?: string,
+  gapContext?: WidgetValueGapContext,
 ): WorkflowNode {
-  if (!Array.isArray(node.widgets_values)) {
-    const nextValues = { ...(node.widgets_values || {}) } as Record<
+  // Only a node that already keeps its values by name (VHS) is written by
+  // name; one with none at all gets the array every frontend reads.
+  if (node.widgets_values != null && !Array.isArray(node.widgets_values)) {
+    const nextValues = { ...node.widgets_values } as Record<
       string,
       unknown
     >;
@@ -212,12 +216,12 @@ export function updateNodeWidgetValues(
     return { ...node, widgets_values: nextValues };
   }
 
-  let newWidgetValues = [...node.widgets_values];
   // Pad, never push: widgetIndex is a fixed slot in the node's widget order, so
   // appending would silently retarget the write. Subgraph placeholders routinely
   // ship `widgets_values: []` while exposing widgets at boundary index 3, 6, …,
   // and a pushed value would then be read back as the FIRST widget's value.
-  while (newWidgetValues.length < widgetIndex) newWidgetValues.push(null);
+  const padded = fillWidgetValueGap(node, widgetIndex, gapContext).widgets_values;
+  let newWidgetValues = Array.isArray(padded) ? [...padded] : [];
   newWidgetValues[widgetIndex] = value;
 
   if (isPowerLoraLoaderNodeType(node.type)) {

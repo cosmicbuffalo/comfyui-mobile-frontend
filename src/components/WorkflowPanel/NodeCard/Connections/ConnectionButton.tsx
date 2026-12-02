@@ -1,10 +1,11 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { Workflow, WorkflowInput, WorkflowOutput } from '@/api/types';
 import {
   SUBGRAPH_INPUT_NODE_ID,
   SUBGRAPH_OUTPUT_NODE_ID,
   getScopedWorkflowView,
+  findSubgraph,
 } from '@/utils/canonicalWorkflowOps';
 import { useWorkflowStore } from '@/hooks/useWorkflow';
 import { useNodeWorkflow } from '@/hooks/useNodeWorkflow';
@@ -14,14 +15,14 @@ import { useLongPress } from '@/hooks/useLongPress';
 import { connectionButtonDomId } from '@/utils/connectionFlash';
 import { subgraphBoundaryFoldKey } from '@/utils/subgraphBoundaryFold';
 import { findConnectedNode, findConnectedOutputNodes } from '@/utils/nodeOrdering';
-import { ConnectionModal } from '@/components/modals/ConnectionModal';
+import { lazyPanel } from '@/components/lazyPanel';
 import { EditBoundarySlotLabelModal } from '@/components/modals/EditBoundarySlotLabelModal';
 import { collectSubgraphInstances } from '@/utils/boundarySlotLabels';
 import { RowActionsMenu } from '@/components/WorkflowPanel/NodeCard/RowActionsMenu';
 import { ArrowDownIcon, EditIcon, NoEntryIcon } from '@/components/icons';
 import { resolveRerouteConnectionLabel } from '@/utils/rerouteLabels';
 import { resolveSetGetConnectionLabel } from '@/utils/setGetLabels';
-import { getSetGetName, isGetNode, isSetGetNode, isSetNode } from '@/utils/setGetNodes';
+import { relayFamiliesMatch, getSetGetName, isGetNode, isSetGetNode, isSetNode } from '@/utils/setGetNodes';
 import {
   getScopedUeLinkMap,
   isUseEverywhereNode,
@@ -35,8 +36,9 @@ import {
   resolveSubgraphPlaceholderConnectionLabel,
   resolveWorkflowNodeDisplayName
 } from '@/utils/subgraphPlaceholderLabels';
-import { ContextMenuBuilder } from '@/components/menus/ContextMenuBuilder';
+import { isJumpEnd, useLinkJumpStore } from '@/hooks/useLinkJump';
 import { ConnectionRow } from './ConnectionRow';
+import { LinkDestinationsPopover, type LinkDestinationRow } from './LinkDestinationsPopover';
 import { getTypeClass } from './slotTypeClass';
 import { shouldDismissOnScroll } from '@/utils/scrollInterrupt';
 
@@ -56,6 +58,11 @@ interface ConnectionButtonProps {
   hideLabel?: boolean;
   isRequired?: boolean;
 }
+
+// Opened from a long press or an unlinked bubble, so loaded on first use.
+const ConnectionModal = lazyPanel(() =>
+  import('@/components/modals/ConnectionModal').then((module) => ({ default: module.ConnectionModal })),
+);
 
 export const ConnectionButton = memo(function ConnectionButton({
   slot,
@@ -78,9 +85,21 @@ export const ConnectionButton = memo(function ConnectionButton({
   const hiddenItems = useWorkflowStore((s) => s.hiddenItems);
   const moveBoundarySlot = useWorkflowStore((s) => s.moveBoundarySlot);
   const removeBoundarySlot = useWorkflowStore((s) => s.removeBoundarySlot);
+  const recordJump = useLinkJumpStore((s) => s.recordJump);
   const [renamingBoundarySlot, setRenamingBoundarySlot] = useState(false);
   const topScopeFrame = scopeStack[scopeStack.length - 1];
   const currentSubgraphId = topScopeFrame?.type === 'subgraph' ? topScopeFrame.id : null;
+  // The connection the last jump landed on lists the one it left from first,
+  // as the way back. Only that button re-renders when a jump lands or clears.
+  const jumpOriginNodeId = useLinkJumpStore((s) => {
+    const jump = s.lastJump;
+    return jump != null
+      && jump.scopeKey === (currentSubgraphId ?? 'root')
+      && isJumpEnd(jump.landed, nodeId, direction, slotIndex)
+      ? jump.origin.nodeId
+      : null;
+  });
+  const landedHere = jumpOriginNodeId !== null;
 
   // When inside a subgraph scope, use the subgraph's nodes and links for connection lookups.
   const scopedWorkflow = useMemo(
@@ -180,7 +199,7 @@ export const ConnectionButton = memo(function ConnectionButton({
     if (!isBoundaryConnection || !scopedWorkflow) return null;
     const top = scopeStack[scopeStack.length - 1];
     if (top?.type !== 'subgraph') return null;
-    const def = workflow?.definitions?.subgraphs?.find((sg) => sg.id === top.id);
+    const def = findSubgraph(workflow, top.id);
     if (!def) return null;
     if (direction === 'input') {
       const input = slot as WorkflowInput;
@@ -220,7 +239,7 @@ export const ConnectionButton = memo(function ConnectionButton({
   const placeholderSlot = useMemo(() => {
     const node = findWorkflowNodeInScope(workflow, nodeId, currentSubgraphId);
     const definition = node
-      ? workflow?.definitions?.subgraphs?.find((sg) => sg.id === node.type)
+      ? findSubgraph(workflow, node.type)
       : undefined;
     if (!node || !definition) return null;
     const slots = (direction === 'input' ? definition.inputs : definition.outputs) ?? [];
@@ -239,13 +258,9 @@ export const ConnectionButton = memo(function ConnectionButton({
 
   const resolvedLabel = useMemo(() => {
     const node = findWorkflowNodeInScope(workflow, nodeId, currentSubgraphId);
-    const isSubgraphPlaceholder = Boolean(
-      node &&
-      workflow?.definitions?.subgraphs?.some((sg) => sg.id === node.type)
-    );
-    const fallback = isSubgraphPlaceholder
-      ? (slot.label || slot.localized_name || slot.name)
-      : (slot.localized_name || slot.name);
+    // A renamed slot shows its new name on any node, as on desktop
+    // (label, then localized_name, then name).
+    const fallback = slot.label || slot.localized_name || slot.name;
     const placeholderLabel = resolveSubgraphPlaceholderConnectionLabel(
       workflow,
       nodeId,
@@ -285,7 +300,7 @@ export const ConnectionButton = memo(function ConnectionButton({
       if (ownNode && isGetNode(ownNode)) {
         const getName = getSetGetName(ownNode);
         const setNode = getName
-          ? scopedWorkflow.nodes.find((n) => isSetNode(n) && getSetGetName(n) === getName)
+          ? scopedWorkflow.nodes.find((n) => isSetNode(n) && relayFamiliesMatch(n, ownNode) && getSetGetName(n) === getName)
           : undefined;
         if (setNode && !nodes.some((n) => n.id === setNode.id)) nodes.push(setNode);
       }
@@ -307,7 +322,7 @@ export const ConnectionButton = memo(function ConnectionButton({
         if (setName) {
           for (const candidate of scopedWorkflow.nodes) {
             if (
-              isGetNode(candidate) &&
+              isGetNode(candidate) && relayFamiliesMatch(ownNode, candidate) &&
               getSetGetName(candidate) === setName &&
               !nodes.some((n) => n.id === candidate.id)
             ) {
@@ -467,6 +482,19 @@ export const ConnectionButton = memo(function ConnectionButton({
   // Shared navigation: unfold the destination's connections section, reveal +
   // scroll to it, and flash the reciprocal connection button in sync with the
   // node pulse (scrollToNode fires both together as the node arrives).
+  // The name of the slot a reciprocal connection lands on, for the popover row
+  // and the Back pill.
+  const reciprocalSlotLabel = useCallback(
+    (reciprocal: ReturnType<typeof resolveReciprocalConnection>): string | null => {
+      if (!reciprocal || !scopedWorkflow) return null;
+      const target = scopedWorkflow.nodes.find((n) => n.id === reciprocal.nodeId);
+      const slots = reciprocal.direction === 'input' ? target?.inputs : target?.outputs;
+      const entry = slots?.[reciprocal.slotIndex];
+      return entry ? entry.label || entry.localized_name || entry.name || null : null;
+    },
+    [scopedWorkflow],
+  );
+
   const navigateToConnectedNode = useCallback(
     (itemKey: string, targetNodeId: number | null) => {
       expandConnectionsSection(itemKey);
@@ -475,9 +503,39 @@ export const ConnectionButton = memo(function ConnectionButton({
       const flashId = reciprocal
         ? connectionButtonDomId(reciprocal.nodeId, reciprocal.direction, reciprocal.slotIndex)
         : null;
+      // Remember where this jump left from, so the way back stays one tap
+      // away: the Back pill, and this origin listed first on the bubble landed on.
+      const target = targetNodeId != null
+        ? scopedWorkflow?.nodes.find((n) => n.id === targetNodeId)
+        : undefined;
+      if (workflow && ownNode?.itemKey && target) {
+        recordJump({
+          scopeKey: currentSubgraphId ?? 'root',
+          origin: {
+            nodeId,
+            direction,
+            slotIndex,
+            itemKey: ownNode.itemKey,
+            nodeLabel: resolveWorkflowNodeDisplayName(workflow, ownNode, nodeTypes),
+            slotLabel: resolvedLabel,
+          },
+          landed: {
+            nodeId: target.id,
+            direction: reciprocal?.direction ?? null,
+            slotIndex: reciprocal?.slotIndex ?? null,
+            itemKey,
+            nodeLabel: resolveWorkflowNodeDisplayName(workflow, target, nodeTypes),
+            slotLabel: reciprocalSlotLabel(reciprocal),
+          },
+        });
+      }
       scrollToNode(itemKey, undefined, flashId);
     },
-    [expandConnectionsSection, scrollToNode, resolveReciprocalConnection],
+    [
+      expandConnectionsSection, scrollToNode, resolveReciprocalConnection, reciprocalSlotLabel,
+      scopedWorkflow, workflow, ownNode, recordJump, currentSubgraphId, nodeId, direction,
+      slotIndex, nodeTypes, resolvedLabel,
+    ],
   );
 
   // A promoted slot points INWARD, to the subgraph's own connections section,
@@ -501,7 +559,15 @@ export const ConnectionButton = memo(function ConnectionButton({
     });
   }, [boundarySlot, direction, scopeStack, expandConnectionsSection, jumpToWorkflowItem]);
 
+  // Enter or Space on the bubble: a deliberate press, unlike a stray tap.
+  const keyboardPress = useRef(false);
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    keyboardPress.current = event.key === 'Enter' || event.key === ' ';
+  };
+
   const handleClick = () => {
+    const fromKeyboard = keyboardPress.current;
+    keyboardPress.current = false;
     // The click that follows a hold must not also act on the tap behaviour.
     if (consumeLongPress()) return;
     // Boundary connection: exit subgraph to the placeholder node.
@@ -516,12 +582,11 @@ export const ConnectionButton = memo(function ConnectionButton({
       setConnectionModalOpen(true);
       return;
     }
-    if (connectionCount === 1 && connectedNodeId !== null) {
-      const connectedNode = effectiveNodes[0];
-      const itemKey = connectedNode ? getNodeHierarchicalKey(connectedNode) : null;
-      if (itemKey) {
-        navigateToConnectedNode(itemKey, connectedNode.id);
-      }
+    // One link or many, the tap opens the same popover: nothing jumps until a
+    // destination is picked, so a stray tap costs nothing (issue #104 §4a).
+    // A key press is never stray, so with one link it jumps straight there.
+    if (fromKeyboard && !menuOpen && connectedNodeId !== null) {
+      handleMenuNodeClick(connectedNodeId)();
       return;
     }
     setMenuOpen((prev) => !prev);
@@ -544,8 +609,8 @@ export const ConnectionButton = memo(function ConnectionButton({
       (direction === 'input' ? hasConnection : true),
   });
 
-  const handleMenuNodeClick = (targetId: number) => (event: React.MouseEvent<HTMLButtonElement>) => {
-    event.stopPropagation();
+  const handleMenuNodeClick = (targetId: number) => (event?: React.MouseEvent<HTMLButtonElement>) => {
+    event?.stopPropagation();
     const targetNode = effectiveNodes.find((node) => node.id === targetId);
     const itemKey = targetNode ? getNodeHierarchicalKey(targetNode) : null;
     if (itemKey) {
@@ -553,6 +618,26 @@ export const ConnectionButton = memo(function ConnectionButton({
     }
     setMenuOpen(false);
   };
+
+  const destinationRows = useMemo((): LinkDestinationRow[] => {
+    if (!workflow) return [];
+    const toRow = (node: Workflow['nodes'][number], bypassed: boolean): LinkDestinationRow => ({
+      nodeId: node.id,
+      title: resolveWorkflowNodeDisplayName(workflow, node, nodeTypes),
+      slotLabel: bypassed ? null : reciprocalSlotLabel(resolveReciprocalConnection(node.id)),
+      bypassed,
+      isOrigin: landedHere && jumpOriginNodeId === node.id,
+    });
+    const rows = [
+      ...directNodes.map((node) => toRow(node, false)),
+      ...bypassedTargets.map((node) => toRow(node, true)),
+    ];
+    const origin = rows.find((row) => row.isOrigin);
+    return origin ? [origin, ...rows.filter((row) => row !== origin)] : rows;
+  }, [
+    workflow, nodeTypes, directNodes, bypassedTargets, reciprocalSlotLabel,
+    resolveReciprocalConnection, landedHere, jumpOriginNodeId,
+  ]);
 
   useLayoutEffect(() => {
     if (!menuOpen) return;
@@ -597,10 +682,20 @@ export const ConnectionButton = memo(function ConnectionButton({
       }
       setMenuOpen(false);
     };
+    // Escape closes the popover and hands focus back to its bubble.
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      setMenuOpen(false);
+      buttonRef.current?.focus({ preventScroll: true });
+    };
+    document.addEventListener('keydown', handleKeyDown, true);
     document.addEventListener('mousedown', handleClickOutside);
     document.addEventListener('scroll', handleScroll, true);
     window.addEventListener('resize', updatePosition);
     return () => {
+      document.removeEventListener('keydown', handleKeyDown, true);
       document.removeEventListener('mousedown', handleClickOutside);
       document.removeEventListener('scroll', handleScroll, true);
       window.removeEventListener('resize', updatePosition);
@@ -628,15 +723,15 @@ export const ConnectionButton = memo(function ConnectionButton({
       if (ueResolution) {
         // Name the broadcast explicitly: the value arrives from `target` but is
         // routed by an Anything Everywhere node, which is not otherwise visible.
-        return t('Go to {target}, broadcast to {label}', {
+        return t('Show the connection from {target}, broadcast to {label}', {
           target: targetLabel,
           label: resolvedLabel,
         });
       }
       if (isBroadcastOutput) {
-        return t('Go to {target}, which receives this broadcast', { target: targetLabel });
+        return t('Show {target}, which receives this broadcast', { target: targetLabel });
       }
-      return t('Go to {target} from {label}', {
+      return t('Show the connection from {label} to {target}', {
         target: targetLabel,
         label: resolvedLabel,
       });
@@ -775,7 +870,10 @@ export const ConnectionButton = memo(function ConnectionButton({
         buttonId={connectionButtonDomId(nodeId, direction, slotIndex)}
         ariaLabel={buttonAriaLabel}
         connectionCount={connectionCount}
+        hasPopupMenu={hasConnection && !isBoundaryConnection}
+        popupExpanded={menuOpen}
         onClick={handleClick}
+        onKeyDown={handleKeyDown}
         {...longPressHandlers}
       />
 
@@ -790,45 +888,19 @@ export const ConnectionButton = memo(function ConnectionButton({
             maxWidth: 'calc(100vw - 16px)'
           }}
         >
-          <ContextMenuBuilder
-            items={[
-              ...directNodes.map((node) => {
-                const label = resolveWorkflowNodeDisplayName(workflow, node, nodeTypes);
-                return {
-                  key: `direct-${node.id}`,
-                  label: `${label} #${node.id}`,
-                  onClick: handleMenuNodeClick(node.id)
-                };
-              }),
-              {
-                type: 'custom' as const,
-                key: 'bypassed-label',
-                hidden: !(directNodes.length > 0 && bypassedTargets.length > 0),
-                render: (
-                  <div className="px-3 py-1">
-                    <div className="flex items-center gap-2">
-                      <div className="h-px flex-1 bg-white/10" />
-                      <span className="text-[10px] text-slate-400">{t('(via bypassed)')}</span>
-                      <div className="h-px flex-1 bg-white/10" />
-                    </div>
-                  </div>
-                )
-              },
-              ...bypassedTargets.map((node) => {
-                const label = resolveWorkflowNodeDisplayName(workflow, node, nodeTypes);
-                return {
-                  key: `bypassed-${node.id}`,
-                  label: `${label} #${node.id}`,
-                  onClick: handleMenuNodeClick(node.id)
-                };
-              })
-            ]}
+          <LinkDestinationsPopover
+            slotLabel={resolvedLabel}
+            typeClass={getTypeClass(slotTypeForColour)}
+            direction={direction}
+            rows={destinationRows}
+            showRewireHint={!isSetOutputRelay && !isBroadcastOutput}
+            onSelect={(targetId) => handleMenuNodeClick(targetId)()}
           />
         </div>,
         document.body
       )}
 
-      {connectionModalOpen && (
+      {connectionModalOpen && <Suspense fallback={null}>{
         direction === 'input' ? (
           <ConnectionModal
             mode="input"
@@ -853,7 +925,7 @@ export const ConnectionButton = memo(function ConnectionButton({
             originHadConnection={hasConnection}
           />
         )
-      )}
+      }</Suspense>}
 
       {renamingBoundarySlot && placeholderSlot && (
         <EditBoundarySlotLabelModal

@@ -1,5 +1,6 @@
 import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
+import { createJSONStorage, persist } from 'zustand/middleware';
+import { accountLocalStorage } from '@/utils/accountLocalStorage';
 import { t } from '@/i18n';
 import * as api from '@/api/client';
 import type { FileItem, AssetSource, SortMode } from '@/api/client';
@@ -121,7 +122,12 @@ function replaceSourceFavorites(
   const prefix = sourcePrefix(source);
   const next = new Set(favorites.filter((id) => !id.startsWith(prefix)));
   nextSourceFavorites.forEach((id) => next.add(id));
-  return Array.from(next);
+  const values = Array.from(next);
+  // A quiet refresh with unchanged state should not invalidate the sorted
+  // listing memo or rerender every card's favorite/reject controls.
+  return favorites.length === values.length && values.every((id, index) => favorites[index] === id)
+    ? favorites
+    : values;
 }
 
 function reconcileReturnedFileState(
@@ -236,6 +242,51 @@ const fileStateMutationTails = new Map<string, Promise<void>>();
 const fileStateHydrationInFlight = new Map<AssetSource, Promise<boolean>>();
 let promptSearchRequestId = 0;
 const fileStateMutationVersions = new Map<AssetSource, number>();
+// When the user last changed each file's mark (by prefixed id). A listing
+// requested before that moment describes the old state and must not overwrite it.
+const fileStateChangeStamps = new Map<string, number>();
+// Hidden changes tracked apart from favorite/reject: only they make a server's
+// hidden fields stale.
+const hiddenChangeStamps = new Map<string, number>();
+const hiddenWritesPending = new Map<string, number>();
+let fileStateChangeCounter = 0;
+// Same idea for files deleted locally: a listing requested earlier still names them.
+const fileDeleteStamps = new Map<string, number>();
+
+/**
+ * A listing or search result requested at `stamp` describes the state of that
+ * moment. Files deleted since are dropped; marks changed since keep the store's
+ * value.
+ */
+function reconcileStaleListing(
+  listed: FileItem[],
+  stamp: number,
+  state: { favorites: string[]; rejected: string[]; hiddenIds: string[] },
+  showHidden: boolean,
+): FileItem[] {
+  // A write still in flight means the server may not have seen it when it
+  // answered, so the local mark stays authoritative whatever the stamps say.
+  const changedSince = (id: string) =>
+    (fileStateChangeStamps.get(id) ?? 0) > stamp || fileStateMutationTails.has(id);
+  const hiddenMarks = new Set(state.hiddenIds);
+  let files = listed
+    .filter((file) => (fileDeleteStamps.get(file.id) ?? 0) <= stamp)
+    .map((file) => changedSince(file.id)
+      ? {
+          ...file,
+          favorite: state.favorites.includes(file.id),
+          rejected: state.rejected.includes(file.id),
+        }
+      : file);
+  const hiddenChangedSince = (id: string) =>
+    (hiddenChangeStamps.get(id) ?? 0) > stamp || hiddenWritesPending.has(id);
+  const changedIds = files.filter((file) => hiddenChangedSince(file.id)).map((file) => file.id);
+  for (const marked of [true, false]) {
+    const ids = new Set(changedIds.filter((id) => hiddenMarks.has(id) === marked));
+    if (ids.size > 0) files = applyHiddenLocally(files, ids, marked, showHidden);
+  }
+  return files;
+}
 
 function queueFileStateMutation(
   source: AssetSource,
@@ -244,15 +295,31 @@ function queueFileStateMutation(
   value: boolean,
 ): Promise<void> {
   const key = `${source}/${path}`;
+  fileStateChangeStamps.set(key, ++fileStateChangeCounter);
   fileStateMutationVersions.set(source, (fileStateMutationVersions.get(source) ?? 0) + 1);
+  if (state === 'hidden') {
+    hiddenChangeStamps.set(key, fileStateChangeCounter);
+    hiddenWritesPending.set(key, (hiddenWritesPending.get(key) ?? 0) + 1);
+  }
   const previous = fileStateMutationTails.get(key);
   const request = previous
     ? previous.catch(() => undefined).then(() => api.setFileState(source, path, state, value))
     : api.setFileState(source, path, state, value);
   fileStateMutationTails.set(key, request);
   const cleanup = () => {
+    // Settling is a change too: a snapshot read before it describes the old mark.
+    fileStateMutationVersions.set(source, (fileStateMutationVersions.get(source) ?? 0) + 1);
+    if (state === 'hidden') {
+      const left = (hiddenWritesPending.get(key) ?? 1) - 1;
+      if (left > 0) hiddenWritesPending.set(key, left);
+      else hiddenWritesPending.delete(key);
+      hiddenChangeStamps.set(key, ++fileStateChangeCounter);
+    }
     if (fileStateMutationTails.get(key) === request) {
       fileStateMutationTails.delete(key);
+      // A read issued while the write was in flight may carry the old mark and
+      // can still land after this; re-stamp so it counts as older than the write.
+      fileStateChangeStamps.set(key, ++fileStateChangeCounter);
     }
   };
   request.then(cleanup, cleanup);
@@ -267,6 +334,11 @@ function queueFileStateMutation(
 // after a beat and render: the write is still in flight and its own retry path
 // is unaffected.
 const FILE_STATE_FLUSH_TIMEOUT_MS = 4000;
+
+/** True while a mark write for this file id has not settled. */
+export function hasPendingFileStateMutation(id: string): boolean {
+  return fileStateMutationTails.has(id);
+}
 
 export async function flushFileStateMutations(source?: AssetSource): Promise<void> {
   const prefix = source ? sourcePrefix(source) : null;
@@ -347,6 +419,17 @@ export function cycleStatusFilter(
   return next;
 }
 
+/** Nothing filtered: what Clear and Reset to defaults return to. */
+export const DEFAULT_OUTPUTS_FILTER: FilterState = {
+  search: '',
+  favoritesMode: 'off',
+  rejectsMode: 'off',
+  type: 'all',
+};
+
+/** Newest first. */
+export const DEFAULT_OUTPUTS_SORT: SortState = { mode: 'created' };
+
 // A browsing "tab" within the outputs panel, rendered as its own breadcrumb
 // row. Each tab independently tracks its source + folder; the active tab's
 // values mirror the live `source`/`currentFolder` fields.
@@ -356,7 +439,39 @@ export interface OutputsTab {
   folder: string | null;
 }
 
-export const MAX_OUTPUTS_TABS = 3;
+interface OutputsTabView {
+  search: string;
+  searchOpen: boolean;
+  searchDraft: string;
+  promptSearchActive: boolean;
+  promptSearchResults: FileItem[];
+  promptSearchQuery: string;
+  promptSearchError: string | null;
+  pendingQuery: string | null;
+  selectionMode: boolean;
+  selectedIds: string[];
+}
+
+const EMPTY_TAB_VIEW: OutputsTabView = {
+  search: '', searchOpen: false, searchDraft: '',
+  promptSearchActive: false, promptSearchResults: [], promptSearchQuery: '',
+  promptSearchError: null, pendingQuery: null, selectionMode: false, selectedIds: [],
+};
+
+function snapshotTabView(state: OutputsState): OutputsTabView {
+  return {
+    search: state.filter.search,
+    searchOpen: state.searchOpen,
+    searchDraft: state.searchDraft,
+    promptSearchActive: state.promptSearchActive,
+    promptSearchResults: state.promptSearchResults,
+    promptSearchQuery: state.promptSearchQuery,
+    promptSearchError: state.promptSearchError,
+    pendingQuery: state.promptSearchLoading ? state.promptSearchPendingQuery : null,
+    selectionMode: state.selectionMode,
+    selectedIds: state.selectedIds,
+  };
+}
 
 let outputsTabSeq = 0;
 const newOutputsTabId = (tabs: OutputsTab[]) => {
@@ -394,10 +509,22 @@ interface OutputsState {
   folderBySource: Record<AssetSource, string | null>;  // last folder per source, so switching restores location
   tabs: OutputsTab[];  // breadcrumb-row tabs; the active one mirrors source/currentFolder
   activeTabId: string;
+  /** Session-only search/selection snapshots; directory data stays shared. */
+  tabViews: Record<string, OutputsTabView>;
 
   // UI state
   isLoading: boolean;
+  /** A run saved into the viewed folder while Outputs was off screen. */
+  listingStale: boolean;
   error: string | null;
+  /**
+   * Failure of a user-initiated action (publish, unpublish, hide). Kept
+   * separate from `error` because `refresh()` — which every mutation ends
+   * with — clears `error` the moment fetchFiles starts, so an action failure
+   * parked there vanished before it could be read. Shown as a dismissible
+   * banner in the panel; cleared only by the user or the next failure.
+   */
+  actionError: string | null;
   viewMode: 'grid' | 'list';
   filter: FilterState;
   sort: SortState;
@@ -412,9 +539,11 @@ interface OutputsState {
    * Files and folders the user marked hidden, as prefixed ids
    * (`input/private/a.png`). Read back from the same server index favourites
    * and rejects come from, and kept because hiding is not only a display
-   * concern: a generation that consumes a hidden input inherits its hiddenness
-   * (see `promptReferencesHiddenFile`), and that decision is made at queue
-   * time, with no listing to read it off.
+   * concern: a generation that consumes a hidden input inherits its hiddenness.
+   * Mostly that is recorded when the file is picked, from the listing's own
+   * `hidden` flag; at queue time the prompt's file-picker inputs are also
+   * checked against this set (`promptLoadsHiddenFile`), each in its own source,
+   * to catch typed paths and files hidden after they were picked.
    *
    * Marks on FOLDERS are stored as the folder's own path; the files beneath it
    * are hidden by inheritance and are not listed individually.
@@ -435,6 +564,7 @@ interface OutputsState {
   // Set when a prompt search request fails, so a failed search is
   // distinguishable from one with no matches.
   promptSearchError: string | null;
+  promptSearchPendingQuery: string | null;
 
   // Selection
   selectionMode: boolean;
@@ -453,7 +583,7 @@ interface OutputsState {
   outputsViewerFileId: string | null;
 
   // Actions
-  setSource: (source: AssetSource) => void;
+  setSource: (source: AssetSource, folder?: string | null) => void;
   setCurrentFolder: (folder: string | null) => void;
   navigateToPath: (path: string | null) => void;
   navigateUp: () => void;
@@ -498,6 +628,7 @@ interface OutputsState {
   clearRejected: () => void;
   setItemHidden: (id: string, hidden: boolean) => Promise<void>;
   setItemsHidden: (ids: string[], hidden: boolean) => Promise<void>;
+  setActionError: (message: string | null) => void;
   markItemHiddenLocally: (id: string) => void;
   addTab: () => void;
   closeTab: (tabId: string) => void;
@@ -534,18 +665,13 @@ export const useOutputsStore = create<OutputsState>()(
       folderBySource: { output: null, input: null, temp: null },
       tabs: [{ id: 'otab-initial', source: 'output', folder: null }],
       activeTabId: 'otab-initial',
+      tabViews: {},
       isLoading: false,
       error: null,
+      actionError: null,
       viewMode: 'grid',
-      filter: {
-        search: '',
-        favoritesMode: 'off',
-        rejectsMode: 'off',
-        type: 'all'
-      },
-      sort: {
-        mode: 'created'
-      },
+      filter: DEFAULT_OUTPUTS_FILTER,
+      sort: DEFAULT_OUTPUTS_SORT,
       favorites: [],
       migratedFavoriteSources: [],
       rejected: [],
@@ -557,6 +683,7 @@ export const useOutputsStore = create<OutputsState>()(
       promptSearchQuery: '',
       promptSearchLoading: false,
       promptSearchError: null,
+      promptSearchPendingQuery: null,
       selectionMode: false,
       selectedIds: [],
       outputsViewerFileId: null,
@@ -564,15 +691,16 @@ export const useOutputsStore = create<OutputsState>()(
       filterModalOpen: false,
       newFolderModalOpen: false,
       outputsViewerOpen: false,
+      listingStale: false,
 
-      setSource: (source) => {
+      setSource: (source, folder) => {
         const { source: prevSource, currentFolder, folderBySource, tabs, activeTabId } = get();
-        if (source === prevSource || get().isLoading) return;
+        if (folder === undefined && (source === prevSource || get().isLoading)) return;
         promptSearchRequestId += 1;
         // Stash where we were in the source we're leaving, and restore where we
         // last were in the source we're entering.
         const nextFolderBySource = { ...folderBySource, [prevSource]: currentFolder };
-        const restored = nextFolderBySource[source] ?? null;
+        const restored = folder === undefined ? nextFolderBySource[source] ?? null : folder;
         set({
           source,
           currentFolder: restored,
@@ -581,6 +709,7 @@ export const useOutputsStore = create<OutputsState>()(
           // keep their own source/folder.
           tabs: tabs.map((t) => (t.id === activeTabId ? { ...t, source, folder: restored } : t)),
           files: [],
+          ...(folder !== undefined ? { filter: { ...get().filter, search: '' } } : {}),
           hiddenFolderPaths: [],
           selectionMode: false,
           selectedIds: [],
@@ -596,7 +725,6 @@ export const useOutputsStore = create<OutputsState>()(
 
       addTab: () => {
         const state = get();
-        if (state.tabs.length >= MAX_OUTPUTS_TABS) return;
         // Snapshot the active tab from live state, then append a duplicate that
         // becomes the new active tab (same source + folder, highlighted below).
         const synced = state.tabs.map((t) =>
@@ -606,16 +734,28 @@ export const useOutputsStore = create<OutputsState>()(
         set({
           tabs: [...synced, { id, source: state.source, folder: state.currentFolder }],
           activeTabId: id,
+          tabViews: { ...state.tabViews, [state.activeTabId]: snapshotTabView(state) },
         });
-        // The new tab duplicates the current view, so files/selection stay valid.
+        // The new tab duplicates the current view, so its files stay valid.
       },
 
       closeTab: (tabId) => {
         const state = get();
-        // Only inactive tabs are closable (the active tab shows "+", not "−").
-        if (tabId === state.activeTabId) return;
         if (state.tabs.length <= 1) return;
-        set({ tabs: state.tabs.filter((t) => t.id !== tabId) });
+        const index = state.tabs.findIndex((t) => t.id === tabId);
+        if (index < 0) return;
+        if (tabId === state.activeTabId) {
+          // Closing the tab you're on lands you on its neighbour: the one
+          // opened before it, or after it when it was the first.
+          if (state.isLoading) return;
+          const neighbour = state.tabs[index - 1] ?? state.tabs[index + 1];
+          get().switchToTab(neighbour.id);
+        }
+        set((s) => {
+          const tabViews = { ...s.tabViews };
+          delete tabViews[tabId];
+          return { tabs: s.tabs.filter((t) => t.id !== tabId), tabViews };
+        });
       },
 
       switchToTab: (tabId, folder) => {
@@ -627,13 +767,13 @@ export const useOutputsStore = create<OutputsState>()(
         );
         const target = synced.find((t) => t.id === tabId);
         if (!target) return;
-        promptSearchRequestId += 1;
         const nextFolder = folder !== undefined ? folder : target.folder;
-        // Carry an in-progress selection across tabs that share the active
-        // source, so the user can build one selection while hopping tab to tab.
-        // Bulk actions (esp. Move) operate within a single source, so crossing
-        // into a different source resets the selection.
-        const keepSelection = target.source === state.source;
+        promptSearchRequestId += 1;
+        const sameSource = target.source === state.source;
+        const sameLocation = sameSource && nextFolder === state.currentFolder;
+        const tabViews = { ...state.tabViews, [state.activeTabId]: snapshotTabView(state) };
+        // A breadcrumb override navigates the target tab to a different view.
+        const view = nextFolder === target.folder ? tabViews[tabId] ?? EMPTY_TAB_VIEW : EMPTY_TAB_VIEW;
         // Don't blank out the listing here — leave the old tab's contents on
         // screen until the new tab's data loads, so switching doesn't flash an
         // empty panel. fetchFiles replaces them when ready.
@@ -642,21 +782,28 @@ export const useOutputsStore = create<OutputsState>()(
           source: target.source,
           currentFolder: nextFolder,
           tabs: synced.map((t) => (t.id === tabId ? { ...t, folder: nextFolder } : t)),
+          tabViews,
           // Preserve known hidden-folder paths across same-source tab switches so
           // hidden breadcrumb crumbs keep their dim styling through the color
           // transition (a reset would briefly mis-color them). Cross-source
           // switches reset to avoid path collisions between sources.
-          hiddenFolderPaths: keepSelection ? state.hiddenFolderPaths : [],
-          selectionMode: keepSelection ? state.selectionMode : false,
-          selectedIds: keepSelection ? state.selectedIds : [],
-          promptSearchActive: false,
-          promptSearchResults: [],
-          promptSearchQuery: '',
+          hiddenFolderPaths: sameSource ? state.hiddenFolderPaths : [],
+          selectionMode: view.selectionMode,
+          selectedIds: view.selectedIds,
+          selectionActionOpen: false,
+          filter: view.search === state.filter.search ? state.filter : { ...state.filter, search: view.search },
+          promptSearchActive: view.promptSearchActive,
+          promptSearchResults: view.promptSearchResults,
+          promptSearchQuery: view.promptSearchQuery,
+          promptSearchError: view.promptSearchError,
           promptSearchLoading: false,
-          searchOpen: false,
-          searchDraft: '',
+          promptSearchPendingQuery: null,
+          searchOpen: view.searchOpen,
+          searchDraft: view.searchDraft,
         });
-        get().fetchFiles();
+        // Reuse directory data even when the tabs have different view state.
+        if (!sameLocation) void get().fetchFiles();
+        if (view.pendingQuery) void get().runPromptSearch(view.pendingQuery);
       },
 
       setCurrentFolder: (folder) => {
@@ -731,12 +878,12 @@ export const useOutputsStore = create<OutputsState>()(
             for (const id of legacyIds) {
               const { path } = splitFileId(id, requestedSource);
               await queueFileStateMutation(requestedSource, path, 'favorite', true).catch((err) => {
-                // 409 means the server found nothing on disk at that path — a
+                // 404 means the server found nothing on disk at that path — a
                 // favorite whose file was since deleted. That can never be
                 // migrated, and treating it as a failure pins the whole source
                 // as unmigrated, so the entire favorites list is re-POSTed
                 // sequentially before every listing for the rest of time.
-                if (err instanceof api.FileStateError && err.status === 409) {
+                if (err instanceof api.FileStateError && err.status === 404) {
                   console.warn('Skipping favorite migration for a missing file:', path);
                   return;
                 }
@@ -781,24 +928,44 @@ export const useOutputsStore = create<OutputsState>()(
             // Preserve legacy favorites whose migration failed. Dropping them
             // here would also remove the data needed to retry that migration.
             if (migrationFailed) favoriteIds.push(...legacyIds);
+            const prefix = sourcePrefix(requestedSource);
+            // A write still unresolved keeps its local mark whatever the snapshot says.
+            const keepLocal = (current: string[], incoming: string[]) => {
+              const unresolved = new Set(
+                [...fileStateMutationTails.keys()].filter((key) => key.startsWith(prefix)),
+              );
+              if (unresolved.size === 0) return incoming;
+              return [
+                ...incoming.filter((id) => !unresolved.has(id)),
+                ...current.filter((id) => unresolved.has(id)),
+              ];
+            };
             set((s) => ({
-              favorites: replaceSourceFavorites(s.favorites, requestedSource, favoriteIds),
-              rejected: replaceSourceFavorites(
-                s.rejected,
-                requestedSource,
-                favoriteIdsForSource(requestedSource, serverState.reject),
+              favorites: keepLocal(
+                s.favorites,
+                replaceSourceFavorites(s.favorites, requestedSource, favoriteIds),
               ),
-              hiddenIds: replaceSourceFavorites(
+              rejected: keepLocal(
+                s.rejected,
+                replaceSourceFavorites(
+                  s.rejected,
+                  requestedSource,
+                  favoriteIdsForSource(requestedSource, serverState.reject),
+                ),
+              ),
+              hiddenIds: keepLocal(
                 s.hiddenIds,
-                requestedSource,
-                favoriteIdsForSource(requestedSource, serverState.hidden),
+                replaceSourceFavorites(
+                  s.hiddenIds,
+                  requestedSource,
+                  favoriteIdsForSource(requestedSource, serverState.hidden),
+                ),
               ),
             }));
             return true;
           } catch (err) {
             console.warn('Failed to load file state:', err);
-            // Preserve the latest optimistic/local state. Queue startup can
-            // continue and its retry loop will call this action again.
+            // Preserve the last successful snapshot while the caller retries.
             return false;
           }
         })();
@@ -824,7 +991,7 @@ export const useOutputsStore = create<OutputsState>()(
             && current.currentFolder === currentFolder
             && useShowHiddenStore.getState().showHidden === showHidden;
         };
-        set(options?.quiet ? { error: null } : { isLoading: true, error: null });
+        set(options?.quiet ? { error: null, listingStale: false } : { isLoading: true, error: null, listingStale: false });
 
         try {
           // Hydrate the same lightweight state index Queue uses before fetching
@@ -840,7 +1007,8 @@ export const useOutputsStore = create<OutputsState>()(
           // limit/offset/sort — those positional args are ignored by
           // getUserImages); the grid sorts/filters client-side and renders
           // incrementally, so there is no file-count cap here.
-          const files = await api.getUserImages(
+          const listingStamp = fileStateChangeCounter;
+          const listed = await api.getUserImages(
             source,
             undefined, // count (ignored)
             undefined, // offset (ignored)
@@ -854,6 +1022,7 @@ export const useOutputsStore = create<OutputsState>()(
             return;
           }
           const hydratedState = get();
+          const files = reconcileStaleListing(listed, listingStamp, hydratedState, showHidden);
           const backendFavoriteIds = new Set(
             hydratedState.favorites.filter((id) => id.startsWith(prefix)),
           );
@@ -934,17 +1103,19 @@ export const useOutputsStore = create<OutputsState>()(
         const requestId = ++promptSearchRequestId;
         const isCurrent = () => requestId === promptSearchRequestId
           && get().source === source && get().currentFolder === currentFolder;
-        set({ promptSearchLoading: true, promptSearchError: null });
+        set({ promptSearchLoading: true, promptSearchError: null, promptSearchPendingQuery: trimmed });
         try {
           await flushFileStateMutations(source);
           if (!isCurrent()) return;
-          const results = await api.searchUserImagesByPrompt(
+          const searchStamp = fileStateChangeCounter;
+          const found = await api.searchUserImagesByPrompt(
             source,
             trimmed,
             currentFolder,
             showHidden,
           );
           if (!isCurrent()) return;
+          const results = reconcileStaleListing(found, searchStamp, get(), showHidden);
           const backendFavoriteIds = results
             .filter((file) => file.favorite)
             .map((file) => file.id);
@@ -958,6 +1129,7 @@ export const useOutputsStore = create<OutputsState>()(
             promptSearchResults: results,
             promptSearchQuery: trimmed,
             promptSearchLoading: false,
+            promptSearchPendingQuery: null,
             favorites: reconcileReturnedFileState(s.favorites, results, backendFavoriteIds),
             rejected: reconcileReturnedFileState(s.rejected, results, backendRejectedIds),
           }));
@@ -968,6 +1140,7 @@ export const useOutputsStore = create<OutputsState>()(
           set({
             promptSearchLoading: false,
             promptSearchError: (err as Error).message || t('Prompt search failed'),
+            promptSearchPendingQuery: null,
           });
         }
       },
@@ -982,6 +1155,7 @@ export const useOutputsStore = create<OutputsState>()(
           promptSearchQuery: '',
           promptSearchLoading: false,
           promptSearchError: null,
+          promptSearchPendingQuery: null,
         }));
       },
 
@@ -1004,6 +1178,8 @@ export const useOutputsStore = create<OutputsState>()(
         const nextFolder = corrected ? corrected.currentFolder : currentFolder;
         set((s) => ({
           currentFolder: nextFolder,
+          // Global visibility changes invalidate parked results/selections too.
+          tabViews: {},
           // The parked tabs and per-source folders move with it, or switching
           // tab and back would walk right back into what was just left.
           ...(corrected?.changed
@@ -1144,6 +1320,8 @@ export const useOutputsStore = create<OutputsState>()(
       removeFilesLocally: (ids) => {
         if (ids.length === 0) return;
         const gone = new Set(ids);
+        const deletedAt = ++fileStateChangeCounter;
+        for (const id of ids) fileDeleteStamps.set(id, deletedAt);
         const keep = (file: FileItem) => !gone.has(file.id);
         const without = (list: string[]) => {
           const next = list.filter((id) => !gone.has(id));
@@ -1151,17 +1329,28 @@ export const useOutputsStore = create<OutputsState>()(
           // marks doesn't invalidate every selector reading these.
           return next.length === list.length ? list : next;
         };
-        set((state) => ({
-          files: state.files.filter(keep),
-          promptSearchResults: state.promptSearchResults.filter(keep),
-          // The marks and the selection are keyed by the same ids. A file that
-          // no longer exists must not keep a heart, a reject badge or a place
-          // in a bulk action it would silently fail.
-          favorites: without(state.favorites),
-          rejected: without(state.rejected),
-          hiddenIds: without(state.hiddenIds),
-          selectedIds: without(state.selectedIds),
-        }));
+        set((state) => {
+          // Parked tabs restore their own selection on return, so prune those too.
+          let tabViews = state.tabViews;
+          for (const [tabId, view] of Object.entries(state.tabViews)) {
+            const selectedIds = without(view.selectedIds);
+            if (selectedIds === view.selectedIds) continue;
+            if (tabViews === state.tabViews) tabViews = { ...state.tabViews };
+            tabViews[tabId] = { ...view, selectedIds };
+          }
+          return {
+            files: state.files.filter(keep),
+            promptSearchResults: state.promptSearchResults.filter(keep),
+            // The marks and the selection are keyed by the same ids. A file that
+            // no longer exists must not keep a heart, a reject badge or a place
+            // in a bulk action it would silently fail.
+            favorites: without(state.favorites),
+            rejected: without(state.rejected),
+            hiddenIds: without(state.hiddenIds),
+            selectedIds: without(state.selectedIds),
+            tabViews,
+          };
+        });
       },
 
       setItemsHidden: async (ids, hidden) => {
@@ -1169,8 +1358,9 @@ export const useOutputsStore = create<OutputsState>()(
         const { source } = get();
         const prefix = `${source}/`;
         // Applied before the writes land, so a generation queued in the next
-        // breath already inherits the mark. `refresh` below re-reads the
-        // server's view and corrects anything that was refused.
+        // breath already inherits the mark. The quiet refetch below re-reads
+        // the server's view and corrects anything that was refused - including
+        // a mark the account gate would not take for this viewer.
         const targets = new Set(ids);
         const showHidden = useShowHiddenStore.getState().showHidden;
         set((s) => {
@@ -1201,10 +1391,13 @@ export const useOutputsStore = create<OutputsState>()(
         // state and rebuilds it, for a change already on screen.
         const reconciled = get().fetchFiles({ quiet: true });
         if (failure) {
-          // After the refetch, which starts by clearing `error`.
           await reconciled;
-          set({ error: `Could not ${hidden ? 'hide' : 'unhide'} every item: ${failure.message}` });
+          set({ actionError: `Could not ${hidden ? 'hide' : 'unhide'} every item: ${failure.message}` });
         }
+      },
+
+      setActionError: (message) => {
+        set({ actionError: message });
       },
 
       toggleSelectionMode: () => {
@@ -1533,6 +1726,7 @@ export const useOutputsStore = create<OutputsState>()(
     }),
     {
       name: 'outputs-storage',
+      storage: createJSONStorage(accountLocalStorage),
       version: 7,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       migrate: (persistedState: any, version: number) => {

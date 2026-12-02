@@ -1,8 +1,10 @@
+import './utils/legacyStorageMigration'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.tsx'
 import { initialLocaleReady } from './i18n'
+import { AuthGate } from './components/AuthGate'
 
 // Register the push service worker. Harmless without a subscription; it just
 // needs to be active so the user can opt into notifications. Only works in a
@@ -21,10 +23,18 @@ if ('serviceWorker' in navigator) {
 // the other three dictionaries; an English user waits for nothing, since there
 // is no dictionary to fetch. It never rejects — a failed load resolves and the
 // app draws in English.
+//
+// AuthGate sits inside that wait rather than around it: the sign-in screen is
+// the first thing an unauthenticated visitor sees, and it should be translated
+// too.
 void initialLocaleReady.then(() => {
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
-      <App />
+      <AuthGate>
+        <App />
+      </AuthGate>
+      {/* Beside the gate, not in the app: a request waiting on it must get
+          its answer whichever screen the gate is showing. */}
     </StrictMode>,
   )
 })

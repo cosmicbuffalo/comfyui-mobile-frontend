@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flashJumpTarget, revealJumpTarget } from '../workflowJumpDom';
 
 /**
@@ -30,9 +30,16 @@ function stageList(): { container: HTMLElement; card: HTMLElement; scrolled: num
   return { container, card, scrolled };
 }
 
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) =>
+    setTimeout(() => callback(performance.now()), 16) as unknown as number);
+});
+
 afterEach(() => {
   document.body.innerHTML = '';
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 describe('revealJumpTarget alignment', () => {
@@ -40,22 +47,25 @@ describe('revealJumpTarget alignment', () => {
     const { scrolled } = stageList();
 
     revealJumpTarget({ kind: 'container', nodeId: 7 }, 'belowTopThird');
+    vi.advanceTimersByTime(100);
 
     // 1000 (scrollTop) + 200 (offset in list) - 300 (a third of 900).
     expect(scrolled[0]).toBe(900);
   });
 
-  it('corrects once more after the list has finished filling in', () => {
-    vi.useFakeTimers();
+  it('measures again and corrects once the list has finished filling in', () => {
     const { scrolled } = stageList();
+    const wrapper = document.querySelector<HTMLElement>('[data-reposition-item="node-7"]')!;
 
     revealJumpTarget({ kind: 'container', nodeId: 7 }, 'belowTopThird');
+    vi.advanceTimersByTime(100);
     expect(scrolled).toHaveLength(1);
-    vi.advanceTimersByTime(500);
+    // Cards mounting above the target move it 200px further down; a position
+    // computed as the jump started is stale by the time the scroll lands.
+    wrapper.getBoundingClientRect = () => ({ top: 450, bottom: 600, height: 150 }) as DOMRect;
+    vi.advanceTimersByTime(300);
 
-    // Cards mounting above the target move it; a position computed as the jump
-    // started is stale by the time the smooth scroll lands.
-    expect(scrolled).toHaveLength(2);
+    expect(scrolled[1]).toBe(1100);
   });
 
   it('never scrolls past the top of the list', () => {
@@ -63,20 +73,33 @@ describe('revealJumpTarget alignment', () => {
     container.scrollTop = 10;
 
     revealJumpTarget({ kind: 'container', nodeId: 7 }, 'belowTopThird');
+    vi.advanceTimersByTime(100);
 
     expect(scrolled[0]).toBe(0);
   });
 
-  it('leaves the default alignment flush with the top', () => {
-    const { card, scrolled } = stageList();
-    const into = vi.fn();
-    card.scrollIntoView = into;
-    (card.parentElement as HTMLElement).scrollIntoView = into;
+  it('puts the default alignment flush with the top of the list', () => {
+    const { scrolled } = stageList();
 
     revealJumpTarget({ kind: 'container', nodeId: 7 });
+    vi.advanceTimersByTime(100);
 
+    // 1000 (scrollTop) + 200 (offset in list).
+    expect(scrolled[0]).toBe(1200);
+  });
+
+  it('waits for a target that is not drawn yet', () => {
+    const { container, scrolled } = stageList();
+    const wrapper = container.firstElementChild!;
+    wrapper.remove();
+
+    revealJumpTarget({ kind: 'container', nodeId: 7 });
+    vi.advanceTimersByTime(1500);
     expect(scrolled).toHaveLength(0);
-    expect(into).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' });
+    container.appendChild(wrapper);
+    vi.advanceTimersByTime(200);
+
+    expect(scrolled[0]).toBe(1200);
   });
 });
 
@@ -132,29 +155,39 @@ describe('the widget-row arrival flash', () => {
     expect(row.classList.contains('highlight-pulse')).toBe(true);
   });
 
-  it('waits longer before flashing the further away the row starts', () => {
-    vi.useFakeTimers();
+  it('flashes a far row only once it has arrived, however long the scroll takes', () => {
     const { row, input } = stageWidgetRow();
-    // Starts 2000px below the viewport bottom: delay = 300 + 2000 * 0.25 = 800.
-    row.getBoundingClientRect = () => ({
-      top: window.innerHeight + 2000,
-      bottom: window.innerHeight + 2100,
-      height: 100,
-    }) as DOMRect;
-    row.scrollIntoView = vi.fn();
+    // Inside the node list, 2000px below its top edge.
+    const list = document.createElement('div');
+    list.dataset.nodeList = 'true';
+    list.appendChild(row);
+    document.body.appendChild(list);
+    Object.defineProperty(list, 'clientHeight', { value: 800, configurable: true });
+    Object.defineProperty(list, 'scrollHeight', { value: 10000, configurable: true });
+    list.getBoundingClientRect = () => ({ top: 0, bottom: 800, height: 800 }) as DOMRect;
+    let rowTop = 2000;
+    row.getBoundingClientRect = () => ({ top: rowTop, bottom: rowTop + 100, height: 100 }) as DOMRect;
+    // A long smooth scroll: it reports movement for a second before landing.
+    list.scrollTo = (() => {
+      for (let t = 100; t <= 1000; t += 100) {
+        setTimeout(() => {
+          rowTop = 2000 - (2000 * t) / 1000;
+          list.dispatchEvent(new Event('scroll'));
+        }, t);
+      }
+    }) as typeof list.scrollTo;
 
     revealJumpTarget({ kind: 'widgetRow', domId: 'widget-row-5-3' });
 
-    vi.advanceTimersByTime(700);
+    vi.advanceTimersByTime(800);
     expect(input!.classList.contains('widget-input-highlight-pulse')).toBe(false);
-    vi.advanceTimersByTime(150);
+    vi.advanceTimersByTime(400);
     expect(input!.classList.contains('widget-input-highlight-pulse')).toBe(true);
   });
 
-  it('keeps the short delay for a nearby row', () => {
-    vi.useFakeTimers();
+  it('lights a row outside the list once the page scroll to it has settled', () => {
     const { row, input } = stageWidgetRow();
-    // Just below the fold: the standard post-scroll delay applies.
+    // Just below the fold, and not in the node list: the page scrolls it in.
     row.getBoundingClientRect = () => ({
       top: window.innerHeight + 40,
       bottom: window.innerHeight + 140,
@@ -193,22 +226,13 @@ describe('the boundary-slot arrival flash', () => {
     expect(labelCluster.classList.contains('widget-label-highlight-pulse')).toBe(true);
   });
 
-  it('waits longer before flashing the further away the slot starts', () => {
-    vi.useFakeTimers();
+  it('flashes a slot already on screen without waiting for a scroll', () => {
     const { button } = stageConnectionRow();
-    // 2000px below the viewport: delay = 300 + 2000 * 0.25 = 800.
-    button.getBoundingClientRect = () => ({
-      top: window.innerHeight + 2000,
-      bottom: window.innerHeight + 2030,
-      height: 30,
-    }) as DOMRect;
+    button.getBoundingClientRect = () => ({ top: 100, bottom: 130, height: 30 }) as DOMRect;
     button.scrollIntoView = vi.fn();
 
     revealJumpTarget({ kind: 'connection', domId: 'connection-button--10-input-2' });
 
-    vi.advanceTimersByTime(700);
-    expect(button.classList.contains('connection-highlight-pulse')).toBe(false);
-    vi.advanceTimersByTime(150);
     expect(button.classList.contains('connection-highlight-pulse')).toBe(true);
   });
 });

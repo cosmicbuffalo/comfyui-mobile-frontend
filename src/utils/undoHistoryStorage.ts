@@ -24,10 +24,13 @@
  * tab holds the old connection open.
  */
 
-const DB_NAME = 'comfy-mobile-undo';
+import { persistedWritesSuspended } from '@/utils/idbStorage';
+import { legacyStorageMigrated } from '@/utils/legacyStorageMigration';
+
+const DB_NAME = 'cueforge-undo';
 const STORE_NAME = 'history';
 const INDEX_KEY = 'index';
-const LS_PREFIX = 'comfy-mobile-undo:';
+const LS_PREFIX = 'cueforge-undo:';
 const WRITE_DEBOUNCE_MS = 400;
 
 export interface PersistedSessionHistory {
@@ -62,7 +65,7 @@ let dbPromise: Promise<IDBDatabase> | null = null;
 
 function getDb(): Promise<IDBDatabase> {
   if (!dbPromise) {
-    dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+    dbPromise = legacyStorageMigrated.then(() => new Promise<IDBDatabase>((resolve, reject) => {
       const request = indexedDB.open(DB_NAME, 1);
       request.onupgradeneeded = () => {
         if (!request.result.objectStoreNames.contains(STORE_NAME)) {
@@ -71,7 +74,7 @@ function getDb(): Promise<IDBDatabase> {
       };
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
-    });
+    }));
   }
   return dbPromise;
 }
@@ -165,6 +168,8 @@ function mergePending(write: UndoStorageWrite): void {
 }
 
 function commit(write: UndoStorageWrite): void {
+  // The page's stacks no longer belong to the browser's account.
+  if (persistedWritesSuspended()) return;
   if (!idbAvailable) {
     lsWrite(write);
     return;

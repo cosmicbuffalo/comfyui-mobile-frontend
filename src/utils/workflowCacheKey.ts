@@ -1,5 +1,6 @@
 import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
 import { getWidgetDefinitions, getInputWidgetDefinitions } from '@/utils/widgetDefinitions';
+import { collectAllWorkflowNodes } from '@/utils/workflowNodes';
 
 function hashString(value: string): string {
   let hash = 5381;
@@ -17,14 +18,8 @@ function isStaticNode(nodeTypes: NodeTypes | null | undefined, node: WorkflowNod
   return widgetDefs.length === 0 && inputWidgetDefs.length === 0;
 }
 
-function collectAllNodes(workflow: Workflow): WorkflowNode[] {
-  const rootNodes = workflow.nodes ?? [];
-  const subgraphNodes = workflow.definitions?.subgraphs?.flatMap((subgraph) => subgraph.nodes ?? []) ?? [];
-  return [...rootNodes, ...subgraphNodes];
-}
-
 export function buildWorkflowCacheKey(workflow: Workflow, nodeTypes?: NodeTypes | null): string {
-  const nodes = collectAllNodes(workflow);
+  const nodes = collectAllWorkflowNodes(workflow);
   const nonStaticTypes = nodes
     .filter((node) => !isStaticNode(nodeTypes, node))
     .map((node) => node.type)

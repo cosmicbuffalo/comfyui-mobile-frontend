@@ -525,7 +525,8 @@ def _comfyui_version():
 
 
 def _multiuser_installed():
-    return any("multiuser" in name for name in list(sys.modules))
+    import mobile_auth
+    return mobile_auth._resolve() is not None
 
 
 def record_started():

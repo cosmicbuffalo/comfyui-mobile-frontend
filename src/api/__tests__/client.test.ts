@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   deleteHistoryItems,
   getCoreWorkflowTemplates,
+  getFileWorkflowAvailability,
   getFileWorkflowMetadata,
   getHistory,
   getQueue,
@@ -46,6 +47,21 @@ describe('getFileWorkflowMetadata', () => {
 
     await expect(getFileWorkflowMetadata('missing.png', 'output'))
       .rejects.toThrow('file not found');
+  });
+
+  it('reads a multiuser refusal (404 not_found) as a missing file', async () => {
+    // comfyui-multiuser answers a file the viewer may not see exactly like a
+    // missing one, so the bare code never reaches the user.
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: false,
+      status: 404,
+      json: async () => ({ error: 'not_found' }),
+    } as Response)));
+
+    await expect(getFileWorkflowMetadata('theirs.png', 'output'))
+      .rejects.toThrow('File not found');
+    await expect(getFileWorkflowAvailability('theirs.png', 'output'))
+      .rejects.toThrow('File not found');
   });
 
   it('rejects a response that carries no workflow', async () => {

@@ -1,5 +1,6 @@
 import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
 import { findRootWorkflowNodeById, findWorkflowNodeInScope } from '@/utils/subgraphPlaceholderLabels';
+import { findSubgraph } from '@/utils/canonicalWorkflowOps';
 
 function toDisplayName(
   workflow: Workflow,
@@ -10,9 +11,7 @@ function toDisplayName(
   const nodeTitle =
     typeof node.title === 'string' ? node.title.trim() : '';
   if (nodeTitle) return nodeTitle;
-  const subgraphName = workflow.definitions?.subgraphs?.find(
-    (sg) => sg.id === node.type,
-  )?.name;
+  const subgraphName = findSubgraph(workflow, node.type)?.name;
   if (typeof subgraphName === 'string' && subgraphName.trim()) {
     return subgraphName.trim();
   }

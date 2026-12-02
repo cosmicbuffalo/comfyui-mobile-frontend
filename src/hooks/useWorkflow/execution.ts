@@ -1,3 +1,10 @@
+import { getComfySettings } from '@/api/comfySettingsClient';
+import { responseErrorMessage } from '@/api/client/errorMessage';
+import { trackPreparingRun } from '@/hooks/usePreparingRuns';
+import { readHostOrders } from '@/domHost/start';
+import { whenOrdersRead } from '@/domHost/orderPending';
+import { applyDomHostVirtualNodes, dispatchDomHostMessage, flushDomHosts, passPromptThroughDomHost, queueThroughDomHost, runDomHostQueueHook, serializeDomHostPrompt } from '@/domHost/bridge';
+import { applyAllPrimitivesToGraph } from "@/utils/primitiveWriteThrough";
 import {t} from "@/i18n";
 import type {Workflow, WorkflowNode} from "@/api/types";
 import {useWorkflowErrorsStore, type NodeError} from "@/hooks/useWorkflowErrors";
@@ -6,36 +13,55 @@ import {useQueueStore} from "@/hooks/useQueue";
 import {collectQueueSeeds, computeQueueWorkflowDiff, selectDiffBase, withoutSeedFieldChanges} from "@/utils/workflowDiff";
 import {QUEUE_WORKFLOW_LABEL_EXTRA_DATA_KEY} from "@/utils/queueWorkflowLabel";
 import {useSeedStore} from "@/hooks/useSeed";
-import {useGenerationSettingsStore} from "@/hooks/useGenerationSettings";
+import {effectivePreviewMethod, previewMethodExtraData, useGenerationSettingsStore} from "@/hooks/useGenerationSettings";
 import {obfuscateQueuedInputPaths} from "@/utils/inputPathAliases";
-import {buildWorkflowPromptInputs, getNodeWidgetIndexMap} from "@/utils/workflowInputs";
-import {expandWorkflowSubgraphs, isInertMode} from "@/utils/expandWorkflowSubgraphs";
-import {type SeedMode, DEFAULT_SPECIAL_SEED_RANGE, isSpecialSeedValue, findSeedWidgetIndex, getWidgetIndexForInput, generateSeedFromNode, clampSeedToNodeBounds, hasSeedControlWidget, findSeedControlWidgetIndex, nodeTypeStripsSeedControl, resolveSpecialSeedToUse} from "@/utils/seedUtils";
+import { syncWiredNumberValues } from "@/utils/wiredNumbers";
+import {advanceValueControls} from "@/utils/valueControls";
+import {readControlBefore, keepFirstRunValues, recordOrdinaryRun} from "@/utils/controlMode";
+import {afterQueuePrompt, buildQueuePrompt, readVhsQueueSettings} from "@/utils/buildPromptFromWorkflow";
+import {expandWorkflowSubgraphs} from "@/utils/expandWorkflowSubgraphs";
+import {type SeedMode, isSpecialSeedValue, findSeedWidgetIndex, getWidgetIndexForInput, generateSeedFromNode, clampSeedToNodeBounds, hasSeedControlWidget, findSeedControlWidgetIndex, nodeTypeStripsSeedControl, resolveSpecialSeedToUse, stepSeedValue, getSeedInputOptions} from "@/utils/seedUtils";
 import {injectMarketingNote} from "@/utils/marketingNote";
 import {collectOasisPreviewIoIds, ensureOasisPreviewIoIds} from "@/utils/nodeFrontendPreviews";
-import {isSetGetNode} from "@/utils/setGetNodes";
-import {isUseEverywhereNode, resolveUseEverywhereForPrompt} from "@/utils/useEverywhere";
+import {addUseEverywhereLinks} from "@/utils/useEverywhere";
 import {isNetworkFetchError} from "@/utils/networkFetchError";
-import {isSubgraphPlaceholder} from "@/utils/canonicalWorkflowOps";
+import { isSubgraphPlaceholder, findSubgraph } from "@/utils/canonicalWorkflowOps";
 import {materializePromotedValues, nextPromotedNumericValue, promotedSeedValueBelowHost, promotedSeedValueSource, resolvePromotedSeedControls, type PromotedSeedControl} from "@/utils/promotedSeedControls";
 import {resolveNodeIdentityFromHierarchicalKey} from "@/utils/workflowHierarchy";
 import {validateAndNormalizeWorkflow} from "@/utils/workflowValidator";
 import {applyWidgetVariation, formatVariationValue} from "@/utils/widgetVariations";
 import {HIDDEN_WORKFLOW_EXTRA_DATA_KEY, isWorkflowHidden} from "@/utils/workflowHidden";
-import {promptReferencesHiddenFile} from "@/utils/hiddenReferences";
+import {promptLoadsHiddenFile} from "@/utils/hiddenInputReferences";
 import {useOutputsStore} from "@/hooks/useOutputs";
 import {stripWorkflowClientMetadata} from "./metadataNormalization";
 import {applySeedOverridesForExpansion, buildSubgraphSeedWidgetDescriptors, inferSeedMode} from "./seedExpansion";
 import {capPromptToSession} from "./sessions";
 import {getWorkflowSignature} from "./signature";
 import {queueWorkflowLabel, yieldToBrowserPaint} from "./helpers";
-import {patchParkedSession, resolveWriteTarget, writeNodeKeyedField} from "./writeTarget";
+import {isUnknownSession, patchParkedSession, patchSessionWorkflow, resolveWriteTarget, writeNodeKeyedField} from "./writeTarget";
 import type {SeedLastValues, WorkflowGet, WorkflowSet, WorkflowState} from "./state";
 import {createApplyNodeErrors} from "./nodeErrors";
 import {applyBoundingBoxResult, readBoundingBoxOutput} from '@/utils/boundingBoxes';
 import {captureQueuedWebcams} from '@/utils/webcamCapture';
+import {runSeedBump} from '@/utils/seedBump';
+import {collectAllWorkflowNodes} from '@/utils/workflowNodes';
 
 let queueLatentSeq = 0;
+
+/** How long a Run waits for the server's node definitions before giving up. */
+export const NODE_TYPES_WAIT_MS = 30_000;
+
+/** Resolves once node types are in the store, or after NODE_TYPES_WAIT_MS without them. */
+function whenNodeTypesLoad(get: WorkflowGet): Promise<void> {
+  return new Promise((resolve) => {
+    const deadline = Date.now() + NODE_TYPES_WAIT_MS;
+    const check = () => {
+      if (get().nodeTypes || Date.now() >= deadline) resolve();
+      else setTimeout(check, 100);
+    };
+    check();
+  });
+}
 
 export function createExecutionActions(set: WorkflowSet, get: WorkflowGet) {
     const applyNodeErrors = createApplyNodeErrors(set, get);
@@ -139,38 +165,7 @@ const setExecutionState: WorkflowState["setExecutionState"] = (
       progress,
     };
 
-    const updateNodeDuration = (
-      nodeId: string | null,
-      durationMs: number,
-    ) => {
-      if (!nodeId || durationMs <= 0) return state.nodeDurationStats;
-      const node = state.workflow?.nodes.find(
-        (n) => String(n.id) === nodeId,
-      );
-      if (node?.mode === 4) return state.nodeDurationStats;
-      const key = String(nodeId);
-      const prev = state.nodeDurationStats[key];
-      const count = (prev?.count ?? 0) + 1;
-      const avgMs = prev
-        ? (prev.avgMs * prev.count + durationMs) / count
-        : durationMs;
-      return {
-        ...state.nodeDurationStats,
-        [key]: {
-          avgMs,
-          count,
-        },
-      };
-    };
-
     if (!isExecuting) {
-      if (state.currentNodeStartTime && state.executingNodeId) {
-        const durationMs = now - state.currentNodeStartTime;
-        nextState.nodeDurationStats = updateNodeDuration(
-          state.executingNodeId,
-          durationMs,
-        );
-      }
       if (state.executionStartTime && state.workflow) {
         const durationMs = now - state.executionStartTime;
         const signature = getWorkflowSignature(state.workflow);
@@ -185,32 +180,11 @@ const setExecutionState: WorkflowState["setExecutionState"] = (
         };
       }
       nextState.executionStartTime = null;
-      nextState.currentNodeStartTime = null;
       return nextState;
     }
 
-    const nodeChanged =
-      nextExecutingNodeId &&
-      nextExecutingNodeId !== state.executingNodeId;
-
     if (promptChanged) {
       nextState.executionStartTime = now;
-      nextState.currentNodeStartTime = now;
-    }
-
-    if (
-      nodeChanged &&
-      state.currentNodeStartTime &&
-      state.executingNodeId
-    ) {
-      const durationMs = now - state.currentNodeStartTime;
-      nextState.nodeDurationStats = updateNodeDuration(
-        state.executingNodeId,
-        durationMs,
-      );
-      nextState.currentNodeStartTime = now;
-    } else if (!state.currentNodeStartTime) {
-      nextState.currentNodeStartTime = now;
     }
 
     return nextState;
@@ -248,45 +222,43 @@ const setNodeTextOutput: WorkflowState["setNodeTextOutput"] = (
   text,
   sessionId,
 ) => {
-  set((state) =>
-    writeNodeKeyedField(
-      state,
-      sessionId,
-      itemKey,
-      "nodeTextOutputs",
-      text,
-    ),
-  );
+  set(state => writeNodeKeyedField(state, sessionId, itemKey, "nodeTextOutputs", text));
 };
 
 const clearNodeOutputs: WorkflowState["clearNodeOutputs"] = () => {
-  set({ nodeOutputs: {}, nodeComparerOutputs: {}, nodeTextOutputs: {}, nodeBoundingBoxOutputs: {} });
+  set({ nodeOutputs: {}, nodeKjPreviews: {}, nodeComparerOutputs: {}, nodeTextOutputs: {}, nodeBoundingBoxOutputs: {} });
 };
 
 const setNodeBoundingBoxResult: WorkflowState["setNodeBoundingBoxResult"] = (key, output, sessionId) => {
   set(state => {
-    if (sessionId && sessionId !== state.activeSessionId && !state.parkedSessions[sessionId]) return {};
-    const parked = resolveWriteTarget(state, sessionId);
-    const workflow = parked?.workflow ?? state.workflow;
-    if (!workflow) return {};
-    const next = applyBoundingBoxResult(workflow, state.nodeTypes, key, output);
-    if (next === workflow) return {};
-    return parked ? patchParkedSession(state, sessionId!, { workflow: next }) : { workflow: next };
-  });
-  set(state => {
-    if (sessionId && sessionId !== state.activeSessionId && !state.parkedSessions[sessionId]) return {};
-    return writeNodeKeyedField(state, sessionId, key, "nodeBoundingBoxOutputs", readBoundingBoxOutput(output));
+    if (isUnknownSession(state, sessionId)) return {};
+    const workflowPatch = patchSessionWorkflow(
+      state,
+      sessionId,
+      workflow => applyBoundingBoxResult(workflow, state.nodeTypes, key, output),
+    );
+    const outputPatch = writeNodeKeyedField(
+      { ...state, ...workflowPatch },
+      sessionId,
+      key,
+      "nodeBoundingBoxOutputs",
+      readBoundingBoxOutput(output),
+    );
+    return { ...workflowPatch, ...outputPatch };
   });
 };
 
-const setLatentPreviewTiles: WorkflowState["setLatentPreviewTiles"] = (urls, itemKey) => {
+const setLatentPreviewTiles: WorkflowState["setLatentPreviewTiles"] = (urls, itemKey, sessionId) => {
+  const state = get();
+  const parked = resolveWriteTarget(state, sessionId);
+  const target = parked ?? state;
   const fresh = urls.filter((url): url is string => Boolean(url));
-  if (!itemKey) { fresh.forEach((url) => URL.revokeObjectURL(url)); return; }
+  if (!itemKey || (sessionId && sessionId !== state.activeSessionId && !parked)) { fresh.forEach((url) => URL.revokeObjectURL(url)); return; }
   // The node card renders whatever is current, so the outgoing frames are
   // never referenced again once this set() commits — unlike the queue
   // card, which needs the one-generation buffer below.
-  const previousTiles = get().latentPreviewTiles[itemKey];
-  const previousSingle = get().latentPreviews[itemKey];
+  const previousTiles = target.latentPreviewTiles?.[itemKey];
+  const previousSingle = target.latentPreviews?.[itemKey];
   const retired = new Set<string>(previousTiles
     ? previousTiles.filter((url): url is string => Boolean(url))
     : (previousSingle ? [previousSingle] : []));
@@ -295,38 +267,43 @@ const setLatentPreviewTiles: WorkflowState["setLatentPreviewTiles"] = (urls, ite
 
   const first = fresh[0];
   set((state) => {
-    const latentPreviews = { ...state.latentPreviews };
+    const latentPreviews = { ...target.latentPreviews };
     if (first) latentPreviews[itemKey] = first;
     else delete latentPreviews[itemKey];
-    const latentPreviewTiles = { ...state.latentPreviewTiles };
+    const latentPreviewTiles = { ...target.latentPreviewTiles };
     if (urls.length > 1) latentPreviewTiles[itemKey] = urls;
     else delete latentPreviewTiles[itemKey];
-    return { latentPreviews, latentPreviewTiles };
+    const patch = { latentPreviews, latentPreviewTiles };
+    return parked ? patchParkedSession(state, sessionId!, patch) : patch;
   });
 };
 
-const setLatentPreview: WorkflowState["setLatentPreview"] = (url, itemKey) => {
-  setLatentPreviewTiles([url], itemKey);
+const setLatentPreview: WorkflowState["setLatentPreview"] = (url, itemKey, sessionId) => {
+  setLatentPreviewTiles([url], itemKey, sessionId);
 };
 
-// The active tab's previews, or one tab's: a run that ends in a background tab
-// must not leave its last frame waiting there. An unknown or closed tab's id
-// clears nothing, so it can never wipe the foreground run's preview.
-const clearAllLatentPreviews: WorkflowState["clearAllLatentPreviews"] = (sessionId) => {
+// Completion retains binary-only output frames in their existing URL-owning map.
+// Explicit resets and execution errors still release everything.
+const clearAllLatentPreviews: WorkflowState["clearAllLatentPreviews"] = (sessionId, keepBinaryOutputs = false) => {
   const state = get();
   const parked = sessionId !== undefined && sessionId !== state.activeSessionId
     ? (sessionId ? state.parkedSessions[sessionId] : undefined)
     : null;
   if (parked === undefined) return;
-  const { latentPreviews, latentPreviewTiles } = parked ?? state;
-  const revoked = new Set<string>(Object.values(latentPreviews ?? {}));
-  for (const tiles of Object.values(latentPreviewTiles ?? {})) {
-    for (const url of tiles) if (url) revoked.add(url);
+  const target = parked ?? state;
+  const nodes = target.workflow ? collectAllWorkflowNodes(target.workflow) : [];
+  const retained = new Set(nodes.filter(node => keepBinaryOutputs && node.type === 'SaveImageWebsocket'
+    && !target.nodeOutputs?.[String(node.id)]?.length).map(node => node.itemKey));
+  const latentPreviews = Object.fromEntries(Object.entries(target.latentPreviews ?? {}).filter(([key]) => retained.has(key)));
+  const latentPreviewTiles = Object.fromEntries(Object.entries(target.latentPreviewTiles ?? {}).filter(([key]) => retained.has(key)));
+  const revoked = new Set<string>();
+  for (const [key, url] of Object.entries(target.latentPreviews ?? {})) if (!retained.has(key)) revoked.add(url);
+  for (const [key, tiles] of Object.entries(target.latentPreviewTiles ?? {})) {
+    if (!retained.has(key)) for (const url of tiles) if (url) revoked.add(url);
   }
   revoked.forEach((url) => URL.revokeObjectURL(url));
-  set(parked
-    ? patchParkedSession(state, sessionId as string, { latentPreviews: {}, latentPreviewTiles: {} })
-    : { latentPreviews: {}, latentPreviewTiles: {} });
+  const patch = { latentPreviews, latentPreviewTiles };
+  set(parked ? patchParkedSession(state, sessionId as string, patch) : patch);
 };
 
 const setQueueLatentPreviewTiles: WorkflowState["setQueueLatentPreviewTiles"] = (
@@ -476,6 +453,13 @@ const setRunCount: WorkflowState["setRunCount"] = (count) => {
   set({ runCount: Math.max(1, Math.floor(count)) });
 };
 
+const markConsumedHiddenInput: WorkflowState["markConsumedHiddenInput"] = () => {
+  // Sticky: never cleared by removing the input again. Cleared only when the
+  // tab's content is (loading another workflow, or a new one).
+  if (get().consumedHiddenInput) return;
+  set({ consumedHiddenInput: true });
+};
+
 const setInfiniteLoop: WorkflowState["setInfiniteLoop"] = (val) => {
   // Toggling infinite mode for the visible session is the single source of
   // truth: enabling it for the active session implicitly disables it for
@@ -501,96 +485,71 @@ const setFollowQueue: WorkflowState["setFollowQueue"] = (followQueue) => {
   set({ followQueue });
 };
 
-const applyControlAfterGenerate: WorkflowState["applyControlAfterGenerate"] =
-  (sessionId) => {
-    const state = get();
-    const parked = resolveWriteTarget(state, sessionId);
-    const workflow = parked ? parked.workflow : state.workflow;
-    if (!workflow) return;
-
-    let hasChanges = false;
-    const newNodes = workflow.nodes.map((node) => {
-      // Handle PrimitiveNode with control_after_generate
-      if (node.type === "PrimitiveNode") {
-        if (!Array.isArray(node.widgets_values)) {
-          return node;
-        }
-        const outputType = node.outputs?.[0]?.type;
-        const normalizedType = String(outputType).toUpperCase();
-
-        // Only numeric types support control_after_generate
-        if (normalizedType !== "INT" && normalizedType !== "FLOAT") {
-          return node;
-        }
-
-        const controlMode = node.widgets_values?.[1] as
-          | string
-          | undefined;
-        if (!controlMode || controlMode === "fixed") {
-          return node;
-        }
-
-        const currentValue = node.widgets_values?.[0];
-        if (typeof currentValue !== "number") {
-          return node;
-        }
-
-        let newValue = currentValue;
-        if (controlMode === "increment") {
-          newValue =
-            normalizedType === "INT"
-              ? currentValue + 1
-              : currentValue + 0.01;
-        } else if (controlMode === "decrement") {
-          newValue =
-            normalizedType === "INT"
-              ? currentValue - 1
-              : currentValue - 0.01;
-        } else if (controlMode === "randomize") {
-          // For INT, generate a random seed within the safe universal
-          // ceiling (2^32-1). A primitive feeds its value to a consumer by
-          // connection, whose seed max isn't known here; 2^32-1 is accepted
-          // by ~every node (going higher made nodes like Qwen-VL reject the
-          // branch at validation). For FLOAT, generate between 0 and 1.
-          newValue =
-            normalizedType === "INT"
-              ? Math.floor(Math.random() * (DEFAULT_SPECIAL_SEED_RANGE + 1))
-              : Math.random();
-        }
-
-        if (newValue !== currentValue) {
-          hasChanges = true;
-          const newWidgetValues = [...node.widgets_values];
-          newWidgetValues[0] = newValue;
-          return { ...node, widgets_values: newWidgetValues };
-        }
-      }
-
-      return node;
-    });
-
-    if (hasChanges) {
-      const nextWorkflow = { ...workflow, nodes: newNodes };
-      if (parked) {
-        set({
-          parkedSessions: {
-            ...get().parkedSessions,
-            [sessionId as string]: { ...parked, workflow: nextWorkflow },
-          },
-        });
-      } else {
-        set({ workflow: nextWorkflow });
-      }
-    }
-  };
-
 const queueWorkflow: WorkflowState["queueWorkflow"] = async (
   count,
-  sessionId,
+  requestedSessionId,
   isInfiniteReEnqueue,
   queueFront,
   variations,
+  preparing,
 ) => {
+  // The tab this Run belongs to is the one on screen when it was asked for;
+  // every wait below can outlast a tab switch.
+  const sessionId = requestedSessionId ?? get().activeSessionId;
+  // Run is offered before the server's node definitions arrive; a Run tapped
+  // then waits for them instead of failing.
+  if (get().workflow && !get().nodeTypes) {
+    const loaded = whenNodeTypesLoad(get);
+    await (preparing ? loaded : trackPreparingRun(loaded));
+  }
+  // Saved values are read in the order the extension host reports for each
+  // custom node; a Run before it has read them waits, as a wrapped Run does.
+  // A tab that is not on screen has no host nodes: the host reads the order
+  // of each of its types instead.
+  const offscreen = sessionId != null && sessionId !== get().activeSessionId ? get().parkedSessions[sessionId]?.workflow : null;
+  const nodeTypesForOrders = get().nodeTypes;
+  const ordersRead = offscreen ? (nodeTypesForOrders ? readHostOrders(offscreen, nodeTypesForOrders) : null) : whenOrdersRead(get);
+  if (ordersRead) await (preparing ? ordersRead : trackPreparingRun(ordersRead));
+  // Desktop panels debounce their edits; take them before reading the workflow.
+  flushDomHosts();
+  // A failure belongs to the tab that asked for the Run, which may have been switched away from.
+  const reportToRunTab = (message: string) => {
+    const cur = get();
+    if (sessionId == null || sessionId === cur.activeSessionId) useWorkflowErrorsStore.getState().setError(message);
+    else if (cur.parkedSessions[sessionId]) useWorkflowErrorsStore.getState().setSessionError(sessionId, message);
+  };
+  // A Run goes through the app.queuePrompt wrappers desktop extensions
+  // installed, as on desktop; their innermost call lands back here (preparing).
+  // Only for the tab on screen: the extensions see that tab's graph.
+  const onScreen = () => sessionId == null || sessionId === get().activeSessionId;
+  if (!variations && !preparing && onScreen()) {
+    let routed: Promise<boolean | null> | null = null;
+    try {
+      routed = queueThroughDomHost(count, Boolean(queueFront), { sessionId, isInfiniteReEnqueue, preparing: true }, onScreen);
+    } catch (error) {
+      routed = Promise.reject(error);
+    }
+    if (routed) {
+      try {
+        const queued = await trackPreparingRun(routed);
+        if (queued !== null) return queued;
+      } catch (error) {
+        console.error("An extension's queue wrapper failed:", error);
+        const failure = t("An extension failed while preparing the workflow.");
+        reportToRunTab(failure);
+        return false;
+      }
+    }
+  }
+  // graphToPrompt's first step: frontend-only nodes desktop extensions run
+  // push their values into the graph. One that throws stops the run.
+  try {
+    applyDomHostVirtualNodes();
+  } catch (error) {
+    reportToRunTab(error instanceof Error ? error.message : String(error));
+    return false;
+  }
+  flushDomHosts();
   const state = get();
   const sid = sessionId ?? state.activeSessionId;
   // A null sid (no sessions registered yet — e.g. tests that set workflow
@@ -634,7 +593,7 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
   const writeWorkflow = (wf: Workflow) => {
     const target = liveTarget();
     if (target === "active") {
-      set({ workflow: wf });
+      runSeedBump(() => set({ workflow: wf }));
     } else if (target === "parked") {
       set((s) => ({
         parkedSessions: {
@@ -678,7 +637,7 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
     }
   };
 
-  useWorkflowErrorsStore.getState().setError(null);
+  if (liveTarget() === "active") useWorkflowErrorsStore.getState().setError(null);
   if (liveTarget() === "active") set({ isLoading: true });
   if (sid) {
     set((s) => ({
@@ -688,6 +647,12 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
 
   try {
     await yieldToBrowserPaint();
+    // Edits made while the run was being prepared stay in the session.
+    const liveWorkflow = () => {
+      const target = liveTarget();
+      return target === "active" ? get().workflow : target === "parked" ? get().parkedSessions[sid!]?.workflow : null;
+    };
+    const startWorkflow = liveWorkflow() ?? sourceWorkflow;
 
     // Oasis preview results travel over an io_id-only websocket event.
     // Desktop's DOM widget normally mints that id, but it never runs in
@@ -701,13 +666,15 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
     ].flatMap((otherWorkflow) => (
       collectOasisPreviewIoIds(otherWorkflow, nodeTypes)
     ));
-    let currentWorkflow = ensureOasisPreviewIoIds(
-      sourceWorkflow,
+    // graphToPrompt runs every PrimitiveNode's applyToGraph before it
+    // serializes, so the targets hold what the primitives send.
+    let currentWorkflow = applyAllPrimitivesToGraph(ensureOasisPreviewIoIds(
+      syncWiredNumberValues(startWorkflow, nodeTypes, node => node.type === 'PrimitiveNode'),
       nodeTypes,
       undefined,
       reservedOasisIds,
-    );
-    if (currentWorkflow !== sourceWorkflow) writeWorkflow(currentWorkflow);
+    ), nodeTypes);
+    if (currentWorkflow !== startWorkflow) writeWorkflow(currentWorkflow);
     let nextSeedLastValues: SeedLastValues = { ...seedLastValues };
     // Promoted seeds whose placeholder holds no value execute the inner
     // widget's own value, so that is the one a control advances. Collected
@@ -792,8 +759,8 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
             if (control.isSeed) {
               switch (control.mode) {
                 case "randomize": next = generateSeedFromNode(nodeTypes, control.node); break;
-                case "increment": next = (usable ? current : 0) + 1; break;
-                case "decrement": next = (usable ? current : 0) - 1; break;
+                case "increment": next = stepSeedValue(control.numericOptions, usable ? current : 0, 1); break;
+                case "decrement": next = stepSeedValue(control.numericOptions, usable ? current : 0, -1); break;
                 default: continue;
               }
             } else {
@@ -906,8 +873,8 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
         let nextSeed: number;
         switch (mode) {
           case "randomize": nextSeed = generateSeedFromNode(nodeTypes, node); break;
-          case "increment": nextSeed = currentSeed + 1; break;
-          case "decrement": nextSeed = currentSeed - 1; break;
+          case "increment": nextSeed = stepSeedValue(getSeedInputOptions(nodeTypes, node), currentSeed, 1); break;
+          case "decrement": nextSeed = stepSeedValue(getSeedInputOptions(nodeTypes, node), currentSeed, -1); break;
           default: return node;
         }
         const newWidgetValues = [...node.widgets_values];
@@ -994,9 +961,7 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
         );
       });
       const updatedSubgraphDefs = (workflow.definitions?.subgraphs ?? []).map((sg) => {
-        const baselineDefinition = baselineWorkflow?.definitions?.subgraphs?.find(
-          (candidate) => candidate.id === sg.id,
-        );
+        const baselineDefinition = findSubgraph(baselineWorkflow, sg.id);
         const updatedSgNodes = (sg.nodes ?? []).map((node) => {
           const baselineNode = baselineDefinition?.nodes?.find(
             (candidate) => candidate.id === node.id,
@@ -1034,10 +999,25 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
       };
     };
 
+    // VHS's graphToPrompt hook stamps its output settings from the user's
+    // ComfyUI settings over whatever the workflow was saved with.
+    // One snapshot of the settings serves both readers, so they agree.
+    const settingsSnapshot = getComfySettings();
+    settingsSnapshot.catch(() => {});
+    const [vhsSettings, controlBefore] = await Promise.all([readVhsQueueSettings(nodeTypes, settingsSnapshot), readControlBefore(settingsSnapshot)]);
     let frontBatchBaseNumber: number | null = null;
+    let queuedCount = 0;
     for (let i = 0; i < count; i++) {
       if (liveTarget() === 'gone') return false;
-      currentWorkflow = await captureQueuedWebcams(currentWorkflow, nodeTypes, sid);
+      // Stock runs the widgets' beforeQueued before it reads the graph, so a
+      // value one of them writes is in this prompt.
+      if (liveTarget() === 'active') {
+        runDomHostQueueHook('beforeQueued');
+        flushDomHosts();
+      }
+      currentWorkflow = liveWorkflow() ?? currentWorkflow;
+      currentWorkflow = await captureQueuedWebcams(currentWorkflow, nodeTypes, sid, liveWorkflow);
+      currentWorkflow = syncWiredNumberValues(currentWorkflow, nodeTypes);
       const seedOverrides: Record<string, number> = {};
       // A variation run deliberately skips seed handling entirely. Its whole
       // point is that ONE input differs between the queued runs, so a seed set
@@ -1047,6 +1027,13 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
       // variation lives only in the per-iteration clone below, so the user's
       // widget still reads what it read before they pressed Run variations.
       if (!variations) {
+        const graph = liveTarget() === "active" ? get().originalWorkflow : get().parkedSessions[sid!]?.originalWorkflow;
+        if (!controlBefore) recordOrdinaryRun(graph ?? null, currentWorkflow);
+        if (controlBefore) {
+          currentWorkflow = keepFirstRunValues(graph ?? null, currentWorkflow, (wf) => (
+            advanceValueControls(runSeedPass(wf, {}, "advance"), null, nodeTypes)
+          ));
+        }
         currentWorkflow = runSeedPass(currentWorkflow, seedOverrides, "prepare");
         writeSeedLastValues(nextSeedLastValues);
         writeWorkflow(currentWorkflow);
@@ -1072,7 +1059,7 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
       // saved workflow looks correct — but the prompt is built from
       // inputs[].link, so without this it would silently drop that
       // connection and the downstream branch never executes.
-      const validatedForQueue = validateAndNormalizeWorkflow(iterationWorkflow);
+      const validatedForQueue = validateAndNormalizeWorkflow(iterationWorkflow, nodeTypes);
 
       // A placeholder seed slot still holding a sentinel (-1 from a load
       // this session hasn't touched) keeps its value in widgets_values —
@@ -1090,8 +1077,12 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
       // Expand JIT for prompt building (one-way, ephemeral — no sync-back needed).
       // promptKeyMap maps each expanded node's numeric ID to its hierarchical
       // execution ID (e.g. "50:7" for inner node 7 inside placeholder 50),
-      // matching the ID scheme used by the main ComfyUI frontend.
-      const { workflow: expandedForQueue, promptKeyMap } = expandWorkflowSubgraphs(workflowForExpansion, nodeTypes);
+      // matching the ID scheme used by the main ComfyUI frontend. Use
+      // Everywhere's broadcasts become links first, as UE does at queue time.
+      const { workflow: expandedForQueue, promptKeyMap } = expandWorkflowSubgraphs(
+        addUseEverywhereLinks(workflowForExpansion, nodeTypes),
+        nodeTypes,
+      );
 
       // Build mapping from WS node IDs back to canonical itemKeys.
       // ComfyUI may report either expanded numeric IDs or hierarchical prompt keys,
@@ -1172,66 +1163,8 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
         }
       }
 
-      const prompt: Record<string, unknown> = {};
-      const allowedNodeIds = new Set<number>();
-      const classTypeById = new Map<number, string>();
-
-      // Use Everywhere broadcasts feed inputs that carry no link at all, so
-      // they have to be resolved up front and handed to the input builder.
-      const ueLinks = resolveUseEverywhereForPrompt(
-        expandedForQueue,
-        promptKeyMap,
-      );
-
-      for (const node of expandedForQueue.nodes) {
-        // Bypassed (4) and muted (2) nodes are both absent from ComfyUI's
-        // prompt; resolveSource treats mode-2 sources as gone, so emitting
-        // a muted node here would strand its consumers with null inputs.
-        if (isInertMode(node.mode)) continue;
-        // SetNode/GetNode are virtual relays: consumers already resolve
-        // through them to the real source (resolveSource), so drop them
-        // from the prompt. Leaving them out of allowedNodeIds means the
-        // emit loop below skips them too. Works whether or not the backend
-        // has the KJNodes types installed.
-        if (isSetGetNode(node)) continue;
-        // Anything Everywhere nodes are no-op broadcasters with no outputs;
-        // their routing is already baked into ueLinks. A `ue_convert` node
-        // is a real node that also broadcasts, so it stays.
-        if (isUseEverywhereNode(node)) continue;
-        let classType: string | null = null;
-        if (nodeTypes[node.type]) {
-          classType = node.type;
-        } else {
-          const match = Object.entries(nodeTypes).find(
-            ([, def]) =>
-              def.display_name === node.type || def.name === node.type,
-          );
-          if (match) classType = match[0];
-        }
-        if (classType) {
-          allowedNodeIds.add(node.id);
-          classTypeById.set(node.id, classType);
-        }
-      }
-
-      for (const node of expandedForQueue.nodes) {
-        if (isInertMode(node.mode)) continue;
-        const classType = classTypeById.get(node.id);
-        if (!classType) continue;
-        const inputs = buildWorkflowPromptInputs(
-          expandedForQueue,
-          nodeTypes,
-          node,
-          classType,
-          allowedNodeIds,
-          getNodeWidgetIndexMap(expandedForQueue, node),
-          expandedSeedOverrides,
-          promptKeyMap,
-          ueLinks,
-        );
-        const promptKey = promptKeyMap.get(node.id) ?? String(node.id);
-        prompt[promptKey] = { class_type: classType, inputs };
-      }
+      const prompt = await buildQueuePrompt(expandedForQueue, promptKeyMap, nodeTypes, expandedSeedOverrides);
+      if (liveTarget() === 'active') await serializeDomHostPrompt(prompt, iterationWorkflow, { seedOverrides });
 
       // The seeds this iteration actually runs with, read off the built prompt
       // rather than the workflow. A frontend-generated seed does not reliably
@@ -1251,19 +1184,18 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
         promptSignature === get().lastPromptSignatureBySession[sid]
       ) {
         set({ infiniteLoopSessionId: null });
-        if (isActive) set({ infiniteLoop: false });
-        useWorkflowErrorsStore
-          .getState()
-          .setError(
-            t("Infinite generation stopped: the workflow would re-run an identical prompt (likely a fixed seed), producing the same result over and over. Set a seed widget to randomize — or change an input — to keep generating new outputs."),
-          );
+        const stopTarget = liveTarget();
+        if (stopTarget === "active") set({ infiniteLoop: false });
+        const stopMessage = t("Infinite generation stopped: the workflow would re-run an identical prompt (likely a fixed seed), producing the same result over and over. Set a seed widget to randomize — or change an input — to keep generating new outputs.");
+        if (stopTarget === "active") useWorkflowErrorsStore.getState().setError(stopMessage);
+        else if (stopTarget === "parked") useWorkflowErrorsStore.getState().setSessionError(sid, stopMessage);
         return false;
       }
 
       // Embed the canonical workflow (not expanded) so desktop ComfyUI can reload it correctly.
       // Run validateAndNormalizeWorkflow to repair any stale SubgraphIO.linkIds before embedding.
-      let queuedWorkflow = validateAndNormalizeWorkflow(stripWorkflowClientMetadata(iterationWorkflow));
-      let queuedPrompt = prompt;
+      let queuedWorkflow = validateAndNormalizeWorkflow(stripWorkflowClientMetadata(iterationWorkflow), nodeTypes);
+      let queuedPrompt: Record<string, unknown> = prompt;
       if (useGenerationSettingsStore.getState().obfuscateSharedInputPaths) {
         const obfuscated = await obfuscateQueuedInputPaths(prompt, queuedWorkflow, nodeTypes);
         queuedPrompt = obfuscated.prompt;
@@ -1285,19 +1217,31 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
       const metadataWorkflowLabel = variations
         ? `${baseWorkflowLabel} · ${variations.widgetName}: ${formatVariationValue(variationValue)}`
         : baseWorkflowLabel;
-      // Hidden by where the recipe came from, OR by what the run consumes.
+      // Hidden by where the recipe came from, OR by what it has taken in.
       //
       // The second half matters on its own: a workflow nobody hid, loading an
       // input that somebody did, produces an output that is just as much of
       // that input as the input was — and landing it in the grid in plain view
-      // undoes the hiding entirely. So the mark is inherited from the prompt,
-      // which is the one place every path the run actually reads has been
-      // resolved. Read from `prompt` rather than `queuedPrompt`: obfuscation
-      // rewrites input paths into opaque hashes, and those match nothing.
+      // undoes the hiding entirely.
+      //
+      // That answer is recorded when the file is PICKED, where its own hidden
+      // flag is known exactly, source and folder inheritance included. It used
+      // to be re-derived here by scanning every widget value in the prompt
+      // against the hidden set, which could not work: a widget value is a bare
+      // relative path naming no source, so the scan tried all three and every
+      // ancestor folder, and a hidden OUTPUT folder `portraits` silently hid
+      // runs that loaded the unrelated INPUT `portraits/ref.png`.
+      //
+      // The pick-time mark cannot see a path typed by hand, one a loaded
+      // workflow brought with it, or a file hidden after it was picked, so the
+      // file-picker inputs of THIS prompt are also checked against the hidden
+      // set, each in the one source it loads from (see promptLoadsHiddenFile).
+      // Read from `prompt`, not `queuedPrompt`: obfuscation rewrites input
+      // paths into opaque hashes.
       const hiddenWorkflow = isWorkflowHidden(metadataSource, metadataFilename)
-        || promptReferencesHiddenFile(prompt, useOutputsStore.getState().hiddenIds);
-      const settings = useGenerationSettingsStore.getState();
-      const previewMethod = settings.lowResourceMode ? 'none' : settings.previewMethod;
+        || (isActive ? state.consumedHiddenInput : Boolean(parked?.consumedHiddenInput))
+        || promptLoadsHiddenFile(prompt, nodeTypes, useOutputsStore.getState().hiddenIds);
+      const previewMethod = effectivePreviewMethod();
       // VHS's optional animated latent protocol is enabled through
       // workflow metadata rather than ComfyUI's preview_method field.
       // Write both true and false so a desktop-authored workflow cannot
@@ -1309,6 +1253,7 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
           VHS_latentpreview: previewMethod !== 'none',
           VHS_latentpreviewrate:
             queuedWorkflow.extra?.VHS_latentpreviewrate ?? 0,
+          ...vhsSettings,
         },
       };
       const promptRequest: api.PromptQueueRequest = {
@@ -1325,7 +1270,7 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
             workflow: queuedWorkflow,
           },
           ...(hiddenWorkflow ? { [HIDDEN_WORKFLOW_EXTRA_DATA_KEY]: true } : {}),
-          ...(previewMethod !== 'none' ? { preview_method: previewMethod } : {}),
+          ...previewMethodExtraData(),
         },
       };
       // Parse ComfyUI's node_errors map (array or {errors:[…]} form) into our
@@ -1362,33 +1307,70 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
         return parsed;
       };
 
-      const response = await fetch('/api/prompt', {
+      const send = (request: api.PromptQueueRequest) => fetch('/api/prompt', {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(promptRequest),
+        body: JSON.stringify(request),
       });
+      // Extensions' graphToPrompt / api.queuePrompt wrappers see the prompt
+      // first, as stock's graphToPrompt and api.queuePrompt would hand it them.
+      const hostedChain = liveTarget() === "active"
+        ? passPromptThroughDomHost(
+            { output: promptRequest.prompt, workflow: queuedWorkflow },
+            promptRequest.front ? -1 : (promptRequest.number ?? 0),
+            (data, number, options) => {
+              // As stock's api.queuePrompt builds the body from the final number and options.
+              const base = { ...promptRequest };
+              delete base.front;
+              delete base.number;
+              const extraData: Record<string, unknown> = { ...promptRequest.extra_data, extra_pnginfo: { ...(promptRequest.extra_data?.extra_pnginfo as Record<string, unknown> | undefined), workflow: data.workflow } };
+              if (options?.previewMethod && options.previewMethod !== 'default') extraData.preview_method = options.previewMethod;
+              return send({
+                ...base,
+                prompt: data.output,
+                ...(options?.partialExecutionTargets && { partial_execution_targets: options.partialExecutionTargets }),
+                extra_data: extraData,
+                ...(number === -1 ? { front: true } : number !== 0 ? { number } : {}),
+              });
+            },
+          )
+        : null;
+      // The inner call of a wrapped Run is already shown by the outer one.
+      const hosted = await (hostedChain && !preparing ? trackPreparingRun(hostedChain) : hostedChain);
+      // A wrapper that chose not to queue this run.
+      if (hosted && !hosted.response) continue;
+      const response = hosted?.response ?? await send(promptRequest);
 
       if (!response.ok) {
         const errorData = await response.json();
-        const getErrorMessage = (value: unknown): string | null => {
-          if (typeof value === 'string') return value;
-          if (value && typeof value === 'object') {
-            const details = value as { message?: unknown; error?: unknown; details?: unknown };
-            if (typeof details.message === 'string') return details.message;
-            if (typeof details.error === 'string') return details.error;
-            if (typeof details.details === 'string') return details.details;
-          }
-          return null;
-        };
-
         const nodeErrors = parseQueueNodeErrors(errorData.node_errors);
         if (Object.keys(nodeErrors).length > 0) {
-          applyNodeErrors(nodeErrors, true);
+          applyNodeErrors(nodeErrors, true, sid);
         }
 
-        throw new Error(
-          getErrorMessage(errorData.error) || t("Failed to queue prompt"),
+        // The auth node refuses a prompt naming a model the account may not
+        // use, through validate_prompt's own return shape — so it arrives here
+        // as an ordinary 400 rather than needing its own handling. It carries
+        // no node_errors, because the model can be named from anywhere in the
+        // prompt; name the models instead, or the user is told a model is
+        // unavailable with no way to tell WHICH.
+        const blockedModels = (() => {
+          const detail = errorData.error as {
+            type?: unknown;
+            extra_info?: { models?: unknown };
+          } | undefined;
+          if (detail?.type !== 'model_not_visible') return '';
+          const models = detail.extra_info?.models;
+          if (!Array.isArray(models)) return '';
+          const named = models.filter((m): m is string => typeof m === 'string');
+          return named.length > 0 ? ` (${named.join(', ')})` : '';
+        })();
+
+        const rejection = new Error(
+          (responseErrorMessage(errorData) || t("Failed to queue prompt"))
+          + blockedModels,
         );
+        throw rejection;
       }
 
       // Record which session owns this prompt_id for websocket routing.
@@ -1400,7 +1382,7 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
         };
         if (
           queueFront
-          && i === 0
+          && frontBatchBaseNumber == null
           && typeof okData.number === 'number'
           && Number.isFinite(okData.number)
         ) {
@@ -1413,11 +1395,18 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
         // why part of their workflow never ran.
         const partialErrors = parseQueueNodeErrors(okData?.node_errors);
         if (Object.keys(partialErrors).length > 0) {
-          applyNodeErrors(partialErrors, true);
+          applyNodeErrors(partialErrors, true, sid);
         } else {
           // Clean accept — clear any stale validation errors from a prior
           // partial/failed queue so the badges don't linger after a fix.
-          useWorkflowErrorsStore.getState().clearNodeErrors();
+          // Only the submitting tab's own: another tab may be on screen.
+          const target = liveTarget();
+          if (target === "active") useWorkflowErrorsStore.getState().clearNodeErrors();
+          else if (target === "parked") {
+            // Its earlier failure banner is stale too once a run is accepted.
+            useWorkflowErrorsStore.getState().setSessionNodeErrors(sid!, null);
+            useWorkflowErrorsStore.getState().clearSessionError(sid!);
+          }
         }
         const promptId = okData?.prompt_id;
         if (promptId && sid) {
@@ -1484,7 +1473,7 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
             // the value it is testing. The rolling base below still advances on
             // currentWorkflow, so the variation never leaks into the diff the
             // NEXT ordinary run is measured against.
-            const diff = computeQueueWorkflowDiff(base, iterationWorkflow);
+            const diff = computeQueueWorkflowDiff(base, iterationWorkflow, nodeTypes);
             if (executedSeeds.length > 0) {
               diff.seeds = executedSeeds;
               // A randomized top-level seed also lands in widgets_values, so
@@ -1541,6 +1530,9 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
         // to the active session in the websocket handler.
       }
 
+      if (liveTarget() === 'active') runDomHostQueueHook('afterQueued');
+      queuedCount += 1;
+
       // The run is queued with the seeds it was sent; now advance every
       // control_after_generate for the next one, as stock's afterQueued does.
       // A run that failed to queue threw above and advances nothing.
@@ -1554,24 +1546,32 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
           ? get().workflow
           : get().parkedSessions[sid!]?.workflow;
         if (live) currentWorkflow = live;
-        currentWorkflow = runSeedPass(currentWorkflow, {}, "advance", advanceBaseline);
+        // In before mode the controls already moved ahead of this run.
+        if (!controlBefore) currentWorkflow = runSeedPass(currentWorkflow, {}, "advance", advanceBaseline);
+        currentWorkflow = afterQueuePrompt(currentWorkflow, advanceBaseline, nodeTypes, !controlBefore);
         writeWorkflow(currentWorkflow);
       }
     }
-    return true;
+    // Stock tells listeners once its batch is queued, with how many went in.
+    if (queuedCount > 0 && liveTarget() === 'active') dispatchDomHostMessage('promptQueued', { number: queueFront ? -1 : 0, batchCount: queuedCount });
+    // Every member declined by a wrapper is a Run that sent nothing.
+    return queuedCount > 0;
   } catch (err) {
     console.error("Failed to queue prompt:", err);
-    useWorkflowErrorsStore
-      .getState()
-      .setError(
+    const failure = (
         // The browser's network-failure TypeError message ("Load failed" on
         // Safari) is meaningless in the error toast; name the real problem.
         isNetworkFetchError(err)
           ? t("Could not reach the server — check your connection and try again.")
           : err instanceof Error
             ? err.message
-            : t("Failed to queue workflow"),
-      );
+            : t("Failed to queue workflow")
+    );
+    // A run from a tab that is not on screen must not take over the banner of
+    // the tab that is; its tab carries the warning marker instead.
+    const failedTarget = liveTarget();
+    if (failedTarget === "active") useWorkflowErrorsStore.getState().setError(failure);
+    else if (failedTarget === "parked") useWorkflowErrorsStore.getState().setSessionError(sid!, failure);
     return false;
   } finally {
     // Keep the submit feedback visible until the queued prompt is
@@ -1596,5 +1596,5 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
   }
 };
 
-  return { setNodeBoundingBoxResult, setExecutionState, setNodeOutput, setNodeComparerOutput, setNodeTextOutput, clearNodeOutputs, setLatentPreviewTiles, setLatentPreview, clearAllLatentPreviews, setQueueLatentPreviewTiles, setQueueLatentPreview, clearQueueLatentPreviews, addPromptOutputs, clearPromptOutputs, setRunCount, setInfiniteLoop, setIsStopping, setSavingSessionId, setFollowQueue, applyControlAfterGenerate, queueWorkflow };
+  return { markConsumedHiddenInput, setNodeBoundingBoxResult, setExecutionState, setNodeOutput, setNodeComparerOutput, setNodeTextOutput, clearNodeOutputs, setLatentPreviewTiles, setLatentPreview, clearAllLatentPreviews, setQueueLatentPreviewTiles, setQueueLatentPreview, clearQueueLatentPreviews, addPromptOutputs, clearPromptOutputs, setRunCount, setInfiniteLoop, setIsStopping, setSavingSessionId, setFollowQueue, queueWorkflow };
 }

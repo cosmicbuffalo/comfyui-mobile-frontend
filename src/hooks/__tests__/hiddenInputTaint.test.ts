@@ -27,6 +27,12 @@ const NODE_TYPES: NodeTypes = {
     output: ['IMAGE'], output_name: ['IMAGE'], name: 'LoadImage',
     display_name: 'Load Image', description: '', python_module: '', category: 'image',
   } as unknown as NodeTypes[string],
+  PromptText: {
+    input: { required: { text: ['STRING', { multiline: true }] }, optional: {} },
+    input_order: { required: ['text'], optional: [] },
+    output: ['STRING'], output_name: ['STRING'], name: 'PromptText',
+    display_name: 'Prompt text', description: '', python_module: '', category: 'text',
+  } as unknown as NodeTypes[string],
 };
 
 function loadImageNode(value: string): WorkflowNode {
@@ -41,10 +47,18 @@ function loadImageNode(value: string): WorkflowNode {
   } as unknown as WorkflowNode;
 }
 
-function install(value: string) {
+function textNode(value: string): WorkflowNode {
+  return {
+    ...loadImageNode(value),
+    type: 'PromptText',
+    outputs: [{ name: 'STRING', type: 'STRING', links: null }],
+  } as unknown as WorkflowNode;
+}
+
+function install(value: string, node: (value: string) => WorkflowNode = loadImageNode) {
   useWorkflowStore.setState({
     workflow: {
-      last_node_id: 1, last_link_id: 0, nodes: [loadImageNode(value)],
+      last_node_id: 1, last_link_id: 0, nodes: [node(value)],
       links: [], groups: [], config: {}, version: 1,
     } as unknown as Workflow,
     nodeTypes: NODE_TYPES,
@@ -81,6 +95,7 @@ beforeEach(() => {
     executingPromptId: null, nodeOutputs: {}, nodeTextOutputs: {}, promptOutputs: {},
     sessions: [], activeSessionId: null, parkedSessions: {}, infiniteLoopSessionId: null,
     promptToSession: {}, isLoadingBySession: {}, closeForNewWorkflowRequest: null,
+    consumedHiddenInput: false,
   });
   useWorkflowErrorsStore.setState({ error: null, nodeErrors: {}, errorCycleIndex: 0, errorsDismissed: false });
   useSeedStore.setState({ seedModes: {}, seedLastValues: {} });
@@ -94,18 +109,9 @@ afterEach(() => {
 });
 
 describe('a run that consumes a hidden input is itself hidden', () => {
-  it('marks the run when the workflow loads a hidden image', async () => {
-    useOutputsStore.setState({ hiddenIds: ['input/private/portrait.png'] });
+  it('marks the run once the workflow has taken in a hidden file', async () => {
     install('private/portrait.png');
-
-    const extraData = await queueAndReadExtraData();
-
-    expect(extraData[HIDDEN_WORKFLOW_EXTRA_DATA_KEY]).toBe(true);
-  });
-
-  it('marks it through a hidden FOLDER, which is the only mark stored', async () => {
-    useOutputsStore.setState({ hiddenIds: ['input/private'] });
-    install('private/portrait.png');
+    useWorkflowStore.getState().markConsumedHiddenInput();
 
     const extraData = await queueAndReadExtraData();
 
@@ -113,7 +119,6 @@ describe('a run that consumes a hidden input is itself hidden', () => {
   });
 
   it('leaves an ordinary run unmarked', async () => {
-    useOutputsStore.setState({ hiddenIds: ['input/private/portrait.png'] });
     install('holiday.png');
 
     const extraData = await queueAndReadExtraData();
@@ -127,8 +132,80 @@ describe('a run that consumes a hidden input is itself hidden', () => {
     install('private/portrait.png');
     expect((await queueAndReadExtraData())[HIDDEN_WORKFLOW_EXTRA_DATA_KEY]).toBeUndefined();
 
-    useOutputsStore.getState().markItemHiddenLocally('input/private/portrait.png');
+    useWorkflowStore.getState().markConsumedHiddenInput();
 
     expect((await queueAndReadExtraData())[HIDDEN_WORKFLOW_EXTRA_DATA_KEY]).toBe(true);
+  });
+
+  it('stays marked after the input is swapped back out', async () => {
+    // Sticky on purpose: you still saw the thing, and what a run produced from
+    // it does not stop being related to it.
+    install('private/portrait.png');
+    useWorkflowStore.getState().markConsumedHiddenInput();
+    install('holiday.png');
+
+    expect((await queueAndReadExtraData())[HIDDEN_WORKFLOW_EXTRA_DATA_KEY]).toBe(true);
+  });
+
+  it('is not fooled by a same-named folder in another source', async () => {
+    // The regression this mechanism replaced. A widget value is a bare relative
+    // path naming no source, so the old prompt scan tried all three sources and
+    // every ancestor folder — and a hidden OUTPUT folder `portraits` hid runs
+    // that loaded the entirely unrelated INPUT `portraits/ref.png`. Nothing is
+    // inferred from the value any more, so the collision cannot occur.
+    useOutputsStore.setState({ hiddenIds: ['output/portraits'] });
+    install('portraits/ref.png');
+
+    const extraData = await queueAndReadExtraData();
+
+    expect(extraData[HIDDEN_WORKFLOW_EXTRA_DATA_KEY]).toBeUndefined();
+  });
+
+  it('does not mark a model path that happens to share a hidden folder name', async () => {
+    useOutputsStore.setState({ hiddenIds: ['output/wan'] });
+    install('wan/wan2.2.safetensors');
+
+    const extraData = await queueAndReadExtraData();
+
+    expect(extraData[HIDDEN_WORKFLOW_EXTRA_DATA_KEY]).toBeUndefined();
+  });
+});
+
+describe('the queued prompt\'s own file inputs are checked against the hidden set', () => {
+  it('marks a run whose image input was typed by hand as a hidden file', async () => {
+    useOutputsStore.setState({ hiddenIds: ['input/private/portrait.png'] });
+    install('private/portrait.png');
+
+    expect((await queueAndReadExtraData())[HIDDEN_WORKFLOW_EXTRA_DATA_KEY]).toBe(true);
+  });
+
+  it('marks a run whose input sits in a hidden input folder', async () => {
+    useOutputsStore.setState({ hiddenIds: ['input/private'] });
+    install('private/portrait.png');
+
+    expect((await queueAndReadExtraData())[HIDDEN_WORKFLOW_EXTRA_DATA_KEY]).toBe(true);
+  });
+
+  it('marks the next run once a file already picked is hidden', async () => {
+    install('holiday.png');
+    expect((await queueAndReadExtraData())[HIDDEN_WORKFLOW_EXTRA_DATA_KEY]).toBeUndefined();
+
+    useOutputsStore.setState({ hiddenIds: ['input/holiday.png'] });
+
+    expect((await queueAndReadExtraData())[HIDDEN_WORKFLOW_EXTRA_DATA_KEY]).toBe(true);
+  });
+
+  it('follows an [output] annotation to the output source', async () => {
+    useOutputsStore.setState({ hiddenIds: ['output/renders/a.png'] });
+    install('renders/a.png [output]');
+
+    expect((await queueAndReadExtraData())[HIDDEN_WORKFLOW_EXTRA_DATA_KEY]).toBe(true);
+  });
+
+  it('does not mark a run whose text widget merely contains a hidden file name', async () => {
+    useOutputsStore.setState({ hiddenIds: ['input/private/portrait.png'] });
+    install('private/portrait.png', textNode);
+
+    expect((await queueAndReadExtraData())[HIDDEN_WORKFLOW_EXTRA_DATA_KEY]).toBeUndefined();
   });
 });

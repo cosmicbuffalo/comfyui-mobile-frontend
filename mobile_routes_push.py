@@ -217,6 +217,17 @@ async def api_push_app_targets_remove(request):
         return web.json_response({"error": "app_push_pairing_disabled"}, status=403)
     try:
         body = await request.json()
+        if isinstance(body, dict) and body.get("all_mine") is True:
+            # Sign-out from an iOS app that predates its native sign-out
+            # bridge. The page cannot know this device's pairing code, so the
+            # signing-out account's pairings on this server all go: leaving
+            # them would keep sending its notifications and Live Activities to
+            # whoever signs in on the device next. Accounts only -- with none,
+            # None would mean every device on the server.
+            owner = _push_owner()
+            removed = (_mobile_app_push.remove_owned_targets(owner)
+                       if isinstance(owner, str) and owner else 0)
+            return web.json_response({"ok": True, "removed": removed})
         removed = _mobile_app_push.remove_target(
             body.get("pairing_code") if isinstance(body, dict) else None,
             body.get("relay_url") if isinstance(body, dict) else None,

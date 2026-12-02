@@ -64,6 +64,8 @@ _install_comfy_stub()
 
 import mobile_progress_ws as m  # noqa: E402
 
+_REAL_RELAY_STATE_PATH = m._relay_state_path
+
 
 @pytest.fixture(autouse=True)
 def _isolate(monkeypatch, tmp_path):
@@ -77,10 +79,11 @@ def _isolate(monkeypatch, tmp_path):
         m, "_relay_state_path", lambda: str(tmp_path / "live_activity_relay_state.json")
     )
     m._relay_task = None
-    m._relay_pending = None
+    m._relay_pending.clear()
     m._relay_keyframes.clear()
     m._relay_last_sent_at = 0.0
-    m._relay_last_routine_sent_at = 0.0
+    m._relay_last_routine_sent_at.clear()
+    m._relay_owner_lanes.clear()
     m._relay_was_active = False
     m._relay_last_prompt_id = None
     m._relay_active_prompt_id = None
@@ -597,6 +600,27 @@ def test_keyframe_relay_failure_is_retried_until_delivered(monkeypatch):
             "activity_event": "update",
         },
     ]
+
+
+def test_keyframe_retry_delays_only_its_own_lane(monkeypatch):
+    calls = []
+
+    def send(payload, owner):
+        calls.append((owner, payload["prompt_id"]))
+        retry = len(calls) == 1
+        return {"retryable": int(retry), "total": 1, "sent": int(not retry)}
+
+    monkeypatch.setattr(m, "_mobile_app_push", types.SimpleNamespace(send_live_activity=send))
+    monkeypatch.setattr(m, "_RELAY_RETRY_SECONDS", 0.02)
+    monkeypatch.setattr(m, "_RELAY_MIN_SEND_GAP_SECONDS", 0.0)
+
+    async def run():
+        for owner, prompt_id in (("u1", "p1"), ("u1", "p2"), ("u2", "p3")):
+            m._queue_relay({"_owner": owner, "prompt_id": prompt_id, "delivery": "keyframe"})
+        await m._relay_task
+
+    asyncio.run(run())
+    assert calls == [("u1", "p1"), ("u2", "p3"), ("u1", "p1"), ("u1", "p2")]
 
 
 def test_keyframes_are_fifo_while_routine_progress_keeps_only_latest(monkeypatch):
@@ -1233,6 +1257,18 @@ def test_an_administrator_can_watch_any_job(monkeypatch):
     assert len(admin.sent) == 1
 
 
+def test_revoked_progress_viewer_is_dropped_before_delivery(monkeypatch):
+    monkeypatch.setattr(m, "_owner_cache", {"p1": "u1"})
+    ws = FakeWS()
+    state = _register_as(ws, m._viewer_of({"id": "u1", "roles": []}))
+    state.resolve_user = lambda: None
+
+    asyncio.run(m._broadcast({"prompt_id": "p1", "value": 1, "max": 4}))
+
+    assert ws not in m._clients
+    assert not ws.sent
+
+
 def test_an_unowned_job_is_visible_to_everyone(monkeypatch):
     """No accounts, or a job queued before the gate existed: there is nobody
     to hide it from, and this is the behaviour the channel has always had."""
@@ -1309,9 +1345,8 @@ def test_the_owner_lookup_is_memoised_per_prompt(monkeypatch):
             return None
 
     queue = types.SimpleNamespace(
-        get_history=lambda prompt_id=None: {
-            prompt_id: {"prompt": ("n", prompt_id, {}, {}, [])}},
-        currently_running={},
+        get_history=lambda prompt_id=None, map_function=None: {
+            prompt_id: map_function({"prompt": ("n", prompt_id, {}, {}, [])})},
     )
     fake_server = types.ModuleType("server")
     fake_server.PromptServer = types.SimpleNamespace(
@@ -1379,6 +1414,64 @@ def test_an_unowned_relay_frame_keeps_the_broadcast(monkeypatch):
                        "delivery": "keyframe"}, None)]
 
 
+def test_a_relay_frame_with_no_known_owner_goes_to_nobody_when_accounts_are_on(monkeypatch):
+    """With accounts on, None from the owner lookup can mean "could not be
+    determined" (the auth node raised, or the prompt was in neither the queue
+    nor history at that instant). Broadcasting that frame would show one
+    account's workflow name and progress on every other account's phone."""
+    calls = []
+
+    class FakeAppPush:
+        @staticmethod
+        def send_live_activity(payload, owner=None):
+            calls.append((payload, owner))
+            return {"sent": 1, "pruned": 0, "total": 1, "retryable": 0}
+
+    monkeypatch.setattr(m, "_mobile_auth", types.SimpleNamespace(is_enabled=lambda: True))
+    monkeypatch.setattr(m, "_owner_of", lambda prompt_id: None)
+    monkeypatch.setattr(m, "_mobile_app_push", FakeAppPush)
+    monkeypatch.setattr(m, "_RELAY_PUMP_TICK_SECONDS", 0.001)
+    monkeypatch.setattr(m, "_RELAY_MIN_SEND_GAP_SECONDS", 0.0)
+
+    async def run():
+        m._queue_relay({"phase": "generating", "prompt_id": "p1",
+                        "delivery": "keyframe"})
+        await m._relay_task
+
+    asyncio.run(run())
+    assert calls == []
+    # Dropped, not kept: an owner that never resolves must not wedge the FIFO.
+    assert not m._relay_keyframes
+
+
+def test_a_relay_frame_stamped_without_an_owner_is_looked_up_again_when_sent(monkeypatch):
+    """The stamp is taken at queue time; a miss then may have passed by the
+    time the frame is sent. The second answer routes the frame."""
+    calls = []
+    answers = iter([None, "u1"])
+
+    class FakeAppPush:
+        @staticmethod
+        def send_live_activity(payload, owner=None):
+            calls.append((payload, owner))
+            return {"sent": 1, "pruned": 0, "total": 1, "retryable": 0}
+
+    monkeypatch.setattr(m, "_mobile_auth", types.SimpleNamespace(is_enabled=lambda: True))
+    monkeypatch.setattr(m, "_owner_of", lambda prompt_id: next(answers))
+    monkeypatch.setattr(m, "_mobile_app_push", FakeAppPush)
+    monkeypatch.setattr(m, "_RELAY_PUMP_TICK_SECONDS", 0.001)
+    monkeypatch.setattr(m, "_RELAY_MIN_SEND_GAP_SECONDS", 0.0)
+
+    async def run():
+        m._queue_relay({"phase": "generating", "prompt_id": "p1",
+                        "delivery": "keyframe"})
+        await m._relay_task
+
+    asyncio.run(run())
+    assert calls == [({"phase": "generating", "prompt_id": "p1",
+                       "delivery": "keyframe"}, "u1")]
+
+
 def test_the_owner_lookup_does_not_memoise_a_miss(monkeypatch):
     """A lookup can land in the instant between the queue popping a finished
     prompt and the history write, finding it in neither. Memoising that None
@@ -1389,8 +1482,8 @@ def test_the_owner_lookup_does_not_memoise_a_miss(monkeypatch):
             return "u1"
 
     queue = types.SimpleNamespace(
-        get_history=lambda prompt_id=None: {},
-        currently_running={},
+        get_history=lambda prompt_id=None, map_function=None: {},
+        get_current_queue_volatile=lambda: ([], []),
     )
     fake_server = types.ModuleType("server")
     fake_server.PromptServer = types.SimpleNamespace(
@@ -1403,8 +1496,8 @@ def test_the_owner_lookup_does_not_memoise_a_miss(monkeypatch):
     assert "p9" not in m._owner_cache
 
     # Once the history write lands, the real owner is found and memoised.
-    queue.get_history = lambda prompt_id=None: {
-        prompt_id: {"prompt": ("n", prompt_id, {}, {}, [])}}
+    queue.get_history = lambda prompt_id=None, map_function=None: {
+        prompt_id: map_function({"prompt": ("n", prompt_id, {}, {}, [])})}
     assert m._owner_of("p9") == "u1"
     assert m._owner_cache["p9"] == "u1"
 
@@ -1419,9 +1512,8 @@ def test_the_owner_lookup_walks_the_pending_queue_too(monkeypatch):
             return prompt_tuple[3].get("owner")
 
     queue = types.SimpleNamespace(
-        get_history=lambda prompt_id=None: {},
-        currently_running={},
-        get_current_queue=lambda: (
+        get_history=lambda prompt_id=None, map_function=None: {},
+        get_current_queue_volatile=lambda: (
             [], [(2, "p9", {}, {"owner": "u1"}, [])]),
     )
     fake_server = types.ModuleType("server")
@@ -1433,5 +1525,280 @@ def test_the_owner_lookup_walks_the_pending_queue_too(monkeypatch):
 
     assert m._owner_of("p9") == "u1"
     assert m._owner_cache["p9"] == "u1"
+
+
+def test_both_owner_walks_share_one_implementation():
+    """The websocket and the system routes used to hand-roll the same
+    history/queue walk; both must now delegate to mobile_viewer_scope's."""
+    import mobile_viewer_scope
+    import mobile_routes_system
+
+    assert m._owner_of.__module__ == "mobile_progress_ws"
+    # Both are thin wrappers over the shared resolver.
+    import inspect
+
+    assert "resolve_prompt_owner" in inspect.getsource(m._owner_of)
+    assert "resolve_prompt_owners" in inspect.getsource(
+        mobile_routes_system._may_write_prompts)
+    assert callable(mobile_viewer_scope.resolve_prompt_owner)
+
+
+# --- one Live Activity per account ----------------------------------------
+
+def _owned_entry(prompt_id, owner):
+    return (0, prompt_id, {}, {"owner": owner}, [])
+
+
+def _accounts_on(monkeypatch):
+    unknown = object()
+
+    def lookup(entry):
+        owner = entry[3].get("owner")
+        return unknown if owner == "?" else owner
+
+    monkeypatch.setattr(m, "_mobile_auth", types.SimpleNamespace(
+        is_enabled=lambda: True,
+        prompt_owner_or_unknown=lookup,
+        OWNER_UNKNOWN=unknown,
+    ))
+    monkeypatch.setattr(m, "_workflow_label", lambda prompt_id: None)
+
+
+def _running_snapshot(prompt_id):
+    return {"prompt_id": prompt_id, "value": 1, "max": 2,
+            "nodes_total": 1, "nodes_done": 0, "node_name": "KSampler"}
+
+
+def _by_owner(events):
+    return [(e["_owner"], e["prompt_id"], e["phase"], e["activity_event"])
+            for e in events]
+
+
+def test_an_owners_activity_ends_when_another_accounts_job_runs_next(monkeypatch):
+    """u1's job finishes and u2's starts. u1's phone gets its completion and
+    its `end`; it must not be left on u1's last frame while u2 runs."""
+    _accounts_on(monkeypatch)
+    queues = iter([
+        ([_owned_entry("a", "u1")], [_owned_entry("b", "u2")]),
+        ([_owned_entry("b", "u2")], []),
+    ])
+    monkeypatch.setattr(m, "_current_queue_entries", lambda: next(queues))
+
+    first = m._relay_snapshot(_running_snapshot("a"))
+    assert ("u1", "a", "generating", "update") in _by_owner(first)
+
+    events = m._relay_snapshot(_running_snapshot("b"))
+    assert _by_owner(events) == [
+        ("u1", "a", "done", "update"),
+        ("u1", "a", "done", "end"),
+        ("u2", "b", "generating", "update"),
+    ]
+    assert events[2]["progress"] == 0.0
+    assert set(m._relay_owner_lanes) == {"u2"}
+
+
+def test_an_owner_waiting_behind_another_accounts_job_sees_their_own_queue(monkeypatch):
+    """queue_position counts the owner's own jobs only, and each owner with
+    queued work gets their own `queued` frame, not just the owner of the next
+    entry."""
+    _accounts_on(monkeypatch)
+    queue = (
+        [_owned_entry("a", "u1")],
+        [_owned_entry("b", "u2"), _owned_entry("c", "u1"),
+         _owned_entry("d", "u2"), _owned_entry("e", "u2")],
+    )
+    monkeypatch.setattr(m, "_current_queue_entries", lambda: queue)
+
+    events = {e["_owner"]: e for e in m._relay_snapshot(_running_snapshot("a"))}
+
+    assert events["u1"]["prompt_id"] == "a"
+    assert events["u1"]["phase"] == "generating"
+    assert events["u1"]["queue_position"] == 1  # c, not b, d, e as well
+    assert events["u2"]["prompt_id"] == "b"
+    assert events["u2"]["phase"] == "queued"
+    assert events["u2"]["queue_position"] == 3
+    assert events["u2"]["node_name"] is None  # nothing of u1's job leaks
+
+
+def test_queued_frames_reach_every_owner_when_nothing_is_running(monkeypatch):
+    _accounts_on(monkeypatch)
+    queue = ([], [_owned_entry("a", "u1"), _owned_entry("b", "u2")])
+    monkeypatch.setattr(m, "_current_queue_entries", lambda: queue)
+
+    events = m._relay_snapshot(_running_snapshot(None))
+
+    assert sorted(_by_owner(events)) == [
+        ("u1", "a", "queued", "update"),
+        ("u2", "b", "queued", "update"),
+    ]
+    assert all(e["queue_position"] == 1 for e in events)
+
+
+def test_an_unowned_job_has_no_activity_when_accounts_are_on(monkeypatch):
+    _accounts_on(monkeypatch)
+    monkeypatch.setattr(m, "_current_queue_entries",
+                        lambda: ([_owned_entry("a", None)], []))
+    assert m._relay_snapshot(_running_snapshot("a")) == []
+
+
+def test_an_undeterminable_owner_holds_every_activity_where_it_is(monkeypatch):
+    """"Cannot say whose" is not "gone": ending u1's activity on that
+    observation could close it while u1's job is still in the queue."""
+    _accounts_on(monkeypatch)
+    queues = iter([
+        ([_owned_entry("a", "u1")], []),
+        ([_owned_entry("a", "?")], []),
+    ])
+    monkeypatch.setattr(m, "_current_queue_entries", lambda: next(queues))
+    m._relay_snapshot(_running_snapshot("a"))
+
+    assert m._relay_snapshot(_running_snapshot("a")) == []
+    assert m._relay_owner_lanes["u1"]["was_active"] is True
+
+
+def test_owner_lanes_survive_a_restart(monkeypatch):
+    _accounts_on(monkeypatch)
+    monkeypatch.setattr(m, "_current_queue_entries",
+                        lambda: ([_owned_entry("a", "u1")], []))
+    m._relay_snapshot(_running_snapshot("a"))
+    m._save_relay_state()
+    m._relay_owner_lanes.clear()
+
+    m._restore_relay_state()
+
+    monkeypatch.setattr(m, "_current_queue_entries", lambda: ([], []))
+    assert _by_owner(m._relay_snapshot(_running_snapshot("a"))) == [
+        ("u1", "a", "done", "update"),
+        ("u1", "a", "done", "end"),
+    ]
+
+
+def test_routine_frames_coalesce_per_owner(monkeypatch):
+    """One account's sampler tick must not replace another account's pending
+    routine frame: both owners' latest states are delivered."""
+    calls = []
+
+    class FakeAppPush:
+        @staticmethod
+        def send_live_activity(payload, owner=None):
+            calls.append((owner, payload["progress"]))
+            return {"sent": 1, "pruned": 0, "total": 1, "retryable": 0}
+
+    monkeypatch.setattr(m, "_mobile_app_push", FakeAppPush)
+    monkeypatch.setattr(m, "_mobile_auth", types.SimpleNamespace(is_enabled=lambda: True))
+    monkeypatch.setattr(m, "_RELAY_COALESCE_SECONDS", 0.0)
+    monkeypatch.setattr(m, "_RELAY_MIN_SEND_GAP_SECONDS", 0.0)
+    monkeypatch.setattr(m, "_RELAY_PUMP_TICK_SECONDS", 0.001)
+
+    async def run():
+        m._queue_relay({"prompt_id": "a", "progress": 0.1, "delivery": "routine", "_owner": "u1"})
+        m._queue_relay({"prompt_id": "b", "progress": 0.0, "delivery": "routine", "_owner": "u2"})
+        m._queue_relay({"prompt_id": "a", "progress": 0.2, "delivery": "routine", "_owner": "u1"})
+        await m._relay_task
+
+    asyncio.run(run())
+    assert sorted(calls) == [("u1", 0.2), ("u2", 0.0)]
+
+
+def _install_history(monkeypatch, history):
+    queue = types.SimpleNamespace(history=history)
+    fake = types.ModuleType("server")
+    fake.PromptServer = types.SimpleNamespace(instance=types.SimpleNamespace(prompt_queue=queue))
+    monkeypatch.setitem(sys.modules, "server", fake)
+
+
+def _running_then_idle(monkeypatch):
+    monkeypatch.setattr(m, "_workflow_label", lambda prompt_id: None)
+    queues = iter([([_queue_entry("p1")], []), ([], []), ([], []), ([], [])])
+    monkeypatch.setattr(m, "_current_queue_entries", lambda: next(queues))
+    return {"prompt_id": "p1", "value": 1, "max": 2,
+            "nodes_total": 1, "nodes_done": 0, "node_name": "KSampler"}
+
+
+def test_a_failed_run_that_left_the_queue_first_ends_as_an_error(monkeypatch):
+    """The queue is watched faster than completion is announced; history is
+    the authority on how the prompt ended."""
+    _install_history(monkeypatch, {"p1": {"status": {"status_str": "error"}}})
+    snapshot = _running_then_idle(monkeypatch)
+
+    m._relay_snapshot(snapshot)
+    completion, ending = m._relay_snapshot(snapshot)
+
+    assert completion["phase"] == "error"
+    assert ending["activity_event"] == "end"
+
+
+def test_a_run_missing_from_history_is_reported_done_at_once(monkeypatch):
+    """History is written as the prompt leaves the running list, so a prompt
+    it lacks was cleared: the lane must not wait and miss the next run."""
+    _install_history(monkeypatch, {})
+    snapshot = _running_then_idle(monkeypatch)
+
+    m._relay_snapshot(snapshot)
+    completion, ending = m._relay_snapshot(snapshot)
+
+    assert completion["phase"] == "done"
+    assert ending["activity_event"] == "end"
+
+
+def test_a_hand_off_reports_the_old_run_and_starts_the_next_in_one_step(monkeypatch):
+    _install_history(monkeypatch, {})
+    monkeypatch.setattr(m, "_workflow_label", lambda prompt_id: None)
+    lane = m._new_relay_lane()
+    m._relay_lane_step(lane, {}, [_queue_entry("p1")], [])
+    events = m._relay_lane_step(lane, {}, [_queue_entry("p2")], [])
+
+    assert [(e["prompt_id"], e["phase"]) for e in events][0] == ("p1", "done")
+    assert any(e["prompt_id"] == "p2" for e in events)
+
+
+def _use_real_state_path(monkeypatch, tmp_path):
+    push = tmp_path / "userdata" / "push"
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setattr(m._mobile_push_prefs, "_push_dir", lambda: str(push))
+    monkeypatch.setattr(m._mobile_common, "CACHE_DIR", str(cache))
+    monkeypatch.setattr(m, "_relay_state_path", _REAL_RELAY_STATE_PATH)
+    return push, cache
+
+
+def test_relay_state_lives_in_the_push_directory(monkeypatch, tmp_path):
+    push, cache = _use_real_state_path(monkeypatch, tmp_path)
+    m._relay_keyframes.append(({"prompt_id": "p1", "delivery": "keyframe"}, 1.0))
+    m._save_relay_state()
+    assert (push / "live_activity_relay_state.json").exists()
+    assert not (cache / "live_activity_relay_state.json").exists()
+
+
+def test_relay_state_recovers_an_outbox_left_in_the_cache_directory(monkeypatch, tmp_path):
+    push, cache = _use_real_state_path(monkeypatch, tmp_path)
+    (cache / "live_activity_relay_state.json").write_text(json.dumps({
+        "version": m._RELAY_STATE_VERSION,
+        "was_active": True,
+        "active_prompt_id": "p1",
+        "keyframes": [{"prompt_id": "p1", "delivery": "keyframe"}],
+    }), encoding="utf-8")
+    m._restore_relay_state()
+    assert m._relay_active_prompt_id == "p1"
+    assert [p["prompt_id"] for p, _ in m._relay_keyframes] == ["p1"]
+
+
+def test_relay_state_prefers_the_push_directory_copy(monkeypatch, tmp_path):
+    push, cache = _use_real_state_path(monkeypatch, tmp_path)
+    push.mkdir(parents=True)
+    for folder, prompt in ((push, "new"), (cache, "old")):
+        (folder / "live_activity_relay_state.json").write_text(json.dumps({
+            "version": m._RELAY_STATE_VERSION,
+            "was_active": True,
+            "active_prompt_id": prompt,
+        }), encoding="utf-8")
+    m._restore_relay_state()
+    assert m._relay_active_prompt_id == "new"
+
+
+def test_relay_state_restore_with_no_file_anywhere_is_a_noop(monkeypatch, tmp_path):
+    _use_real_state_path(monkeypatch, tmp_path)
+    m._restore_relay_state()
+    assert m._relay_active_prompt_id is None
 
 

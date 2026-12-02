@@ -1,10 +1,10 @@
 import { memo, useCallback, useEffect, useMemo, useState, useRef } from 'react';
+import { setAccountLocalItem } from '@/utils/accountLocalStorage';
 import { createPortal } from 'react-dom';
 import {
   cycleStatusFilter as cycleStatusFilterState,
   mergeOutputsFilter,
   useOutputsStore,
-  MAX_OUTPUTS_TABS,
   type OutputsTab,
   type FilterState,
   type SortState,
@@ -64,7 +64,7 @@ import { OutputsContextMenu } from './OutputsPanel/ContextMenu';
 import { usePanelSearchShortcut } from '@/hooks/usePanelSearchShortcut';
 import { useShowHiddenStore } from '@/hooks/useShowHidden';
 import { setModelThumbnailsActive } from '@/utils/modelThumbnails';
-import { useGenerationSettingsStore } from '@/hooks/useGenerationSettings';
+import { useGenerationSettingsStore, jumpScrollBehavior } from '@/hooks/useGenerationSettings';
 
 const FOLDERS_COLLAPSED_KEY = 'outputs-folders-collapsed';
 const STICKY_SECTION_TOP = -16;
@@ -123,6 +123,8 @@ export const OutputsPanel = memo(function OutputsPanel({ visible }: { visible: b
   };
   const isLoading = useOutputsStore((s) => s.isLoading);
   const error = useOutputsStore((s) => s.error);
+  const actionError = useOutputsStore((s) => s.actionError);
+  const setActionError = useOutputsStore((s) => s.setActionError);
   const viewMode = useOutputsStore((s) => s.viewMode);
   const showHidden = useShowHiddenStore((s) => s.showHidden);
   const filter = useOutputsStore((s) => s.filter);
@@ -245,6 +247,7 @@ export const OutputsPanel = memo(function OutputsPanel({ visible }: { visible: b
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const outputsContentRef = useRef<HTMLDivElement>(null);
+  const activeTabRowRef = useRef<HTMLDivElement>(null);
   const folderScrollPositionsRef = useRef(new Map<string, number>());
   const pendingFolderScrollRef = useRef<number | null>(null);
   useEffect(() => useOutputsStore.subscribe((next, previous) => {
@@ -383,6 +386,12 @@ export const OutputsPanel = memo(function OutputsPanel({ visible }: { visible: b
       fetchFiles();
     }
   }, [visible, fetchFiles, isLoading]);
+
+  // A run saved into this folder while the panel was off screen.
+  const listingStale = useOutputsStore((s) => s.listingStale);
+  useEffect(() => {
+    if (visible && listingStale && hasFetchedRef.current && !isLoading) void fetchFiles({ quiet: true });
+  }, [visible, listingStale, fetchFiles, isLoading]);
 
   useEffect(() => {
     if (!visible && viewerOpen) {
@@ -634,7 +643,7 @@ export const OutputsPanel = memo(function OutputsPanel({ visible }: { visible: b
     );
     if (target == null) return;
     requestAnimationFrame(() => {
-      scrollContainer.scrollTo({ top: target, behavior: 'smooth' });
+      scrollContainer.scrollTo({ top: target, behavior: jumpScrollBehavior() });
     });
   };
 
@@ -642,7 +651,7 @@ export const OutputsPanel = memo(function OutputsPanel({ visible }: { visible: b
     const newValue = !foldersCollapsed;
     if (newValue) scrollCollapsedStickySectionToTop(sectionElement);
     setFoldersCollapsed(newValue);
-    localStorage.setItem(FOLDERS_COLLAPSED_KEY, String(newValue));
+    setAccountLocalItem(FOLDERS_COLLAPSED_KEY, String(newValue));
   };
 
   const toggleSectionCollapsed = (key: string, sectionElement: HTMLElement | null) => {
@@ -1130,6 +1139,9 @@ export const OutputsPanel = memo(function OutputsPanel({ visible }: { visible: b
     const nextResolutions = { ...moveResolutions, [current.source]: resolution };
     const remaining = moveConflictApplyToAll ? moveConflicts.slice(moveConflictIndex) : [current];
     for (const conflict of remaining) {
+      // A conflict that cannot be overwritten is left for the server to
+      // report again, where only Keep Both is offered.
+      if (resolution === 'overwrite' && conflict.canOverwrite === false) continue;
       nextResolutions[conflict.source] = resolution;
     }
     setMoveResolutions(nextResolutions);
@@ -1236,19 +1248,26 @@ export const OutputsPanel = memo(function OutputsPanel({ visible }: { visible: b
     );
   };
 
+  // Keep the active tab's row visible inside the bounded tab list.
+  useEffect(() => {
+    activeTabRowRef.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [activeTabId, tabs.length]);
+
   // One header row per tab. The active tab mirrors live source/currentFolder;
   // inactive tabs render from their own stored source/folder snapshot.
   const renderTabsHeader = () => {
     const multi = tabs.length > 1;
     return (
-      <div id="outputs-panel-header" className="px-2 py-2 flex flex-col gap-1 border-b border-white/10">
+      <div id="outputs-panel-header" className="px-2 py-2 border-b border-white/10">
+       <div className="outputs-tabs-scroll flex flex-col gap-1 max-h-[104px] overflow-y-auto">
         {tabs.map((tab: OutputsTab) => {
           const isActive = tab.id === activeTabId;
           const crumbs = isActive ? buildBreadcrumbs(source, currentFolder) : buildBreadcrumbs(tab.source, tab.folder);
           return (
             <div
               key={tab.id}
-              className={`flex items-center gap-2 rounded-lg px-2 py-1 min-h-[28px] ${isActive && multi ? 'bg-slate-800' : ''}`}
+              ref={isActive ? activeTabRowRef : undefined}
+              className={`flex items-center gap-2 rounded-lg px-2 py-1 min-h-[28px] shrink-0 ${isActive && multi ? 'bg-slate-800' : ''}`}
             >
               {renderTrail(crumbs, isActive, tab.id)}
               {isActive && selectionMode && (
@@ -1263,15 +1282,13 @@ export const OutputsPanel = memo(function OutputsPanel({ visible }: { visible: b
                 </div>
               )}
               {isActive ? (
-                tabs.length < MAX_OUTPUTS_TABS && (
-                  <button
-                    onClick={addTab}
-                    aria-label={t('Open a new tab')}
-                    className="shrink-0 w-6 h-6 flex items-center justify-center rounded-md text-slate-300 hover:text-slate-100 hover:bg-white/10"
-                  >
-                    <PlusIcon className="w-4 h-4" />
-                  </button>
-                )
+                <button
+                  onClick={addTab}
+                  aria-label={t('Open a new tab')}
+                  className="shrink-0 w-6 h-6 flex items-center justify-center rounded-md text-slate-300 hover:text-slate-100 hover:bg-white/10"
+                >
+                  <PlusIcon className="w-4 h-4" />
+                </button>
               ) : (
                 <button
                   onClick={() => closeTab(tab.id)}
@@ -1284,6 +1301,7 @@ export const OutputsPanel = memo(function OutputsPanel({ visible }: { visible: b
             </div>
           );
         })}
+       </div>
       </div>
     );
   };
@@ -1495,6 +1513,21 @@ export const OutputsPanel = memo(function OutputsPanel({ visible }: { visible: b
        )}
 
        <div ref={outputsContentRef} id="outputs-content-container" onScroll={handleOutputsScroll} className="relative flex-1 overflow-y-auto overflow-x-hidden p-4">
+          {actionError && (
+            <div
+              id="outputs-action-error"
+              className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-rose-400/30 bg-rose-950/40 px-3 py-2 text-sm text-rose-200"
+            >
+              <span className="min-w-0 flex-1">{actionError}</span>
+              <button
+                type="button"
+                className="shrink-0 text-xs font-semibold text-rose-300 hover:text-rose-200"
+                onClick={() => setActionError(null)}
+              >
+                {t('Dismiss')}
+              </button>
+            </div>
+          )}
           {!isLoading && promptSearchError && (
             <div
               id="outputs-prompt-search-error"
@@ -1929,11 +1962,11 @@ export const OutputsPanel = memo(function OutputsPanel({ visible }: { visible: b
                onClick: () => resolveMoveConflict('rename'),
                variant: 'primary',
              },
-             {
+             ...(moveConflicts[moveConflictIndex].canOverwrite === false ? [] : [{
                label: t('Overwrite'),
                onClick: () => resolveMoveConflict('overwrite'),
-               variant: 'danger',
-             },
+               variant: 'danger' as const,
+             }]),
              {
                label: t('Cancel'),
                onClick: closeMoveConflictPrompt,

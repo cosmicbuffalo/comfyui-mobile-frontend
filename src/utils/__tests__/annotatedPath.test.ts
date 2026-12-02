@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { annotateInputPath, isAnnotatedPath, splitPathAnnotation } from '../annotatedPath';
+import { annotateInputPath, isAnnotatedPath, isServerResolvedPath, splitPathAnnotation } from '../annotatedPath';
 
 describe('splitPathAnnotation', () => {
   it('splits the directory annotation off a mask-editor value', () => {
@@ -84,5 +84,30 @@ describe('annotateInputPath', () => {
   it('round-trips back to the path on disk', () => {
     const onDisk = 'fixture-subfolder/photo.jpeg';
     expect(splitPathAnnotation(annotateInputPath(onDisk)).path).toBe(onDisk);
+  });
+});
+
+describe('isServerResolvedPath', () => {
+  const media = { image_upload: true };
+
+  it('accepts a bare subfolder path on a media-upload combo', () => {
+    // What the desktop mask editor writes after a save.
+    expect(isServerResolvedPath('clipspace/clipspace-painted-masked-1.png', media)).toBe(true);
+    expect(isServerResolvedPath('clips\\a.mp4', { video_upload: true })).toBe(true);
+  });
+
+  it('holds a bare top-level file to the option list', () => {
+    expect(isServerResolvedPath('photo.png', media)).toBe(false);
+  });
+
+  it('holds a bare subfolder path on any other combo to the option list', () => {
+    // Model combos list their subfolders, so a missing one there is really missing.
+    expect(isServerResolvedPath('sdxl/model.safetensors', undefined)).toBe(false);
+    expect(isServerResolvedPath('sdxl/model.safetensors', {})).toBe(false);
+  });
+
+  it('accepts any annotated value', () => {
+    expect(isServerResolvedPath('sub/a.png [input]', undefined)).toBe(true);
+    expect(isServerResolvedPath('a.png [output]', media)).toBe(true);
   });
 });

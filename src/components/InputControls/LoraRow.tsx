@@ -31,7 +31,7 @@ type NumberField = FieldExtras & { value: number; onChange: (value: number) => v
 
 const LORA_STRENGTH_OPTIONS = { min: -10, max: 10, step: 0.01 };
 
-export function LoraRow({ index, disabled, enabled, onRemove, removeDisabled, move, lora, strength, clipStrength, clipToggle }: {
+export function LoraRow({ index, disabled, enabled, onRemove, removeDisabled, move, lora, strength, clipStrength, clipToggle, strengthLabel, children }: {
   /** Zero-based position in the node; rows are labelled "LoRA 1", "LoRA 2", …. */
   index: number;
   /** The whole node is not editable (bypassed). */
@@ -54,6 +54,10 @@ export function LoraRow({ index, disabled, enabled, onRemove, removeDisabled, mo
   clipStrength?: NumberField;
   /** Lets the row show or hide its separate clip strength. */
   clipToggle?: { open: boolean; onToggle: () => void };
+  /** Overrides the strength field's label. */
+  strengthLabel?: string;
+  /** Node-specific fields drawn after the strengths. */
+  children?: ReactNode;
 }) {
   const { t } = useI18n();
   const n = index + 1;
@@ -99,11 +103,12 @@ export function LoraRow({ index, disabled, enabled, onRemove, removeDisabled, mo
         isPinned={lora.isPinned} onTogglePin={lora.onTogglePin} isPromoted={lora.isPromoted} labelAccessory={lora.labelAccessory}
       />
     </div>
-    {number(strength, showClip ? t('Model strength') : t('Strength'))}
+    {number(strength, strengthLabel ?? (showClip ? t('Model strength') : t('Strength')))}
     {showClip && number(clipStrength, t('Clip strength'))}
     {clipToggle && <button type="button" className={`w-full ${controlGhostButtonClassName}`} disabled={disabled} onClick={clipToggle.onToggle}>
       {clipToggle.open ? t('Hide clip strength') : t('Separate clip strength')}
     </button>}
+    {children}
   </div>;
 }
 

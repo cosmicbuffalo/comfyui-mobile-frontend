@@ -18,6 +18,7 @@ import folder_paths
 _LOG_PREFIX = "[\033[34mMobile\033[0m]"
 
 _DEFAULTS = {
+    # Completed queue history survives server restarts only when opted in.
     # Opt-in: surface tag autocomplete (powered by the ComfyUI-Autocomplete-Plus
     # custom node) in the mobile prompt editors. Off by default; the frontend
     # also gates this on the node actually being installed.

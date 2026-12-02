@@ -17,18 +17,33 @@ import mobile_file_prefix_aliases as _mobile_file_prefix_aliases
 from aiohttp import web
 from file_utils import link_or_copy
 from mobile_common import FILE_PREFIX_ALIASES_CACHE_PATH, INPUT_ALIASES_CACHE_PATH
+from mobile_viewer_scope import hidden_file_paths
+
+
+def _input_alias_readable(path, viewer):
+    return (path is not None and _mobile_auth.can_read_file(path, user=viewer)
+            and (_mobile_auth.can_manage_hidden(viewer) or not hidden_file_paths([path], viewer)))
+
+
 async def api_create_input_aliases(request):
     try:
         data = await request.json()
         paths = data.get('paths')
         if not isinstance(paths, list) or not paths:
             return web.json_response({"error": "No input paths provided"}, status=400)
-        aliases = _mobile_input_aliases.ensure_aliases(
-            INPUT_ALIASES_CACHE_PATH,
-            folder_paths.get_input_directory(),
-            paths,
-        )
+        viewer = _mobile_auth.current_user()
+        gated = _mobile_auth.is_enabled()
+
+        def _create():
+            return _mobile_input_aliases.ensure_aliases(
+                INPUT_ALIASES_CACHE_PATH, folder_paths.get_input_directory(), paths,
+                can_alias=(lambda path: _input_alias_readable(path, viewer)) if gated else None,
+            )
+
+        aliases = await asyncio.get_running_loop().run_in_executor(None, _create)
         return web.json_response({"aliases": aliases})
+    except PermissionError:
+        return web.json_response({"error": "Input file not found"}, status=404)
     except (ValueError, FileNotFoundError) as e:
         return web.json_response({"error": str(e)}, status=400)
     except OSError as e:
@@ -36,17 +51,25 @@ async def api_create_input_aliases(request):
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
 
+
 async def api_resolve_input_aliases(request):
     try:
         data = await request.json()
         aliases = data.get('aliases')
         if not isinstance(aliases, list):
             return web.json_response({"error": "Invalid aliases"}, status=400)
-        resolved = _mobile_input_aliases.resolve_aliases(
-            INPUT_ALIASES_CACHE_PATH,
-            folder_paths.get_input_directory(),
-            aliases,
-        )
+        viewer = _mobile_auth.current_user()
+        gated = _mobile_auth.is_enabled()
+
+        def _resolve():
+            base = folder_paths.get_input_directory()
+            resolved = _mobile_input_aliases.resolve_aliases(INPUT_ALIASES_CACHE_PATH, base, aliases)
+            if not gated:
+                return resolved
+            return {alias: source for alias, source in resolved.items()
+                    if _input_alias_readable(_safe_join(base, source), viewer)}
+
+        resolved = await asyncio.get_running_loop().run_in_executor(None, _resolve)
         return web.json_response({"resolved": resolved})
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
@@ -106,13 +129,6 @@ async def api_copy_file_to_input(request):
             return web.json_response({"error": "Source not found"}, status=404)
         if os.path.isdir(src_path):
             return web.json_response({"error": "Source must be a file"}, status=400)
-        # The copy lands in the shared input tree, so reading the source is
-        # what has to be allowed: otherwise this hands anyone a file they may
-        # not view.
-        guarded = _mobile_auth.is_enabled()
-        viewer = _mobile_auth.current_user() if guarded else None
-        if guarded and not _mobile_auth.can_read_file(src_path, user=viewer):
-            return web.json_response({"error": "Access denied"}, status=403)
 
         filename = os.path.basename(src_path)
         if not filename:
@@ -123,27 +139,55 @@ async def api_copy_file_to_input(request):
             return web.json_response({"error": "Access denied"}, status=403)
         if os.path.exists(dst_path) and not overwrite:
             return web.json_response({"error": "Destination already exists"}, status=409)
-        if guarded and os.path.isfile(dst_path) and not _mobile_auth.can_modify_file(dst_path, user=viewer):
-            # Someone else's input, or the shared pool: copy beside it, not over it.
-            filename = _file_utils.unique_basename(input_dir, filename, ())
-            dst_path = os.path.join(input_dir, filename)
         if os.path.isdir(dst_path):
             # Materializing onto a directory path would raise deep in
             # link_or_copy and the broad handler would turn it into an opaque
             # 500; reject it up front with a clear status instead.
             return web.json_response({"error": "Destination is a directory"}, status=409)
 
-        def _copy_to_input():
+        # Resolved on the loop: the auth ContextVar does not survive
+        # run_in_executor.
+        viewer = _mobile_auth.current_user()
+
+        def _authorize_and_copy():
+            # Copying into input is a read of the source and a write of the
+            # destination, and it must clear the same bars as reading and
+            # writing those files directly would -- otherwise this endpoint
+            # is a laundering step: link a file you may not see into the
+            # shared input root under a bare name, then read it from there.
+            # Off the loop: deciding ownership hashes file contents, and the
+            # hidden check stats every candidate.
+            if not _mobile_auth.can_read_file(src_path, user=viewer):
+                return "denied", None
+            if (not _mobile_auth.can_manage_hidden(viewer)
+                    and hidden_file_paths([src_path], viewer)):
+                # Enforced-hidden viewers get the media routes' answer: a 404
+                # that does not confirm the file exists.
+                return "hidden", None
+            name, target = filename, dst_path
+            if os.path.isfile(target) and not _mobile_auth.owns_file(target, user=viewer):
+                # `overwrite` lets a caller refresh their own earlier copy; it
+                # must not let anyone, an admin included, replace a file they do
+                # not own (another account's, or the shared pool's) that happens
+                # to share the name, so the copy lands beside it instead.
+                name = _file_utils.unique_basename(input_dir, filename, ())
+                target = os.path.join(input_dir, name)
             # Prefer a hard link (no extra disk use, instant even for a
             # multi-GB video) when input shares a filesystem with the source;
             # fall back to a real copy across volumes or link-less filesystems.
             # Either way it's filesystem work, so keep it off the event loop.
-            return _file_utils.link_or_copy(src_path, dst_path)
+            _file_utils.link_or_copy(src_path, target)
+            return None, name
 
         loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, _copy_to_input)
+        # `result` is the final name.
+        verdict, result = await loop.run_in_executor(None, _authorize_and_copy)
+        if verdict == "denied":
+            return web.json_response({"error": "Access denied"}, status=403)
+        if verdict == "hidden":
+            return web.json_response({"error": "Source not found"}, status=404)
         return web.json_response({
-            "name": filename,
+            "name": result,
             "subfolder": "",
             "type": "input"
         })

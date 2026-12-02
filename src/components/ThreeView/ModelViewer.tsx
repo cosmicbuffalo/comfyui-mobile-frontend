@@ -240,8 +240,11 @@ export default function ModelViewer({ src, filename, metadata, onReady, onCaptur
       }
     };
     void load().catch(cause => {
-      releaseSplat();
-      if (removed) return;
+      if (removed) { releaseSplat(); return; }
+      // Nothing will draw behind the error, so give the WebGL context back now
+      // rather than when the viewer unmounts. The cleanup tolerates this.
+      viewport.current = null;
+      releaseSplat(() => instance?.remove());
       setError(cause instanceof Error ? cause.message : translate('Unable to load model'));
       setLoading(false);
       ready.current?.();

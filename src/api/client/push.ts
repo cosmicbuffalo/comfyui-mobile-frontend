@@ -84,6 +84,23 @@ export async function getAppTargets(): Promise<{ targets: AppTarget[] }> {
   return response.json();
 }
 
+/**
+ * Unpair the signed-in account's native-app devices from this server.
+ *
+ * The fallback for signing out inside an iOS app too old to have the
+ * `cueforgeSignOut` bridge: the page has no way to learn this device's pairing
+ * code, so it removes every pairing the departing account holds here. The
+ * server ignores this on a server without accounts.
+ */
+export async function removeMyAppTargets(): Promise<void> {
+  const response = await fetch('/mobile/api/push/app-targets/remove', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ all_mine: true }),
+  });
+  if (!response.ok) throw new Error('Failed to remove app targets');
+}
+
 export async function sendAppTestPush(): Promise<PushSendResult> {
   const response = await fetch('/mobile/api/push/app-test', { method: 'POST' });
   if (!response.ok) throw new Error('Failed to send test notification');

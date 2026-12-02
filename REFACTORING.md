@@ -24,7 +24,7 @@ Statuses: ⬜ not started · 🔨 in progress · ✅ done · ♻️ superseded/d
         `remove_path`/`rename_path` (L226–1040)
       - *Listing annotation / view layer*: `annotate_listing`, `get_hidden_listing_view`,
         activity dates (L517–1358)
-      - *Migration*: `migrate_legacy` (L1367, only caller: `__init__.py` startup)
+      - *Migration*: `migrate_legacy` (L1367, only caller: `mobile_bootstrap.migrate_legacy_state`)
 
 - [ ] **2. Deduplicate sha256 helpers**
       `model_metadata._sha256_sync` (L393) vs. `mobile_file_state._full_sha256_with_stat`
