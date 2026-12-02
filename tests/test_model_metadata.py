@@ -1,5 +1,9 @@
 import asyncio
+import errno
 import json
+import io
+import os
+import types
 from pathlib import Path
 
 import pytest
@@ -384,6 +388,27 @@ def test_fetch_all_does_nothing_when_switched_off(tmp_path: Path, monkeypatch):
     assert mm.get_fetch_status("checkpoints")["running"] is False
 
 
+def test_fetch_all_leaves_out_what_the_starting_account_may_not_see(tmp_path: Path, monkeypatch):
+    root = tmp_path / "checkpoints"
+    root.mkdir()
+    _point_checkpoints_at(monkeypatch, root)
+    (root / "mine.safetensors").write_bytes(b"x")
+    (root / "theirs.safetensors").write_bytes(b"x")
+    _civitai(monkeypatch)
+    calls = []
+
+    async def fake_populate_once(session, model_path, sub_type, sem, force=False):
+        calls.append(Path(model_path).name)
+        return True
+
+    monkeypatch.setattr(mm, "_populate_model_once", fake_populate_once)
+    result = asyncio.run(mm.fetch_all_civitai(
+        "checkpoints", force=True, may_include=lambda path: path.endswith("mine.safetensors")))
+
+    assert calls == ["mine.safetensors"]
+    assert result["total"] == 1
+
+
 def test_fetch_missing_makes_the_new_file_listable(tmp_path: Path, monkeypatch):
     # The list is cached for a minute; a file added inside that minute must show
     # up once the frontend has asked about it.
@@ -619,3 +644,322 @@ def test_turning_civitai_off_stops_queued_lookups(tmp_path: Path, monkeypatch):
     asyncio.run(exercise())
     assert calls == []
     assert mm.missing_status("checkpoints") == {"pending": 0}
+
+
+def test_a_failed_lookup_is_stamped_on_an_existing_sidecar(tmp_path: Path, monkeypatch):
+    model = tmp_path / "known.safetensors"
+    model.write_bytes(b"data")
+    mm._save_sidecar(str(model), {"sha256": "b" * 64, "from_civitai": True, "last_checked_at": 1})
+
+    async def failed_lookup(_session, _sha):
+        return None
+
+    monkeypatch.setattr(mm, "_civitai_by_hash", failed_lookup)
+    asyncio.run(mm._populate_model(None, str(model), "checkpoint", asyncio.Semaphore(1)))
+    sidecar = mm._load_sidecar(str(model))
+    assert sidecar["last_lookup_failed_at"] > 1
+    assert sidecar["from_civitai"] is True and sidecar["last_checked_at"] == 1
+
+
+def test_queued_lookup_stops_when_the_switch_goes_off(tmp_path: Path, monkeypatch):
+    model = tmp_path / "queued.safetensors"
+    model.write_bytes(b"data")
+    _civitai(monkeypatch, civitaiMetadataEnabled=False)
+    sent = []
+
+    async def fake_lookup(_session, sha):
+        sent.append(sha)
+        return mm.NOT_ON_CIVITAI
+
+    async def fake_hash(_path):
+        sent.append("hashed")
+        return "abc"
+
+    monkeypatch.setattr(mm, "_civitai_by_hash", fake_lookup)
+    monkeypatch.setattr(mm, "_compute_sha256", fake_hash)
+
+    updated = asyncio.run(
+        mm._populate_model(None, str(model), "checkpoint", asyncio.Semaphore(1)))
+    assert updated is False
+    assert sent == []
+
+
+def test_lookup_stops_when_the_switch_goes_off_while_hashing(tmp_path: Path, monkeypatch):
+    model = tmp_path / "hashing.safetensors"
+    model.write_bytes(b"data")
+    _civitai(monkeypatch)
+    sent = []
+
+    async def fake_hash(_path):
+        _civitai(monkeypatch, civitaiMetadataEnabled=False)
+        return "abc"
+
+    async def fake_lookup(_session, sha):
+        sent.append(sha)
+        return mm.NOT_ON_CIVITAI
+
+    monkeypatch.setattr(mm, "_compute_sha256", fake_hash)
+    monkeypatch.setattr(mm, "_civitai_by_hash", fake_lookup)
+
+    updated = asyncio.run(
+        mm._populate_model(None, str(model), "checkpoint", asyncio.Semaphore(1)))
+    assert updated is False
+    assert sent == []
+
+
+class _FakeResponse:
+    status = 200
+
+    def __init__(self, raw):
+        self._raw = raw
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return False
+
+    async def read(self):
+        return self._raw
+
+
+class _FakeSession:
+    def __init__(self, raw):
+        self._raw = raw
+
+    def get(self, *_args, **_kwargs):
+        return _FakeResponse(self._raw)
+
+
+def test_undecodable_preview_is_not_written_under_the_remote_extension(tmp_path: Path):
+    model = tmp_path / "net.safetensors"
+    model.write_bytes(b"weights")
+    neighbour = tmp_path / "net.json"
+    neighbour.write_bytes(b"keep me")
+    sidecar = {}
+
+    asyncio.run(mm._download_preview(
+        _FakeSession(b"not an image"), "https://example/p.json", "image",
+        str(model), sidecar))
+
+    assert neighbour.read_bytes() == b"keep me"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["net.json", "net.safetensors"]
+    assert "preview_url" not in sidecar
+
+
+def test_preview_is_never_written_through_a_symlink(tmp_path: Path):
+    model = tmp_path / "net.safetensors"
+    model.write_bytes(b"weights")
+    victim = tmp_path / "victim.bin"
+    victim.write_bytes(b"keep me")
+    (tmp_path / "net.mp4").symlink_to(victim)
+    sidecar = {}
+
+    asyncio.run(mm._download_preview(
+        _FakeSession(b"video bytes"), "https://example/p.mp4", "video",
+        str(model), sidecar))
+
+    assert victim.read_bytes() == b"keep me"
+    assert "preview_url" not in sidecar
+
+
+def test_refreshing_a_preview_leaves_a_hard_linked_copy_alone(tmp_path: Path):
+    model = tmp_path / "net.safetensors"
+    model.write_bytes(b"weights")
+    preview = tmp_path / "net.mp4"
+    preview.write_bytes(b"old preview")
+    backup = tmp_path / "backup.mp4"
+    os.link(preview, backup)
+    sidecar = {}
+
+    asyncio.run(mm._download_preview(
+        _FakeSession(b"new preview"), "https://example/p.mp4", "video",
+        str(model), sidecar))
+
+    assert preview.read_bytes() == b"new preview"
+    assert backup.read_bytes() == b"old preview"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["backup.mp4", "net.mp4", "net.safetensors"]
+
+
+def test_a_preview_target_turned_into_a_symlink_before_the_write_is_not_followed(tmp_path: Path, monkeypatch):
+    model = tmp_path / "net.safetensors"
+    model.write_bytes(b"weights")
+    victim = tmp_path / "victim.bin"
+    victim.write_bytes(b"keep me")
+    out = tmp_path / "net.mp4"
+    real_check = mm._may_write_preview
+    calls = []
+
+    def check(path):
+        calls.append(path)
+        allowed = real_check(path)
+        if len(calls) == 1:
+            out.symlink_to(victim)
+        return allowed
+
+    monkeypatch.setattr(mm, "_may_write_preview", check)
+    sidecar = {}
+    asyncio.run(mm._download_preview(
+        _FakeSession(b"video bytes"), "https://example/p.mp4", "video",
+        str(model), sidecar))
+
+    assert victim.read_bytes() == b"keep me"
+    assert "preview_url" not in sidecar
+    assert [p.name for p in tmp_path.glob("*.tmp")] == []
+
+
+def _tiny_png():
+    from PIL import Image
+    buffer = io.BytesIO()
+    Image.new("RGB", (2, 2)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _write_bytes(data):
+    return lambda handle: handle.write(data)
+
+
+def test_refreshing_a_preview_keeps_its_owner_only_permissions(tmp_path: Path):
+    preview = tmp_path / "net.mp4"
+    preview.write_bytes(b"old")
+    preview.chmod(0o600)
+    previous = os.umask(0o022)
+    try:
+        mm._write_preview(str(preview), _write_bytes(b"new"))
+    finally:
+        os.umask(previous)
+
+    assert preview.read_bytes() == b"new"
+    assert preview.stat().st_mode & 0o777 == 0o600
+
+
+def test_refreshing_a_preview_keeps_a_wider_mode_too(tmp_path: Path):
+    preview = tmp_path / "net.mp4"
+    preview.write_bytes(b"old")
+    preview.chmod(0o664)
+    previous = os.umask(0o077)
+    try:
+        mm._write_preview(str(preview), _write_bytes(b"new"))
+    finally:
+        os.umask(previous)
+
+    assert preview.stat().st_mode & 0o777 == 0o664
+
+
+def test_a_first_preview_follows_the_umask(tmp_path: Path):
+    preview = tmp_path / "net.mp4"
+    previous = os.umask(0o027)
+    try:
+        mm._write_preview(str(preview), _write_bytes(b"new"))
+    finally:
+        os.umask(previous)
+
+    assert preview.stat().st_mode & 0o777 == 0o640
+
+
+def test_a_preview_with_a_near_limit_filename_can_be_refreshed(tmp_path: Path):
+    stem = "m" * 233
+    preview = tmp_path / f"{stem}.mp4"
+    preview.write_bytes(b"old")
+    (tmp_path / f"{stem}.metadata.json").write_text("{}", encoding="utf-8")
+
+    mm._write_preview(str(preview), _write_bytes(b"new"))
+
+    assert preview.read_bytes() == b"new"
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
+        [preview.name, f"{stem}.metadata.json"])
+
+
+def test_a_failed_write_leaves_the_old_preview_and_no_temp_file(tmp_path: Path):
+    preview = tmp_path / "net.mp4"
+    preview.write_bytes(b"old")
+
+    def broken(handle):
+        raise OSError("disk full")
+
+    with pytest.raises(OSError):
+        mm._write_preview(str(preview), broken)
+
+    assert preview.read_bytes() == b"old"
+    assert [p.name for p in tmp_path.iterdir()] == ["net.mp4"]
+
+
+def test_a_temp_name_collision_does_not_delete_the_other_writers_file(tmp_path: Path, monkeypatch):
+    preview = tmp_path / "net.mp4"
+    preview.write_bytes(b"old")
+    fixed = types.SimpleNamespace(hex="fixed")
+    monkeypatch.setattr(mm.uuid, "uuid4", lambda: fixed)
+    other = tmp_path / ".preview-fixed.tmp"
+    other.write_bytes(b"in flight")
+
+    with pytest.raises(FileExistsError):
+        mm._write_preview(str(preview), _write_bytes(b"new"))
+
+    assert other.read_bytes() == b"in flight"
+    assert preview.read_bytes() == b"old"
+
+
+def test_a_preview_that_cannot_be_written_is_not_logged_as_undecodable(
+        tmp_path: Path, monkeypatch, caplog):
+    model = tmp_path / "net.safetensors"
+    model.write_bytes(b"weights")
+
+    def refuse(_tmp, _out):
+        raise PermissionError("replace denied")
+
+    monkeypatch.setattr(mm.os, "replace", refuse)
+    sidecar = {}
+    with caplog.at_level("WARNING"):
+        asyncio.run(mm._download_preview(
+            _FakeSession(_tiny_png()), "https://example/p.png", "image",
+            str(model), sidecar))
+
+    assert "preview_url" not in sidecar
+    assert "not a decodable image" not in caplog.text
+    assert "Failed to save preview" in caplog.text
+
+
+def test_a_full_disk_while_encoding_is_logged_as_a_write_failure(
+        tmp_path: Path, monkeypatch, caplog):
+    model = tmp_path / "net.safetensors"
+    model.write_bytes(b"weights")
+
+    def no_space(_raw, _handle):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(mm, "_optimize_image_to_webp", no_space)
+    sidecar = {}
+    with caplog.at_level("WARNING"):
+        asyncio.run(mm._download_preview(
+            _FakeSession(_tiny_png()), "https://example/p.png", "image",
+            str(model), sidecar))
+
+    assert "preview_url" not in sidecar
+    assert "Failed to save preview" in caplog.text
+    assert [p.name for p in tmp_path.iterdir()] == ["net.safetensors"]
+
+
+def test_an_undecodable_response_is_still_logged_as_undecodable(tmp_path: Path, caplog):
+    model = tmp_path / "net.safetensors"
+    model.write_bytes(b"weights")
+    with caplog.at_level("WARNING"):
+        asyncio.run(mm._download_preview(
+            _FakeSession(b"not an image"), "https://example/p.png", "image",
+            str(model), {}))
+
+    assert "not a decodable image" in caplog.text
+
+
+def test_a_truncated_image_is_logged_as_undecodable_not_as_a_write_failure(tmp_path: Path, caplog):
+    model = tmp_path / "net.safetensors"
+    model.write_bytes(b"weights")
+    sidecar = {}
+    with caplog.at_level("WARNING"):
+        asyncio.run(mm._download_preview(
+            _FakeSession(_tiny_png()[:-40]), "https://example/p.png", "image",
+            str(model), sidecar))
+
+    assert "preview_url" not in sidecar
+    assert "Failed to save preview" not in caplog.text
+    assert "not a decodable image" in caplog.text
+    assert [p.name for p in tmp_path.iterdir()] == ["net.safetensors"]

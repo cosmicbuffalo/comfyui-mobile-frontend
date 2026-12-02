@@ -16,15 +16,45 @@ try:
 except Exception:  # pragma: no cover - module should always be importable
     _mobile_telemetry = None
 
+# Stock endpoints a pack reaches with a page-relative URL.
+_STOCK_MEDIA_PATHS = frozenset({'/mobile/view', '/mobile/api/view'})
+
+
+def _redirect_to_root(request):
+    # Built from the still-encoded path: a decoded tab or newline is dropped
+    # when the header is written, which would join "/\t/host" into "//host".
+    # One leading slash only: "//host/x.js" or "/\\host/x.js" would be read
+    # by a browser as another site.
+    raw = request.rel_url.raw_path
+    if not raw.startswith('/mobile/') or any(ord(char) <= 0x20 or char == '\x7f' for char in raw):
+        return web.Response(status=404, text='Not found')
+    location = '/' + raw[len('/mobile'):].replace('\\', '/').lstrip('/')
+    query = request.rel_url.raw_query_string
+    if query:
+        location += '?' + query
+    raise web.HTTPTemporaryRedirect(location)
+
+
 # Handler to serve index.html for SPA routing (non-API routes only)
 async def serve_index(request):
     # Don't serve index.html for API routes. request.path is the full path
     # (e.g. "/mobile/api/..."), so match "/api/" anywhere rather than only at
     # the start — otherwise an unregistered API route falls through to the SPA
     # and returns HTML with a 200, which breaks JSON clients/health probes.
+    # The admin portal's pages live under /mobile/multiuser/, and a browsed
+    # folder there may be named anything.
     path = request.path
-    if '/api/' in path:
+    if path in _STOCK_MEDIA_PATHS:
+        # A pack that sets `img.src = "view?filename=..."` resolves it against
+        # /mobile/, where desktop would resolve it at the root.
+        return _redirect_to_root(request)
+    if '/api/' in path and not path.startswith('/mobile/multiuser/'):
         return web.Response(status=404, text='Not found')
+    # A custom node's script that names a file relative to the page ("lib/x.js")
+    # asks for it under /mobile/, because desktop serves its page at the root.
+    # No page of this app has a file extension, so send those to the root.
+    if not path.startswith('/mobile/multiuser/') and os.path.splitext(path)[1] not in ('', '.html'):
+        return _redirect_to_root(request)
     if _mobile_telemetry is not None:
         # A full page load of the frontend; in-app navigation never reaches here.
         _mobile_telemetry.note_frontend_open(

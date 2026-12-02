@@ -12,6 +12,7 @@ import os
 
 import server
 import folder_paths
+import mobile_auth as _mobile_auth
 import file_utils as _file_utils
 from file_utils import safe_join as _safe_join
 from mobile_metadata import (
@@ -19,10 +20,10 @@ from mobile_metadata import (
     MetadataPathError,
     extract_prompt_from_metadata,
     extract_workflow_from_metadata,
+    loads_embedded_json,
     read_glb_metadata,
     resolve_metadata_path,
 )
-import mobile_auth as _mobile_auth
 import mobile_image_dimensions as _mobile_image_dimensions
 import mobile_image_preview as _mobile_image_preview
 import mobile_push as _mobile_push
@@ -30,11 +31,74 @@ import mobile_video_metadata as _mobile_video_metadata
 import mobile_video_thumbs as _mobile_video_thumbs
 from aiohttp import web
 from mobile_common import (
-    _ASSET_SOURCES,
-    _read_pnginfo_metadata,
-    _render_image_thumbnail,
-    _source_base_dir,
+    ASSET_SOURCES as _ASSET_SOURCES,
+    source_base_dir as _source_base_dir,
 )
+from mobile_media_utils import (
+    read_pnginfo_metadata as _read_pnginfo_metadata,
+    render_image_thumbnail as _render_image_thumbnail,
+)
+from mobile_viewer_scope import hidden_file_paths
+
+
+def _hidden_from_viewer(abs_paths, viewer):
+    """Absolute paths hidden from this viewer; empty when unrestricted.
+
+    Managers (and standalone servers) see everything, so the provider is
+    only consulted for viewers who cannot manage hidden content. A corrupt
+    hidden store raises, and every caller below already turns that into a
+    deny rather than a disclosure.
+    """
+    if _mobile_auth.can_manage_hidden(viewer):
+        return set()
+    return set(hidden_file_paths(list(abs_paths), viewer))
+
+
+async def _hidden_from_viewer_async(abs_paths, viewer):
+    """`_hidden_from_viewer` off the event loop.
+
+    The check stats every candidate and can hash file contents to re-find a
+    mark whose file was renamed, so it belongs in a thread — the same
+    treatment the file routes already give it. The viewer is resolved by the
+    caller because the auth ContextVar does not survive run_in_executor.
+    """
+    if _mobile_auth.can_manage_hidden(viewer):
+        return set()  # unrestricted: no store to read, no thread to spend
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(
+        None, _hidden_from_viewer, list(abs_paths), viewer)
+
+
+def _read_denied(abs_paths, viewer):
+    """Whether this viewer must not read any of these files.
+
+    Two separate questions, and the metadata routes historically asked only the
+    second. *Hidden* is a visibility mark and short-circuits to "nothing is
+    hidden" for anyone who may manage hidden content; *ownership* is the access
+    boundary and is what keeps one account out of another's files. Asking only
+    about hidden left every metadata route readable across accounts -- the
+    bytes were refused while the description of how to recreate them was not.
+
+    Takes the paths actually about to be READ, which is the other half of the
+    bug: these routes redirect a video to its sidecar image, and checking the
+    path the caller named rather than the one opened let a hidden sidecar be
+    read through the video beside it.
+    """
+    for path in abs_paths:
+        if not _mobile_auth.can_read_file(path, user=viewer):
+            return True
+    return bool(_hidden_from_viewer(abs_paths, viewer))
+
+
+async def _read_denied_async(abs_paths, viewer):
+    """`_read_denied` off the event loop; both checks can hash file contents."""
+    paths = [p for p in abs_paths if p]
+    if not paths:
+        return False
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(None, _read_denied, paths, viewer)
+
+
 def _readable(base_dir, paths, viewer):
     """The requested paths this viewer may read: a batch must not report on
     other accounts' files by name."""
@@ -53,7 +117,7 @@ async def _batch_paths(base_dir, paths):
 
 
 async def api_file_dimensions(request):
-    """True pixel dimensions for a batch of images.
+    """True pixel dimensions for a batch of images and videos.
 
     Batched and client-driven rather than folded into the listing: this
     backend returns a whole folder at once, so measuring every file there
@@ -69,12 +133,21 @@ async def api_file_dimensions(request):
         if not isinstance(paths, list):
             return web.json_response({"error": "paths must be a list"}, status=400)
         base_dir = _source_base_dir(source)
+        viewer = _mobile_auth.current_user()
+        hidden = await _hidden_from_viewer_async(
+            [os.path.join(base_dir, p) for p in paths[:512]
+             if isinstance(p, str)], viewer)
+        hidden_rels = {os.path.relpath(p, base_dir) for p in hidden}
+        visible = [p for p in paths[:512]
+                   if not (isinstance(p, str)
+                           and os.path.relpath(os.path.join(base_dir, p), base_dir)
+                           in hidden_rels)]
         loop = asyncio.get_event_loop()
         dimensions = await loop.run_in_executor(
             None,
             _mobile_image_dimensions.get_dimensions_for_paths,
             base_dir,
-            await _batch_paths(base_dir, paths),
+            await _batch_paths(base_dir, visible),
         )
         return web.json_response({"dimensions": dimensions})
     except Exception as e:
@@ -92,12 +165,21 @@ async def api_video_durations(request):
         if not isinstance(paths, list):
             return web.json_response({"error": "paths must be a list"}, status=400)
         base_dir = _source_base_dir(source)
+        viewer = _mobile_auth.current_user()
+        hidden = await _hidden_from_viewer_async(
+            [os.path.join(base_dir, p) for p in paths[:512]
+             if isinstance(p, str)], viewer)
+        hidden_rels = {os.path.relpath(p, base_dir) for p in hidden}
+        visible = [p for p in paths[:512]
+                   if not (isinstance(p, str)
+                           and os.path.relpath(os.path.join(base_dir, p), base_dir)
+                           in hidden_rels)]
         loop = asyncio.get_event_loop()
         durations = await loop.run_in_executor(
             None,
             _mobile_video_metadata.get_durations_for_paths,
             base_dir,
-            await _batch_paths(base_dir, paths),
+            await _batch_paths(base_dir, visible),
         )
         return web.json_response({"durations": durations})
     except Exception as e:
@@ -118,7 +200,11 @@ async def api_file_metadata(request):
             source,
             folder_paths.get_input_directory(),
             folder_paths.get_output_directory(),
+            folder_paths.get_temp_directory(),
         )
+
+        if await _read_denied_async([metadata_path], _mobile_auth.current_user()):
+            return web.json_response({"error": "No workflow metadata found"}, status=404)
 
         loop = asyncio.get_event_loop()
         metadata = await loop.run_in_executor(None, _read_workflow_metadata, metadata_path)
@@ -143,7 +229,11 @@ async def api_workflow_availability(request):
             source,
             folder_paths.get_input_directory(),
             folder_paths.get_output_directory(),
+            folder_paths.get_temp_directory(),
         )
+
+        if await _read_denied_async([metadata_path], _mobile_auth.current_user()):
+            return web.json_response({"available": False})
 
         loop = asyncio.get_event_loop()
         metadata = await loop.run_in_executor(None, _read_workflow_metadata, metadata_path)
@@ -184,14 +274,24 @@ async def api_image_metadata(request):
             matching_image = None
             for img_ext in image_extensions:
                 candidate = os.path.join(folder_path, base_name + img_ext)
-                if os.path.exists(candidate):
-                    matching_image = candidate
+                candidate_real = os.path.realpath(candidate)
+                if (candidate_real.startswith(os.path.realpath(base_dir) + os.sep)
+                        and os.path.isfile(candidate_real)):
+                    matching_image = candidate_real
                     break
             if not matching_image:
                 return web.json_response({"error": "No image metadata found for video"}, status=404)
             metadata_path = matching_image
         elif ext not in image_extensions:
             return web.json_response({"error": "Unsupported file type"}, status=400)
+
+        # Checked here rather than above: for a video `metadata_path` is the
+        # sidecar image resolved just now, and that is the file about to be
+        # opened. Both are checked, so hiding either the clip or its sidecar
+        # closes the door -- reaching one through the other was the hole.
+        if await _read_denied_async(
+                {target_path, metadata_path}, _mobile_auth.current_user()):
+            return web.json_response({"error": "File not found"}, status=404)
 
         loop = asyncio.get_event_loop()
         metadata = await loop.run_in_executor(None, _read_pnginfo_metadata, metadata_path)
@@ -202,7 +302,7 @@ async def api_image_metadata(request):
             prompt_str = prompt_str.decode('utf-8', errors='ignore')
         if prompt_str:
             try:
-                prompt_data = json.loads(prompt_str) if isinstance(prompt_str, str) else prompt_str
+                prompt_data = loads_embedded_json(prompt_str) if isinstance(prompt_str, str) else prompt_str
             except Exception:
                 prompt_data = None
 
@@ -212,7 +312,7 @@ async def api_image_metadata(request):
             workflow_str = workflow_str.decode('utf-8', errors='ignore')
         if workflow_str:
             try:
-                workflow = json.loads(workflow_str) if isinstance(workflow_str, str) else workflow_str
+                workflow = loads_embedded_json(workflow_str) if isinstance(workflow_str, str) else workflow_str
             except Exception:
                 workflow = None
 
@@ -220,7 +320,7 @@ async def api_image_metadata(request):
             extra_pnginfo = prompt_data.get('extra_pnginfo', {})
             if isinstance(extra_pnginfo, str):
                 try:
-                    extra_pnginfo = json.loads(extra_pnginfo)
+                    extra_pnginfo = loads_embedded_json(extra_pnginfo)
                 except Exception:
                     extra_pnginfo = {}
             workflow = (
@@ -235,6 +335,16 @@ async def api_image_metadata(request):
         })
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
+
+def _media_cache_headers(cache_token, *, private=False):
+    # Account and role changes must go through server authorization even
+    # when the underlying file and its cache token are unchanged.
+    if _mobile_auth.is_enabled():
+        return {'Cache-Control': 'private, no-store'}
+    if private:
+        return {'Cache-Control': 'private, max-age=86400' if cache_token else 'private, no-cache'}
+    return {'Cache-Control': 'public, max-age=86400' if cache_token else 'no-cache'}
+
 
 async def api_get_thumbnail(request):
     # Don't let a transient miss/error (e.g. a file not yet flushed to disk,
@@ -274,13 +384,16 @@ async def api_get_thumbnail(request):
         if not os.path.exists(file_path):
             return web.Response(status=404, headers=no_store)
 
+        viewer = _mobile_auth.current_user()
+        if await _read_denied_async([file_path], viewer):
+            return web.Response(status=404, headers=no_store)
+
         # Listing clients include the file's cacheToken in this URL, so a
         # reused path gets a new browser entry while scroll-backs for the
         # same file still avoid re-downloading and re-decoding it. Without a
         # token (or a prompt_id) the path may be replaced in place — an input
         # overwritten by "Use in workflow" — so revalidate instead.
-        cache_headers = {'Cache-Control': 'public, max-age=86400'
-                         if request.query.get('cb') or prompt_id else 'no-cache'}
+        cache_headers = _media_cache_headers(request.query.get('cb') or prompt_id)
 
         # A video's still is always its own first frame. This used to prefer
         # any image sharing the video's basename (VHS writes one beside each
@@ -335,6 +448,11 @@ async def api_get_preview(request):
             return web.Response(status=403, headers=no_store)
         if not os.path.exists(file_path):
             return web.Response(status=404, headers=no_store)
+        # Ownership as well as hidden, rather than leaning on the auth node's
+        # fetch guard to have matched this route's query shape. It is a strict
+        # tightening: a viewer the guard already refuses never arrives here.
+        if await _read_denied_async([file_path], _mobile_auth.current_user()):
+            return web.Response(status=404, headers=no_store)
 
         loop = asyncio.get_event_loop()
         body = await loop.run_in_executor(
@@ -347,8 +465,7 @@ async def api_get_preview(request):
             # without a reused path inheriting an older file's preview. Input
             # previews often have none, and an input can be overwritten in
             # place, so those revalidate.
-            headers={'Cache-Control': 'public, max-age=86400'
-                     if request.query.get('cb') else 'no-cache'},
+            headers=_media_cache_headers(request.query.get('cb')),
         )
     except Exception:
         return web.Response(status=500, headers=no_store)
@@ -380,6 +497,11 @@ async def api_get_playable_video(request):
             return web.Response(status=403, headers=no_store)
         if not os.path.isfile(file_path):
             return web.Response(status=404, headers=no_store)
+        # Ownership as well as hidden, rather than leaning on the auth node's
+        # fetch guard to have matched this route's query shape. It is a strict
+        # tightening: a viewer the guard already refuses never arrives here.
+        if await _read_denied_async([file_path], _mobile_auth.current_user()):
+            return web.Response(status=404, headers=no_store)
 
         # This URL is keyed only by filename/subfolder/type, and ComfyUI
         # reuses output filenames after a delete — so a far-future max-age is
@@ -389,17 +511,12 @@ async def api_get_playable_video(request):
         # file replays the deleted one's bytes for a day (including into
         # "Save video as…"). no-cache still stores and revalidates against the
         # ETag below, so repeat opens cost a 304 rather than a full refetch.
-        cache_control = (
-            'private, max-age=86400'
-            if request.query.get('cb')
-            else 'private, no-cache'
-        )
         return web.FileResponse(
             file_path,
             headers={
                 # aiohttp FileResponse implements Range/If-Range and emits
                 # ETag/Last-Modified.
-                'Cache-Control': cache_control,
+                **_media_cache_headers(request.query.get('cb'), private=True),
                 # The response is never converted, so its declared type must
                 # follow the original extension rather than promise MP4.
                 'Content-Type': mimetypes.guess_type(file_path)[0] or 'video/mp4',

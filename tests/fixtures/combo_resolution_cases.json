@@ -1,0 +1,102 @@
+{
+  "about": "Saved widget value -> installed option, as the frontend's resolveComboOption picks it. Read by src/utils/__tests__/comboResolutionParity.test.ts.",
+  "cases": [
+    {
+      "name": "the exact path wins over a same-named file",
+      "value": "sub/foo.safetensors",
+      "options": [
+        "foo.safetensors",
+        "sub/foo.safetensors"
+      ],
+      "expected": "sub/foo.safetensors"
+    },
+    {
+      "name": "another subfolder falls back to a top-level file of that name",
+      "value": "old/foo.safetensors",
+      "options": [
+        "a/foo.safetensors",
+        "foo.safetensors"
+      ],
+      "expected": "foo.safetensors"
+    },
+    {
+      "name": "another subfolder with no top-level file takes the first same-named file",
+      "value": "old/foo.safetensors",
+      "options": [
+        "a/foo.safetensors",
+        "b/foo.safetensors"
+      ],
+      "expected": "a/foo.safetensors"
+    },
+    {
+      "name": "no subfolder finds the file in one",
+      "value": "foo.safetensors",
+      "options": [
+        "sub/foo.safetensors"
+      ],
+      "expected": "sub/foo.safetensors"
+    },
+    {
+      "name": "backslashes split like slashes",
+      "value": "sub\\foo.safetensors",
+      "options": [
+        "sub/foo.safetensors"
+      ],
+      "expected": "sub/foo.safetensors"
+    },
+    {
+      "name": "a bare name matches without its extension, ignoring case",
+      "value": "Foo",
+      "options": [
+        "sub/foo.safetensors"
+      ],
+      "expected": "sub/foo.safetensors"
+    },
+    {
+      "name": "an upper-case extension is still stripped",
+      "value": "sub/FOO.SAFETENSORS",
+      "options": [
+        "foo.safetensors"
+      ],
+      "expected": "foo.safetensors"
+    },
+    {
+      "name": "only .safetensors is stripped, so another extension does not cross over",
+      "value": "foo.ckpt",
+      "options": [
+        "foo.safetensors"
+      ],
+      "expected": null
+    },
+    {
+      "name": "another extension still matches across folders",
+      "value": "old/foo.ckpt",
+      "options": [
+        "new/foo.ckpt"
+      ],
+      "expected": "new/foo.ckpt"
+    },
+    {
+      "name": "an emoji presentation selector is ignored",
+      "value": "x️.safetensors",
+      "options": [
+        "x.safetensors"
+      ],
+      "expected": "x.safetensors"
+    },
+    {
+      "name": "an unrelated name resolves to nothing",
+      "value": "bar.safetensors",
+      "options": [
+        "foo.safetensors"
+      ],
+      "expected": null
+    },
+    {
+      "name": "an empty option list resolves to nothing",
+      "value": "foo.safetensors",
+      "options": [],
+      "expected": null
+    }
+  ]
+}

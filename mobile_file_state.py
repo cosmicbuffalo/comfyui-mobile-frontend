@@ -21,35 +21,30 @@ import struct
 import threading
 from typing import Any
 
-from json_cache_io import atomic_write_json, now_ms as _now_ms
+from json_cache_io import atomic_write_json, normalize_rel_path, now_ms as _now_ms
 
-STATES = ("favorite", "reject", "hidden")
+# `unhidden` is a per-viewer OVERRIDE, not a fourth user-facing mark: in
+# multi-user mode the admin store's hidden entries apply to everyone, and an
+# `unhidden` entry in a user's own store is how their view diverges — "I want
+# to see this file even though its publisher hid it". Maintained by the
+# hide/unhide endpoints; mutually exclusive with `hidden` for the same content.
+STATES = ("favorite", "reject", "hidden", "unhidden")
 
 _LOCK = threading.RLock()
 _FULL_HASH_CHUNK = 1024 * 1024
 _PARTIAL_CHUNK = 1024 * 1024
 _PARTIAL_THRESHOLD = 2 * _PARTIAL_CHUNK
 
-_STATE_FLAG = {"favorite": "favorite", "reject": "rejected", "hidden": "hiddenSelf"}
+_STATE_FLAG = {
+    "favorite": "favorite",
+    "reject": "rejected",
+    "hidden": "hiddenSelf",
+    "unhidden": "unhiddenSelf",
+}
 
 
 def _empty_cache() -> dict[str, Any]:
     return {"version": 3, "updatedAt": _now_ms(), "states": {}, "activity": {}}
-
-
-def _normalize_path(value: Any) -> str | None:
-    """Normalize a relative path to forward slashes, no leading/trailing slash.
-
-    Rejects anything containing a `..` segment so a stored entry can never
-    point outside the source root.
-    """
-    if not isinstance(value, str):
-        return None
-    cleaned = value.replace("\\", "/").strip("/")
-    parts = [seg for seg in cleaned.split("/") if seg not in ("", ".")]
-    if any(seg == ".." for seg in parts):
-        return None
-    return "/".join(parts) or None
 
 
 def _stat_created_ms(stat: os.stat_result) -> int:
@@ -68,7 +63,7 @@ def _clean_activity(raw: Any) -> dict[str, dict[str, dict[str, int]]]:
             continue
         source_entries: dict[str, dict[str, int]] = {}
         for raw_path, raw_entry in entries.items():
-            path = _normalize_path(raw_path)
+            path = normalize_rel_path(raw_path)
             if not path or not isinstance(raw_entry, dict):
                 continue
             entry: dict[str, int] = {}
@@ -90,7 +85,7 @@ def _touch_activity(
     modified_at: int,
     stat: os.stat_result | None = None,
 ) -> None:
-    normalized = _normalize_path(path)
+    normalized = normalize_rel_path(path)
     if not normalized:
         return
     source_activity = cache.setdefault("activity", {}).setdefault(source, {})
@@ -112,7 +107,7 @@ def _touch_activity_with_ancestors(
     modified_at: int,
     stat: os.stat_result | None = None,
 ) -> None:
-    normalized = _normalize_path(path)
+    normalized = normalize_rel_path(path)
     if not normalized:
         return
     _touch_activity(cache, source, normalized, modified_at, stat)
@@ -130,7 +125,7 @@ def _touch_activity_with_ancestors(
 def _full_path(base_dir: str | None, rel_path: str) -> str | None:
     if not base_dir:
         return None
-    normalized = _normalize_path(rel_path)
+    normalized = normalize_rel_path(rel_path)
     if not normalized:
         return None
     base = os.path.abspath(base_dir)
@@ -229,7 +224,7 @@ def _clean_entries(state: str, raw_entries: list) -> list[dict[str, Any]]:
     for entry in raw_entries:
         if not isinstance(entry, dict):
             continue
-        path = _normalize_path(entry.get("path"))
+        path = normalize_rel_path(entry.get("path"))
         if not path:
             continue
         raw_kind = entry.get("kind")
@@ -275,25 +270,50 @@ def _clean_entries(state: str, raw_entries: list) -> list[dict[str, Any]]:
     return cleaned
 
 
-def _load(cache_path: str) -> dict[str, Any]:
+class DamagedStore(ValueError):
+    """A file-state store that is there but cannot be parsed. The message
+    names the file (not its directory) and is meant for the person who can
+    repair it; route handlers pass it to the client as is."""
+
+    def __init__(self, cache_path: str):
+        super().__init__(
+            f"Cannot read the hidden-file marks in {os.path.basename(cache_path)}: "
+            "the file is damaged. Files are not listed until an admin can repair it.")
+
+
+def _load(cache_path: str, *, strict: bool = False) -> dict[str, Any]:
     try:
         with open(cache_path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
-    except (FileNotFoundError, OSError, ValueError):
+    except FileNotFoundError:
+        return _empty_cache()
+    except ValueError:
+        if strict:
+            raise DamagedStore(cache_path) from None
+        return _empty_cache()
+    except OSError:
+        if strict:
+            raise
         return _empty_cache()
 
-    raw = data.get("states")
+    raw = data.get("states") if isinstance(data, dict) else None
     if not isinstance(raw, dict):
+        if strict:
+            raise DamagedStore(cache_path)
         return _empty_cache()
 
     states: dict[str, dict[str, list[dict[str, Any]]]] = {}
     for source, by_state in raw.items():
         if not isinstance(source, str) or not isinstance(by_state, dict):
+            if strict:
+                raise DamagedStore(cache_path)
             continue
         cleaned_source: dict[str, list[dict[str, Any]]] = {}
         for state in STATES:
             entries = by_state.get(state)
             if not isinstance(entries, list):
+                if strict and state in by_state:
+                    raise DamagedStore(cache_path)
                 continue
             cleaned = _clean_entries(state, entries)
             if cleaned:
@@ -417,6 +437,8 @@ def _get_verified_states(
     source: str,
     states: tuple[str, ...],
     base_dir: str,
+    *,
+    strict: bool = False,
 ) -> dict[str, list[str]]:
     """Verify state snapshots without holding the module lock while hashing.
 
@@ -426,7 +448,7 @@ def _get_verified_states(
     avoiding clobbering a writer that refreshed or replaced the entry.
     """
     with _LOCK:
-        cache = _load(cache_path)
+        cache = _load(cache_path, strict=strict)
         snapshots = {
             state: [dict(entry) for entry in cache["states"].get(source, {}).get(state, [])]
             for state in states
@@ -518,6 +540,7 @@ def get_hidden_listing_view(
     cache_path: str,
     source: str,
     base_dir: str,
+    *, strict: bool = False,
 ) -> tuple[list[str], set[str]]:
     """Everything a file listing needs about hidden state, from ONE load.
 
@@ -531,7 +554,7 @@ def get_hidden_listing_view(
     it still resolves.
     """
     with _LOCK:
-        cache = _load(cache_path)
+        cache = _load(cache_path, strict=strict)
         source_states = cache["states"].get(source, {})
         entries = [dict(entry) for entry in source_states.get("hidden", [])]
 
@@ -551,8 +574,8 @@ def get_hidden_listing_view(
 
 
 def get_all(cache_path: str, source: str, base_dir: str) -> dict[str, list[str]]:
-    """Read all three states at once, for client hydration."""
-    return _get_verified_states(cache_path, source, STATES, base_dir)
+    """Read all states for client hydration, or report damaged visibility data."""
+    return _get_verified_states(cache_path, source, STATES, base_dir, strict=True)
 
 
 def get_hidden_paths(cache_path: str, source: str) -> set[str]:
@@ -677,7 +700,7 @@ def set_state(cache_path: str, source: str, state: str, base_dir: str, path: str
     """
     if state not in STATES:
         return False
-    normalized = _normalize_path(path)
+    normalized = normalize_rel_path(path)
     if not normalized:
         return False
 
@@ -774,6 +797,18 @@ def set_state(cache_path: str, source: str, state: str, base_dir: str, path: str
                     legacy_sha_val,
                     target_is_dir,
                 )
+            elif state in ("hidden", "unhidden"):
+                # Hiding withdraws any unhide override and vice versa: the two
+                # are opposite answers to the same question.
+                other = "unhidden" if state == "hidden" else "hidden"
+                _remove_entry(
+                    source_states,
+                    other,
+                    normalized,
+                    content_id_val,
+                    legacy_sha_val,
+                    target_is_dir,
+                )
         else:
             _remove_entry(
                 source_states,
@@ -818,7 +853,7 @@ def plan_remove_path(
     If a tracked file moved externally and a replacement reused its old path,
     the replacement is deleted without erasing the moved original's state.
     """
-    normalized = _normalize_path(path)
+    normalized = normalize_rel_path(path)
     if not normalized:
         return {}
     prefix = normalized + "/"
@@ -904,7 +939,7 @@ def remove_path(
     API deletes pass an identity-aware plan captured before filesystem removal.
     The path-only fallback remains for explicit administrative cleanup callers.
     """
-    normalized = _normalize_path(path)
+    normalized = normalize_rel_path(path)
     if not normalized:
         return
     prefix = normalized + "/"
@@ -964,8 +999,8 @@ def rename_path(
 ) -> None:
     """Remap a path (and descendants) across ALL three states on an in-app
     move/rename, so the fast path (size+mtime, no hash) keeps hitting."""
-    old = _normalize_path(old_path)
-    new = _normalize_path(new_path)
+    old = normalize_rel_path(old_path)
+    new = normalize_rel_path(new_path)
     if not old or not new or old == new:
         return
     prefix = old + "/"
@@ -1245,6 +1280,7 @@ def annotate_listing(
     base_dir: str,
     files: list[dict[str, Any]],
     hidden_set: set,
+    *, strict: bool = False,
 ) -> None:
     """Mutate `files` in place: set favorite/rejected/hiddenSelf/hidden flags,
     rediscovering entries whose file moved externally (matched by content
@@ -1253,7 +1289,7 @@ def annotate_listing(
     hashed, so inheritance stays purely path-based).
     """
     with _LOCK:
-        cache = _load(cache_path)
+        cache = _load(cache_path, strict=strict)
         source_states = cache["states"].get(source, {})
         source_activity = {
             path: dict(entry)
@@ -1279,7 +1315,7 @@ def annotate_listing(
     base = os.path.abspath(base_dir)
 
     for item in files:
-        rel = _normalize_path(item.get("path"))
+        rel = normalize_rel_path(item.get("path"))
         if not rel:
             continue
 
@@ -1428,7 +1464,7 @@ def migrate_legacy(
             for legacy_entry in entries:
                 if not isinstance(legacy_entry, dict):
                     continue
-                path = _normalize_path(legacy_entry.get("path"))
+                path = normalize_rel_path(legacy_entry.get("path"))
                 if not path:
                     continue
                 kind = legacy_entry.get("kind") if legacy_entry.get("kind") in ("file", "dir") else "file"
@@ -1492,7 +1528,7 @@ def migrate_legacy(
                     continue
                 bucket = hidden_sources_merged.setdefault(source, [])
                 for raw_path in paths:
-                    normalized = _normalize_path(raw_path)
+                    normalized = normalize_rel_path(raw_path)
                     if normalized and normalized not in bucket:
                         bucket.append(normalized)
 
@@ -1532,3 +1568,110 @@ def migrate_legacy(
             return False
         _save(cache_path, merged)
         return True
+
+
+# 3.4.0 kept each account's marks in its own ComfyUI user tree
+# (`<user>/mobile/file_state.json`); 3.5.0 keeps them beside the global store
+# as `file_state.u_<id>.json`. The old file is renamed, never deleted, so a
+# downgrade or a bad merge can still be recovered by hand.
+ACCOUNT_STORE_MIGRATED_SUFFIX = ".migrated-3.5.0"
+
+# Marks that can't coexist on one piece of content. When the two stores
+# disagree the 3.5.0 store wins, so a legacy mark is dropped if the new store
+# already holds it or its opposite.
+_EXCLUSIVE_WITH = {
+    "favorite": ("favorite", "reject"),
+    "reject": ("reject", "favorite"),
+    "hidden": ("hidden", "unhidden"),
+    "unhidden": ("unhidden", "hidden"),
+}
+
+
+def _merge_into(target: dict[str, Any], legacy: dict[str, Any]) -> bool:
+    """Union `legacy` into `target` in place; `target` wins every conflict."""
+    changed = False
+    for source, legacy_states in legacy["states"].items():
+        target_states = target["states"].setdefault(source, {})
+        taken = {
+            state: {_entry_identity(entry) for entry in target_states.get(state, [])}
+            for state in STATES
+        }
+        for state, entries in legacy_states.items():
+            if state not in _EXCLUSIVE_WITH:
+                continue
+            for entry in entries:
+                identity = _entry_identity(entry)
+                if any(identity in taken[other] for other in _EXCLUSIVE_WITH[state]):
+                    continue
+                target_states.setdefault(state, []).append(dict(entry))
+                taken[state].add(identity)
+                changed = True
+        if not target_states:
+            target["states"].pop(source, None)
+    target_activity = target.setdefault("activity", {})
+    for source, entries in legacy.get("activity", {}).items():
+        bucket = target_activity.setdefault(source, {})
+        for path, entry in entries.items():
+            if path not in bucket:
+                bucket[path] = dict(entry)
+                changed = True
+        if not bucket:
+            target_activity.pop(source, None)
+    return changed
+
+
+def _migrated_name(legacy_path: str) -> str:
+    candidate = legacy_path + ACCOUNT_STORE_MIGRATED_SUFFIX
+    counter = 1
+    while os.path.exists(candidate):
+        candidate = f"{legacy_path}{ACCOUNT_STORE_MIGRATED_SUFFIX}.{counter}"
+        counter += 1
+    return candidate
+
+
+def migrate_account_store(cache_path: str, legacy_path: str) -> bool:
+    """One-shot move of a 3.4.0 per-account store into its 3.5.0 home.
+
+    Merges the legacy marks into `cache_path` as a union in which the 3.5.0
+    store wins, saves, then renames the legacy file to
+    `file_state.json.migrated-3.5.0`. Idempotent: once the legacy file is
+    renamed there is nothing left to do, and a crash between the save and the
+    rename only repeats a merge whose entries are already present.
+
+    An unreadable store on either side aborts without touching anything, so a
+    corrupt file is never folded into (or overwritten by) the other. Returns
+    whether the legacy file was consumed.
+    """
+    if not legacy_path or os.path.abspath(legacy_path) == os.path.abspath(cache_path):
+        return False
+    with _LOCK:
+        if not os.path.isfile(legacy_path):
+            return False
+        try:
+            legacy = _load(legacy_path, strict=True)
+            target = _load(cache_path, strict=True)
+        except (OSError, ValueError):
+            return False
+        if _merge_into(target, legacy) or not os.path.exists(cache_path):
+            _save(cache_path, target)
+        os.replace(legacy_path, _migrated_name(legacy_path))
+        return True
+
+
+# --- public accessors for the viewer-scope policy module ---------------------
+#
+# mobile_viewer_scope consumes this module's matcher and raw hidden entries;
+# these names are its supported surface, so the underscored internals stay
+# free to move.
+
+is_hidden_by_prefix = _is_hidden_by_prefix
+migrated_name = _migrated_name
+lookup_and_match = _lookup_and_match
+
+
+def raw_hidden_entries(store_path, source, strict=True):
+    """Copies of one store's raw hidden entries, read under the lock."""
+    with _LOCK:
+        cache = _load(store_path, strict=strict)
+        return [dict(entry)
+                for entry in cache["states"].get(source, {}).get("hidden", [])]

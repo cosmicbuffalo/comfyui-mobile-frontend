@@ -1,733 +1,466 @@
-"""File browser & mutation routes.
+"""File browser routes.
 
-List, delete, state, hidden/favorites shims, move, mkdir, rename, and
-workflow-folder management. Split out of ``__init__.py`` — handler bodies
-are unchanged; only location and registration moved.
+List, delete, file state, move, mkdir and rename. What a
+viewer may see and change is decided in `mobile_files_scope`; the workflow
+and own-userdata routes are in `mobile_routes_workflows`.
 """
 
 import asyncio
+import functools
 import os
 import shutil
 
-import folder_paths
-import server
 import file_utils as _file_utils
 import mobile_auth as _mobile_auth
+import mobile_files_scope as _scope
 import mobile_file_state as _mobile_file_state
-import mobile_input_aliases as _mobile_input_aliases
 from aiohttp import web
-from file_utils import entry_matches_name_or_path, is_within_dir as _is_within_dir, list_files, safe_join as _safe_join
-from mobile_metadata import get_cached_prompt_text
+from file_utils import is_within_dir as _is_within_dir, safe_join as _safe_join
 from mobile_common import (
-    _ASSET_SOURCES,
-    _safe_int,
-    _source_base_dir,
+    ASSET_SOURCES as _ASSET_SOURCES,
+    json_errors,
+    source_base_dir as _source_base_dir,
 )
-def _may_modify(path: str, viewer=None) -> bool:
-    """Whether this viewer may write to a path.
-
-    A directory is writable when everything under it is: a delete or a move
-    that would take someone else's file with it is refused whole rather than
-    half-applied.
-    """
-    if not _mobile_auth.is_enabled():
-        return True
-    if not os.path.isdir(path):
-        return _mobile_auth.can_modify_file(path, user=viewer)
-    for root, dirs, files in os.walk(path):
-        # Folders are owned too: a subfolder someone else holds blocks it.
-        for name in [None, *dirs, *files]:
-            if not _mobile_auth.can_modify_file(root if name is None else os.path.join(root, name), user=viewer):
-                return False
-    return True
+from mobile_media_utils import safe_int as _safe_int
+from mobile_viewer_scope import (
+    hidden_file_paths,
+    is_admin as _is_admin,
+    set_hidden_with_override as _set_hidden_with_override,
+    viewer_file_state_path as _viewer_file_state_path,
+)
 
 
-def _tree_rel(path: str, base_dir: str) -> str:
-    return os.path.relpath(path, os.path.abspath(base_dir)).replace(os.sep, '/')
-
-
-def _file_state_path(request):
-    """This account's favorite/reject/hidden marks. Each account keeps its
-    own, resolved like /userdata; without accounts, and for the admin pinned to
-    ComfyUI's `default` tree, that is the one file there always was."""
-    return server.PromptServer.instance.user_manager.get_request_user_filepath(
-        request, 'mobile/file_state.json')
-
-
-def _may_mark(path: str) -> bool:
-    """Whether this viewer may favorite, reject or hide a path.
-
-    Marks are a declutter toggle rather than access control, so reading is the
-    bar: you may mark anything you can see, and nothing you cannot.
-    """
-    return not (_mobile_auth.is_enabled() and os.path.isfile(path)
-                and not _mobile_auth.can_read_file(path, user=_mobile_auth.current_user()))
-
-
-def _visible_states(state, base_dir, viewer):
-    """Drop marked files this viewer may not read: the marks are shared, and
-    their paths would otherwise list other accounts' files by name."""
-    def readable(rel):
-        full = os.path.join(base_dir, rel)
-        return not os.path.isfile(full) or _mobile_auth.can_read_file(full, user=viewer)
-    return {name: [rel for rel in paths if readable(rel)] for name, paths in state.items()}
-
-
-# How many files to look at before giving an unassigned folder the benefit of
-# the doubt. A folder is kept the moment one visible file is found, so this only
-# bounds the cost of folders holding nothing the viewer may see.
-_ISOLATED_FOLDER_SCAN_CAP = 400
-
-
-def _is_isolated(viewer) -> bool:
-    return bool(viewer) and 'isolated' in {
-        r.casefold() for r in (viewer.get('roles') or [])
-    }
-
-
-def _holds_anything_visible(dir_path: str, viewer) -> bool:
-    """Whether an unassigned folder holds a single file this viewer may read.
-
-    Folders without an ownership assignment pass through for ordinary accounts,
-    which is what keeps ad-hoc subfolders navigable. An `isolated` account is
-    the exception -- the role means "sees only its own", and a folder whose
-    every file is refused should not sit in the listing advertising its name.
-    """
-    seen = 0
-    for root, _dirs, files in os.walk(dir_path):
-        for name in files:
-            if seen >= _ISOLATED_FOLDER_SCAN_CAP:
-                return True
-            seen += 1
-            if _mobile_auth.can_read_file(os.path.join(root, name), user=viewer):
-                return True
-    # An empty folder holds nothing to hide, and hiding it breaks the one that
-    # matters most: a folder the viewer has just made, which is empty by
-    # definition and would vanish the moment it was created.
-    return seen == 0
-
-
-def _is_admin(viewer) -> bool:
-    return bool(viewer) and 'admin' in {
-        r.casefold() for r in (viewer.get('roles') or [])
-    }
-
-
-def _filter_by_ownership(results, source, base_dir, viewer, include_shared):
-    """Drop what this viewer may not see, and badge what is left.
-
-    Files are filtered by the same rule that guards their bytes, so a listing
-    can never name a file the viewer would be refused. Folders carry
-    assignments of their own — the nearest assigned ancestor decides, and an
-    unassigned folder passes through, which keeps ad-hoc subfolders navigable.
-
-    A no-op when the auth node is absent: `is_enabled()` is False and the
-    listing behaves exactly as it did before.
-    """
-    if not _mobile_auth.is_enabled():
-        return results
-
-    viewer_is_admin = _is_admin(viewer)
-    files = [r for r in results if r.get('type') != 'dir']
-    by_path = {os.path.join(base_dir, r['path']): r for r in files}
-
-    if source == 'output':
-        # Outputs: ownership is the boundary, and unowned is admin-only.
-        allowed = set(_mobile_auth.filter_files(list(by_path), user=viewer))
-    elif viewer_is_admin:
-        allowed = set(by_path)
-    else:
-        # Inputs and temp invert the unowned rule: the pre-existing shared pool
-        # stays visible (hiding it would empty every LoadImage picker), and
-        # only another user's private upload drops out. An `isolated` account
-        # is the exception again -- the shared pool is still other people's
-        # files, and the role says it sees only its own.
-        viewer_is_isolated = _is_isolated(viewer)
-        allowed = set()
-        for full_path in by_path:
-            badge = _mobile_auth.badge_for_file(full_path, user=viewer)
-            if viewer_is_isolated:
-                if badge and badge.get('owned'):
-                    allowed.add(full_path)
-                continue
-            if (badge and not badge.get('owned') and not badge.get('globe')
-                    and badge.get('avatarUserId')):
-                continue
-            allowed.add(full_path)
-
-    # A soft delete is gone from THIS viewer's filesystem: a non-owner's delete
-    # lands there rather than on disk, and honoring it is what makes it real.
-    allowed -= set(_mobile_auth.virtually_deleted_paths(list(allowed), user=viewer))
-
-    for full_path, entry in by_path.items():
-        if full_path not in allowed:
-            continue
-        badge = _mobile_auth.badge_for_file(full_path, user=viewer)
-        if badge:
-            entry['ownership'] = badge
-        # Sharing not opted into: drop everything that is not the viewer's own.
-        # Admins always see all — they are operating, not browsing.
-        if (not include_shared and source == 'output' and not viewer_is_admin
-                and badge and not badge.get('owned')):
-            allowed.discard(full_path)
-
-    dir_entries = [r for r in results if r.get('type') == 'dir']
-    dropped_dirs = set()
-    if dir_entries and source in ('output', 'input'):
-        dir_badges = _mobile_auth.folder_badges(
-            [r['path'] for r in dir_entries], tree=source, user=viewer)
-        viewer_is_isolated = _is_isolated(viewer)
-        for r in dir_entries:
-            badge = dir_badges.get(r['path'])
-            if not badge:
-                # No verdict: normally pass through. For an isolated viewer,
-                # keep it only if there is something inside to come for.
-                if viewer_is_isolated and not _holds_anything_visible(
-                        os.path.join(base_dir, r['path']), viewer):
-                    dropped_dirs.add(r['path'])
-                continue
-            if not badge.get('visible'):
-                dropped_dirs.add(r['path'])
-                continue
-            if (not include_shared and source == 'output'
-                    and not viewer_is_admin and not badge.get('owned')):
-                dropped_dirs.add(r['path'])
-                continue
-            r['ownership'] = {
-                'globe': badge.get('globe', False),
-                'owned': badge.get('owned', False),
-                'avatarUserId': badge.get('avatarUserId'),
-            }
-
-    return [
-        r for r in results
-        if (r.get('type') == 'dir' and r['path'] not in dropped_dirs)
-        or (r.get('type') != 'dir'
-            and os.path.join(base_dir, r['path']) in allowed)
-    ]
-
-
+@json_errors
 async def api_list_files(request):
-    try:
-        state_path = _file_state_path(request)
-        query = request.rel_url.query
-        source = query.get('source', 'output')
-        if source not in _ASSET_SOURCES:
-            return web.json_response({"error": "source must be output/input/temp"}, status=400)
-        base_dir = _source_base_dir(source)
-        subpath = query.get('path', '')
-        recursive = query.get('recursive', 'false').lower() == 'true'
-        dirs_only = query.get('dirsOnly', 'false').lower() == 'true'
-        show_hidden = query.get('showHidden', 'false').lower() == 'true'
-        search = query.get('search', '').lower()
-        prompt_search = query.get('prompt', '').lower()
-        # `q` is a combined-search query that matches filename OR embedded
-        # prompt JSON. Implies recursion. Used by the outputs panel's
-        # "search prompts" submit flow so a single query string finds
-        # results across both naming conventions and prompt content.
-        combined_search = query.get('q', '').lower()
-        start_date = query.get('startDate') # ms timestamp
-        end_date = query.get('endDate')     # ms timestamp
-        limit = _safe_int(query.get('limit'), 0)
-        offset = _safe_int(query.get('offset'), 0)
+    query = request.rel_url.query
+    source = query.get('source', 'output')
+    if source not in _ASSET_SOURCES:
+        return web.json_response({"error": "source must be output/input/temp"}, status=400)
+    base_dir = _source_base_dir(source)
+    subpath = query.get('path', '')
+    recursive = query.get('recursive', 'false').lower() == 'true'
+    dirs_only = query.get('dirsOnly', 'false').lower() == 'true'
+    show_hidden = query.get('showHidden', 'false').lower() == 'true'
+    if not _mobile_auth.can_manage_hidden():
+        show_hidden = False
+    search = query.get('search', '').lower()
+    prompt_search = query.get('prompt', '').lower()
+    # `q` is a combined-search query that matches filename OR embedded
+    # prompt JSON. Implies recursion. Used by the outputs panel's
+    # "search prompts" submit flow so a single query string finds
+    # results across both naming conventions and prompt content.
+    combined_search = query.get('q', '').lower()
+    start_date = query.get('startDate') # ms timestamp
+    end_date = query.get('endDate')     # ms timestamp
+    limit = _safe_int(query.get('limit'), 0)
+    offset = _safe_int(query.get('offset'), 0)
 
-        include_shared = query.get('includeShared', 'true').lower() != 'false'
+    include_shared = query.get('includeShared', 'true').lower() != 'false'
 
-        # Security check for path traversal
-        target_path = _safe_join(base_dir, subpath)
-        if target_path is None:
-            return web.json_response({"error": "Access denied"}, status=403)
+    # Security check for path traversal
+    target_path = _safe_join(base_dir, subpath)
+    if target_path is None:
+        return web.json_response({"error": "Access denied"}, status=403)
 
-        # Resolved HERE rather than inside the listing thread: the auth node
-        # reads the viewer from a ContextVar, and run_in_executor does not
-        # propagate one — resolving it there yields None, which the ownership
-        # filter reads as "hide everything". None here just means auth is off.
-        viewer = _mobile_auth.current_user()
+    # Resolved HERE rather than inside the listing thread: the auth node
+    # reads the viewer from a ContextVar, and run_in_executor does not
+    # propagate one — resolving it there yields None, which the ownership
+    # filter reads as "hide everything". None here just means auth is off.
+    viewer = _mobile_auth.current_user()
 
-        if not os.path.exists(target_path):
-            return web.json_response({"error": "Path not found"}, status=404)
+    if not os.path.exists(target_path):
+        return web.json_response({"error": "Path not found"}, status=404)
 
-        # All of the filesystem work below — the recursive walk in list_files,
-        # the per-file PNG-metadata reads for prompt/combined search, and the
-        # hidden-state pass — is synchronous and can be heavy on a large
-        # outputs folder. Run it in a thread so it never blocks the aiohttp
-        # event loop (which would freeze queue progress, websockets, and every
-        # other client for the duration of a search/listing).
-        def _build_listing():
-            # Manual hidden-state needs to be known before list_files walks
-            # the tree so recursive folder counts exclude hidden descendants
-            # in the same way the final listing does.
-            # Only verified current hidden paths may be used to pre-filter
-            # exact files. Directory inheritance remains path-based via
-            # hidden_set, while a replaced file at an old hidden path is
-            # retained for content-aware annotation below.
-            # One load, one verification pass: the verified paths pre-filter
-            # exact files while the directory paths carry inheritance, and
-            # fetching them separately parsed the state file twice per
-            # listing (it reaches 350KB+ on a well-used install).
-            verified_hidden, hidden_set = _mobile_file_state.get_hidden_listing_view(
-                state_path,
-                source,
-                base_dir,
-            )
-            verified_hidden_set = set(verified_hidden)
-            # `search` already filters by filename inside list_files. For the
-            # combined `q` case we want the union (filename OR prompt match),
-            # so don't pre-filter by filename here — apply both checks after.
-            results = list_files(
-                base_dir, target_path,
-                recursive=recursive or bool(prompt_search) or bool(combined_search),
-                show_hidden=show_hidden,
-                search='' if combined_search else search,
-                start_date=start_date,
-                end_date=end_date,
-                dirs_only=dirs_only,
-                hidden_paths=verified_hidden_set
-            )
-            if source == 'input':
-                # Alias files must remain at the input root so stock Load Image
-                # accepts them, but they are implementation details and should
-                # never be moved or deleted through the mobile file browser.
-                results = [
-                    r for r in results
-                    if not (r.get('path') or '').startswith(_mobile_input_aliases.ALIAS_PREFIX)
-                ]
+    # All of the filesystem work below — the recursive walk in list_files,
+    # the per-file PNG-metadata reads for prompt/combined search, and the
+    # hidden-state pass — is synchronous and can be heavy on a large
+    # outputs folder. Run it in a thread so it never blocks the aiohttp
+    # event loop (which would freeze queue progress, websockets, and every
+    # other client for the duration of a search/listing).
+    def _build_listing():
+        results = _scope.scoped_listing(
+            source, base_dir, target_path, subpath, viewer,
+            recursive=recursive, dirs_only=dirs_only,
+            show_hidden=show_hidden, include_shared=include_shared,
+            search=search, prompt_search=prompt_search,
+            combined_search=combined_search,
+            start_date=start_date, end_date=end_date)
+        if results is None:
+            return None, 0
+        total = len(results)
+        if limit > 0:
+            results = results[offset:offset+limit]
+        return results, total
 
-            # Additional prompt search filter (requires reading image metadata).
-            # Backed by an mtime-keyed in-memory cache so repeat searches don't
-            # re-open every file. Matches the lowercased prompt JSON text as a
-            # substring against the lowercased query.
-            if prompt_search:
-                results = [
-                    r for r in results
-                    if prompt_search in get_cached_prompt_text(os.path.join(base_dir, r['path']))
-                ]
+    loop = asyncio.get_event_loop()
+    results, total = await loop.run_in_executor(None, _build_listing)
+    if results is None:
+        return web.json_response({"error": "not_found"}, status=404)
 
-            # Combined search: filename OR prompt JSON match.
-            if combined_search:
-                def matches_combined(entry):
-                    if entry_matches_name_or_path(entry, combined_search, subpath):
-                        return True
-                    return combined_search in get_cached_prompt_text(
-                        os.path.join(base_dir, entry['path'])
-                    )
-                results = [r for r in results if matches_combined(r)]
+    return web.json_response({
+        "files": results,
+        "total": total,
+        "offset": offset,
+        "limit": limit
+    })
 
-            # Dot-prefixed segments are always hidden, independent of any
-            # manual state — annotate this first so it's visible even when
-            # show_hidden=True (list_files already excludes dot-hidden
-            # entries when show_hidden=False, so this only ever matters for
-            # display in the show_hidden=True case).
-            for r in results:
-                rel = r.get('path', '')
-                if rel and any(seg.startswith('.') for seg in rel.split('/')):
-                    r['hidden'] = True
 
-            # Single content-hash-aware pass: sets favorite/rejected/
-            # hiddenSelf/hidden flags, rediscovers entries whose file moved
-            # externally, and applies hidden's folder inheritance via
-            # hidden_set. Do not prune missing paths here: a listing is a
-            # read, and folders can be transiently absent while external
-            # tools move/mount/generate them.
-            _mobile_file_state.annotate_listing(
-                state_path,
-                source,
-                base_dir,
-                results,
-                hidden_set,
-            )
-            if not show_hidden:
-                results = [r for r in results if not r.get('hidden')]
-
-            # Ownership last: everything above it is presentation, this is the
-            # access boundary. Without it the listing walks the tree off disk
-            # and hands every account the whole thing — names, sizes and folder
-            # structure — even though the bytes behind them are refused.
-            results = _filter_by_ownership(results, source, base_dir, viewer,
-                                           include_shared)
-
-            total = len(results)
-            if limit > 0:
-                results = results[offset:offset+limit]
-            return results, total
-
-        loop = asyncio.get_event_loop()
-        results, total = await loop.run_in_executor(None, _build_listing)
-
-        return web.json_response({
-            "files": results,
-            "total": total,
-            "offset": offset,
-            "limit": limit
-        })
-    except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
-
+@json_errors
 async def api_delete_file(request):
-    try:
-        state_path = _file_state_path(request)
-        data = await request.json()
-        filepath = data.get('path')
-        source = data.get('source', 'output')
-        if not filepath:
-            return web.json_response({"error": "No path provided"}, status=400)
-        if source not in _ASSET_SOURCES:
-            return web.json_response({"error": "source must be output/input/temp"}, status=400)
-        
-        base_dir = _source_base_dir(source)
-        target_path = _safe_join(base_dir, filepath)
+    data = await request.json()
+    filepath = data.get('path')
+    source = data.get('source', 'output')
+    if not filepath:
+        return web.json_response({"error": "No path provided"}, status=400)
+    if source not in _ASSET_SOURCES:
+        return web.json_response({"error": "source must be output/input/temp"}, status=400)
+    
+    base_dir = _source_base_dir(source)
+    target_path = _safe_join(base_dir, filepath)
 
-        if target_path is None:
-            return web.json_response({"error": "Access denied"}, status=403)
-        
-        # Refuse to delete the source root itself ({"path": "."} resolves
-        # to the base dir and would rmtree the whole output/input tree).
-        if os.path.realpath(target_path) == os.path.realpath(base_dir):
-            return web.json_response({"error": "Access denied"}, status=403)
+    if target_path is None:
+        return web.json_response({"error": "Access denied"}, status=403)
+    
+    # Refuse to delete the source root itself ({"path": "."} resolves
+    # to the base dir and would rmtree the whole output/input tree).
+    if os.path.realpath(target_path) == os.path.realpath(base_dir):
+        return web.json_response({"error": "Access denied"}, status=403)
 
-        # Ownership, not just path traversal: without this any signed-in
-        # account could delete another user's outputs through this endpoint.
-        if not _may_modify(target_path, _mobile_auth.current_user()):
-            return web.json_response({"error": "Access denied"}, status=403)
+    # Ownership, not just path traversal: without this any signed-in
+    # account could delete another user's outputs through this endpoint.
+    #
+    # Not owning it is not the end of the story, though. "Delete" on a file
+    # someone shared with you should do what you asked from *your* point of
+    # view — it leaves your listings and never comes back — without
+    # destroying somebody else's bytes. That is a virtual delete, and it is
+    # the difference between a working Delete button and one that 403s on
+    # half the gallery.
+    _delete_viewer = _mobile_auth.current_user()
+    # Resolve the store HERE, on the loop: the executor below has no
+    # auth ContextVar, so resolving it there silently yields the
+    # global (admin) store and this user's delete would edit somebody
+    # else's marks.
+    _delete_state_path = _viewer_file_state_path(_delete_viewer)
+    loop = asyncio.get_event_loop()
 
-        def _delete_target():
-            # Recursive folder deletes are O(files) of disk work; run off
-            # the event loop so they don't freeze every other request
-            # (including generation progress websockets).
-            if not os.path.exists(target_path):
-                return False
-            removal_plan = _mobile_file_state.plan_remove_path(
-                state_path,
-                source,
-                base_dir,
-                filepath,
-            )
-            if os.path.isdir(target_path):
-                shutil.rmtree(target_path)
-                _mobile_auth.folder_deleted(_tree_rel(target_path, base_dir), tree=source)
-            else:
-                os.remove(target_path)
-            # Remove only identities verified at this path before deletion.
-            # A moved original whose old name was reused keeps its state.
-            _mobile_file_state.remove_path(
-                state_path,
-                source,
-                filepath,
-                removal_plan,
-            )
-            return True
+    verdict = await loop.run_in_executor(
+        None, _scope.delete_verdict, target_path, _delete_viewer)
+    if verdict == "virtual":
+        # Hidden for this viewer; the file itself is untouched.
+        return web.json_response({"success": True, "virtual": True})
+    if verdict == "denied":
+        return web.json_response({"error": "Access denied"}, status=403)
 
-        loop = asyncio.get_event_loop()
-        deleted = await loop.run_in_executor(None, _delete_target)
-        if deleted:
-            return web.json_response({"success": True})
-        return web.json_response({"error": "File not found"}, status=404)
-    except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
-
-async def api_get_file_state(request):
-    try:
-        state_path = _file_state_path(request)
-        source = request.rel_url.query.get('source', 'output')
-        if source not in _ASSET_SOURCES:
-            return web.json_response({"error": "source must be output/input/temp"}, status=400)
-        base_dir = _source_base_dir(source)
-        loop = asyncio.get_event_loop()
-        state = await loop.run_in_executor(
-            None,
-            _mobile_file_state.get_all,
-            state_path,
+    def _delete_target():
+        # Recursive folder deletes are O(files) of disk work; run off
+        # the event loop so they don't freeze every other request
+        # (including generation progress websockets).
+        if not os.path.exists(target_path):
+            return False
+        removal_plan = _mobile_file_state.plan_remove_path(
+            _delete_state_path,
             source,
             base_dir,
+            filepath,
         )
-        if _mobile_auth.is_enabled():
-            state = await loop.run_in_executor(
-                None, _visible_states, state, base_dir, _mobile_auth.current_user())
-        return web.json_response(state)
-    except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        # Sweep soft-delete tombstones while the bytes are still readable
+        # for hashing — a future byte-identical file starts clean instead
+        # of being born already-hidden for whoever hid the old one.
+        # Identities while the bytes are still there, for the auth node
+        # to release each file's ownership once it is gone. Hashed only
+        # when the node will take them.
+        release = _mobile_auth.releases_deleted_files()
+        identities = {}
 
-async def api_set_file_state(request):
-    try:
-        state_path = _file_state_path(request)
-        data = await request.json()
-        path = data.get('path')
-        source = data.get('source', 'output')
-        state = data.get('state')
-        value = data.get('value')
-        if not path:
-            return web.json_response({"error": "No path provided"}, status=400)
-        if state not in _mobile_file_state.STATES:
-            return web.json_response({"error": "state must be one of favorite/reject/hidden"}, status=400)
-        if not isinstance(value, bool):
-            return web.json_response({"error": "value must be a boolean"}, status=400)
-        if source not in _ASSET_SOURCES:
-            return web.json_response({"error": "source must be output/input/temp"}, status=400)
-        base_dir = _source_base_dir(source)
-        target_path = _safe_join(base_dir, path)
-        if target_path is None or not _may_mark(target_path):
-            return web.json_response({"error": "Access denied"}, status=403)
-        loop = asyncio.get_event_loop()
-        applied = await loop.run_in_executor(
-            None,
-            _mobile_file_state.set_state,
-            state_path,
-            source,
-            state,
-            base_dir,
-            path,
-            value,
-        )
-        if not applied:
-            if state == 'reject' and os.path.isdir(target_path):
-                return web.json_response({"error": "Directories cannot be rejected"}, status=400)
-            return web.json_response(
-                {"error": "File is not ready or changed while being read; retry"},
-                status=409,
-            )
-        return web.json_response({"ok": True})
-    except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        def _note_identity(path):
+            if not release:
+                return
+            try:
+                identities[path] = _mobile_file_state.content_id(path)
+            except (OSError, ValueError):
+                pass
 
-# --- Temporary back-compat shims for the old three routes (§7/§14 of the
-# file-state spec) — forward to the unified module so a stale client or
-# bookmarked call keeps working across the transition. Remove once no
-# shipped client calls them.
-async def api_set_hidden(request):
-    try:
-        state_path = _file_state_path(request)
-        data = await request.json()
-        path = data.get('path')
-        source = data.get('source', 'output')
-        hidden = bool(data.get('hidden'))
-        if not path:
-            return web.json_response({"error": "No path provided"}, status=400)
-        if source not in _ASSET_SOURCES:
-            return web.json_response({"error": "source must be output/input/temp"}, status=400)
-        base_dir = _source_base_dir(source)
-        target_path = _safe_join(base_dir, path)
-        if target_path is None or not _may_mark(target_path):
-            return web.json_response({"error": "Access denied"}, status=403)
-        loop = asyncio.get_event_loop()
-        applied = await loop.run_in_executor(
-            None,
-            _mobile_file_state.set_state,
-            state_path,
+        if os.path.isdir(target_path):
+            for _dirpath, _, _names in os.walk(target_path):
+                for _name in _names:
+                    _mobile_auth.clear_virtual_deletes(
+                        os.path.join(_dirpath, _name))
+                    _note_identity(os.path.join(_dirpath, _name))
+            shutil.rmtree(target_path)
+            _mobile_auth.folder_deleted(_scope.tree_rel(target_path, base_dir), tree=source)
+        else:
+            _mobile_auth.clear_virtual_deletes(target_path)
+            _note_identity(target_path)
+            os.remove(target_path)
+        for _path, _identity in identities.items():
+            _mobile_auth.file_deleted(_path, _identity)
+        # Remove only identities verified at this path before deletion.
+        # A moved original whose old name was reused keeps its state.
+        _mobile_file_state.remove_path(
+            _delete_state_path,
             source,
-            'hidden',
-            base_dir,
-            path,
-            hidden,
+            filepath,
+            removal_plan,
         )
-        if not applied:
-            return web.json_response(
-                {"error": "File is not ready or changed while being read; retry"},
-                status=409,
-            )
+        return True
+
+    deleted = await loop.run_in_executor(None, _delete_target)
+    if deleted:
         return web.json_response({"success": True})
-    except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+    return web.json_response({"error": "File not found"}, status=404)
 
-async def api_get_file_favorites(request):
-    try:
-        state_path = _file_state_path(request)
-        source = request.rel_url.query.get('source', 'output')
-        if source not in _ASSET_SOURCES:
-            return web.json_response({"error": "source must be output/input/temp"}, status=400)
-        base_dir = _source_base_dir(source)
-        loop = asyncio.get_event_loop()
-        favorites = await loop.run_in_executor(
-            None,
-            _mobile_file_state.get_paths,
-            state_path,
-            source,
-            'favorite',
-            base_dir,
-        )
-        if _mobile_auth.is_enabled():
-            favorites = (await loop.run_in_executor(
-                None, _visible_states, {'favorite': favorites}, base_dir,
-                _mobile_auth.current_user()))['favorite']
-        return web.json_response({"favorites": favorites})
-    except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
 
-async def api_set_file_favorite(request):
-    try:
-        state_path = _file_state_path(request)
-        data = await request.json()
-        path = data.get('path')
-        source = data.get('source', 'output')
-        favorite = data.get('favorite')
-        if not path:
-            return web.json_response({"error": "No path provided"}, status=400)
-        if not isinstance(favorite, bool):
-            return web.json_response({"error": "favorite must be a boolean"}, status=400)
-        if source not in _ASSET_SOURCES:
-            return web.json_response({"error": "source must be output/input/temp"}, status=400)
-        base_dir = _source_base_dir(source)
-        target_path = _safe_join(base_dir, path)
-        if target_path is None or not _may_mark(target_path):
-            return web.json_response({"error": "Access denied"}, status=403)
-        loop = asyncio.get_event_loop()
-        applied = await loop.run_in_executor(
-            None,
-            _mobile_file_state.set_state,
-            state_path,
-            source,
-            'favorite',
-            base_dir,
-            path,
-            favorite,
-        )
-        if not applied:
-            return web.json_response(
-                {"error": "File is not ready or changed while being read; retry"},
-                status=409,
-            )
-        favorites = await loop.run_in_executor(
-            None,
-            _mobile_file_state.get_paths,
-            state_path,
-            source,
-            'favorite',
-            base_dir,
-        )
-        if _mobile_auth.is_enabled():
-            favorites = (await loop.run_in_executor(
-                None, _visible_states, {'favorite': favorites}, base_dir,
-                _mobile_auth.current_user()))['favorite']
-        return web.json_response({"favorites": favorites})
-    except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+@json_errors
+async def api_get_file_state(request):
+    source = request.rel_url.query.get('source', 'output')
+    if source not in _ASSET_SOURCES:
+        return web.json_response({"error": "source must be output/input/temp"}, status=400)
+    base_dir = _source_base_dir(source)
+    viewer = _mobile_auth.current_user()
+    loop = asyncio.get_event_loop()
+    state = await loop.run_in_executor(
+        None,
+        _mobile_file_state.get_all,
+        _viewer_file_state_path(viewer),
+        source,
+        base_dir,
+    )
+    if _mobile_auth.is_enabled():
+        state = await loop.run_in_executor(
+            None, _scope.visible_states, state, base_dir, viewer)
+    if not _mobile_auth.can_manage_hidden(viewer):
+        state.pop('hidden', None)
+        state.pop('unhidden', None)
+        paths = [os.path.join(base_dir, path) for entries in state.values() for path in entries]
+        forbidden = await loop.run_in_executor(None, hidden_file_paths, paths, viewer)
+        state = {key: [path for path in entries if os.path.join(base_dir, path) not in forbidden]
+                 for key, entries in state.items()}
+    return web.json_response(state)
 
+
+@json_errors
+async def api_set_file_state(request):
+    data = await request.json()
+    path = data.get('path')
+    source = data.get('source', 'output')
+    state = data.get('state')
+    value = data.get('value')
+    if state in ('hidden', 'unhidden') and not _mobile_auth.can_manage_hidden():
+        return web.json_response({"error": "hidden_controls_forbidden"}, status=403)
+    if not path:
+        return web.json_response({"error": "No path provided"}, status=400)
+    if state not in _mobile_file_state.STATES:
+        return web.json_response({"error": "state must be one of favorite/reject/hidden"}, status=400)
+    if not isinstance(value, bool):
+        return web.json_response({"error": "value must be a boolean"}, status=400)
+    if source not in _ASSET_SOURCES:
+        return web.json_response({"error": "source must be output/input/temp"}, status=400)
+    base_dir = _source_base_dir(source)
+    target_path = _safe_join(base_dir, path)
+    if target_path is None:
+        return web.json_response({"error": "Access denied"}, status=403)
+    viewer = _mobile_auth.current_user()
+    loop = asyncio.get_event_loop()
+    if not await loop.run_in_executor(None, _scope.may_mark, target_path, viewer):
+        return web.json_response({"error": "Access denied"}, status=403)
+    setter = (_set_hidden_with_override if state == 'hidden'
+              else _mobile_file_state.set_state)
+    applied = await loop.run_in_executor(
+        None,
+        setter,
+        _viewer_file_state_path(viewer),
+        source,
+        state,
+        base_dir,
+        path,
+        value,
+    )
+    if not applied:
+        if state == 'reject' and os.path.isdir(target_path):
+            return web.json_response({"error": "Directories cannot be rejected"}, status=400)
+        if not os.path.lexists(target_path):
+            return web.json_response({"error": "File not found"}, status=404)
+        return web.json_response(
+            {"error": "File is not ready or changed while being read; retry"},
+            status=409,
+        )
+    return web.json_response({"ok": True})
+
+
+@json_errors
 async def api_move_files(request):
-    try:
-        state_path = _file_state_path(request)
-        data = await request.json()
-        sources = data.get('sources')
-        destination = data.get('destination', '')
-        source = data.get('source', 'output')
-        resolutions = data.get('resolutions')
-        if not isinstance(resolutions, dict):
-            resolutions = {}
-        if not sources or not isinstance(sources, list):
-            return web.json_response({"error": "No sources provided"}, status=400)
+    data = await request.json()
+    sources = data.get('sources')
+    destination = data.get('destination', '')
+    source = data.get('source', 'output')
+    resolutions = data.get('resolutions')
+    if not isinstance(resolutions, dict):
+        resolutions = {}
+    if not sources or not isinstance(sources, list):
+        return web.json_response({"error": "No sources provided"}, status=400)
 
-        base_dir = _source_base_dir(source)
-        dest_path = _safe_join(base_dir, destination)
-        if dest_path is None:
+    base_dir = _source_base_dir(source)
+    dest_path = _safe_join(base_dir, destination)
+    if dest_path is None:
+        return web.json_response({"error": "Access denied"}, status=403)
+    move_viewer = _mobile_auth.current_user()
+    loop = asyncio.get_running_loop()
+    if not os.path.exists(dest_path) or not await loop.run_in_executor(
+            None, _scope.may_name_asset, dest_path, source, base_dir, move_viewer):
+        return web.json_response({"error": "Destination not found"}, status=404)
+    if not os.path.isdir(dest_path):
+        return web.json_response({"error": "Destination must be a folder"}, status=400)
+
+    # Validate every path on the loop; do the disk work in an executor —
+    # a move can degrade to a full copy+delete across mounts and would
+    # otherwise block every other request for its duration.
+    asset_source = source
+    move_specs = []
+    for rel in sources:
+        src_path = _safe_join(base_dir, rel)
+        if src_path is None:
             return web.json_response({"error": "Access denied"}, status=403)
-        if not os.path.exists(dest_path):
-            return web.json_response({"error": "Destination not found"}, status=404)
-        if not os.path.isdir(dest_path):
-            return web.json_response({"error": "Destination must be a folder"}, status=400)
+        move_specs.append((rel, src_path))
+
+    def _first_unmovable():
+        # Off the loop: deciding ownership hashes every named file (and
+        # walks named folders), so a bulk move of a hundred items would
+        # otherwise stall every other request for the whole scan.
         # Moving into a folder writes to it: not into another account's.
         if (_mobile_auth.is_enabled()
-                and not _mobile_auth.can_modify_file(dest_path, user=_mobile_auth.current_user())):
-            return web.json_response({"error": "Access denied"}, status=403)
+                and not _mobile_auth.can_modify_file(dest_path, user=move_viewer)):
+            return destination
+        for _rel, _src_path in move_specs:
+            if (not _scope.may_modify(_src_path, move_viewer)
+                    or (os.path.exists(_src_path) and not _scope.may_name_asset(
+                        _src_path, asset_source, base_dir, move_viewer))):
+                return _rel
+            target = os.path.join(dest_path, os.path.basename(_src_path))
+            if _mobile_auth.is_enabled() and _file_utils._replaces_destination_file(
+                    dest_path, os.path.basename(_src_path), _src_path):
+                if not _scope.may_name_asset(target, asset_source, base_dir, move_viewer):
+                    return _rel
+        return None
 
-        # Validate every path on the loop; do the disk work in an executor —
-        # a move can degrade to a full copy+delete across mounts and would
-        # otherwise block every other request for its duration.
-        asset_source = source
-        move_specs = []
-        move_viewer = _mobile_auth.current_user()
-        for rel in sources:
-            src_path = _safe_join(base_dir, rel)
-            if src_path is None:
-                return web.json_response({"error": "Access denied"}, status=403)
-            if not _may_modify(src_path, move_viewer):
-                return web.json_response({"error": "Access denied"}, status=403)
-            move_specs.append((rel, src_path))
+    denied = await loop.run_in_executor(None, _first_unmovable)
+    if denied is not None:
+        return web.json_response({"error": "Access denied"}, status=403)
 
-        # One planning pass decides every final name; the move pass just
-        # executes it. Keeping the "what would collide" and "what actually
-        # lands where" answers in one function is what stops the two from
-        # ever drifting apart.
-        loop = asyncio.get_event_loop()
-        plan, conflicts = await loop.run_in_executor(
-            None, _file_utils.plan_moves, move_specs, dest_path, resolutions
-        )
-        if conflicts:
-            # Nothing has been moved yet. The client collects a resolution
-            # per conflicting path and resubmits the whole request.
-            return web.json_response({"error": "conflict", "conflicts": conflicts}, status=409)
+    # Resolve the store on the loop — the executor has no auth
+    # ContextVar, so resolving it inside _move_all would rewrite the
+    # global (admin) store instead of this viewer's.
+    _move_state_path = _viewer_file_state_path(move_viewer)
 
-        def _move_all():
-            for rel, src_path, basename in plan:
-                if not os.path.exists(src_path):
-                    continue
-                target = os.path.join(dest_path, basename)
-                moved_folder = os.path.isdir(src_path)
-                shutil.move(src_path, target)
-                if moved_folder:
-                    _mobile_auth.folder_moved(_tree_rel(src_path, base_dir), _tree_rel(target, base_dir), tree=asset_source)
-                # Keep hidden state attached to the item across the move.
-                new_rel = os.path.relpath(target, os.path.abspath(base_dir))
-                _mobile_file_state.rename_path(
-                    state_path,
-                    asset_source,
-                    rel,
-                    new_rel,
-                    base_dir,
-                )
+    # One planning pass decides every final name; the move pass just
+    # executes it. Keeping the "what would collide" and "what actually
+    # lands where" answers in one function is what stops the two from
+    # ever drifting apart.
+    def _plan():
+        # Only a file's owner replaces it: a name taken by a file that is not
+        # the viewer's (another account's, or nobody's; an admin included)
+        # is never a conflict to ask about, the moved file takes a new name.
+        chosen = dict(resolutions)
+        for rel, src_path in move_specs:
+            target = os.path.join(dest_path, os.path.basename(src_path))
+            if (_file_utils._replaces_destination_file(dest_path, os.path.basename(src_path), src_path)
+                    and not _mobile_auth.owns_file(target, user=move_viewer)):
+                chosen[rel] = 'rename'
+        plan, conflicts = _file_utils.plan_moves(move_specs, dest_path, chosen)
+        for rel, src_path, basename in plan:
+            if chosen.get(rel) != 'overwrite':
+                continue
+            target = os.path.join(dest_path, basename)
+            if not _file_utils._replaces_destination_file(dest_path, basename, src_path):
+                continue
+            if not _scope.may_name_asset(target, asset_source, base_dir, move_viewer):
+                return "denied", None, None, None
+            if os.path.isdir(target) or os.path.isdir(src_path):
+                # shutil.move would put the source INSIDE the folder, where
+                # a file of the same name is replaced.
+                return "folder", None, None, None
+        sources = dict(move_specs)
+        for conflict in conflicts:
+            src_path = sources[conflict["source"]]
+            target = os.path.join(dest_path, conflict["name"])
+            if not _scope.may_name_asset(target, asset_source, base_dir, move_viewer):
+                return "denied", None, None, None
+            if os.path.isdir(target) or os.path.isdir(src_path):
+                conflict["canOverwrite"] = False
+        return None, plan, conflicts, chosen
 
+    verdict, plan, conflicts, chosen = await loop.run_in_executor(None, _plan)
+    if verdict == "folder":
+        return web.json_response({"error": "Only a file can replace a file"}, status=400)
+    if verdict == "denied":
+        return web.json_response({"error": "Access denied"}, status=403)
+    if conflicts:
+        # Nothing has been moved yet. The client collects a resolution
+        # per conflicting path and resubmits the whole request.
+        return web.json_response({"error": "conflict", "conflicts": conflicts}, status=409)
+
+    # (target, identity before the move) for every file a move replaced,
+    # filled as it goes so a failure part way still accounts for the ones
+    # already done.
+    replaced = []
+    releases = _mobile_auth.releases_deleted_files()
+
+    def _move_all():
+        for rel, src_path, basename in plan:
+            if not os.path.exists(src_path):
+                continue
+            target = os.path.join(dest_path, basename)
+            identity = None
+            replacing = _file_utils._replaces_destination_file(dest_path, basename, src_path)
+            if replacing:
+                if not _scope.may_name_asset(target, asset_source, base_dir, move_viewer):
+                    raise PermissionError("Access denied")
+                # Checked again just before the write: the file may have
+                # changed since the plan was made.
+                if (chosen.get(rel) != 'overwrite' or os.path.isdir(target) or os.path.isdir(src_path)
+                        or not _mobile_auth.owns_file(target, user=move_viewer)):
+                    raise FileExistsError
+                if releases:
+                    try:
+                        identity = _mobile_file_state.content_id(target)
+                    except (OSError, ValueError):
+                        identity = None
+            moved_folder = os.path.isdir(src_path)
+            _file_utils.move_path(src_path, target, replacing=replacing)
+            if replacing:
+                replaced.append((target, identity))
+            if moved_folder:
+                _mobile_auth.folder_moved(_scope.tree_rel(src_path, base_dir), _scope.tree_rel(target, base_dir), tree=asset_source)
+            # Keep hidden state attached to the item across the move.
+            new_rel = os.path.relpath(target, os.path.abspath(base_dir))
+            _mobile_file_state.rename_path(
+                _move_state_path,
+                asset_source,
+                rel,
+                new_rel,
+                base_dir,
+            )
+
+    def _account_for_replaced():
+        # Release the old bytes' ownership (unless a copy of them remains
+        # elsewhere).
+        for target, identity in replaced:
+            if identity:
+                _mobile_auth.file_deleted(target, identity)
+
+    try:
         await loop.run_in_executor(None, _move_all)
+    except PermissionError:
+        # Refused at the write (the file changed since it was planned,
+        # or is no longer the viewer's): the same answer as at planning.
+        return web.json_response({"error": "Access denied"}, status=403)
+    except FileExistsError:
+        return web.json_response({"error": "Destination changed; retry the move"}, status=409)
+    finally:
+        if replaced:
+            await loop.run_in_executor(None, _account_for_replaced)
 
-        return web.json_response({"success": True})
-    except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+    return web.json_response({"success": True})
 
-def _resolve_workflows_path(request, rel_path):
-    """Resolve a path under the requesting user's workflows dir, guarding
-    against traversal. Returns the absolute path, or None outside it."""
-    # Ask ComfyUI's user manager, as /userdata does: with multiuser that is the
-    # signed-in account's own tree, not the admin's `default` one.
-    workflows = server.PromptServer.instance.user_manager.get_request_user_filepath(
-        request, 'workflows', create_dir=False)
-    if workflows is None:
-        return None
-    base_dir = os.path.realpath(workflows)
-    # realpath (not abspath) so a symlink inside the workflows dir can't
-    # point destructive operations outside the sandbox.
-    target = os.path.realpath(os.path.join(base_dir, rel_path))
-    # Must stay strictly inside the workflows dir (never the dir itself).
-    if target == base_dir or os.path.commonpath([base_dir, target]) != base_dir:
-        return None
-    return target
-
-async def api_create_workflow_folder(request):
-    try:
-        data = await request.json()
-        path = (data.get('path') or '').strip().strip('/')
-        if not path:
-            return web.json_response({"error": "No path provided"}, status=400)
-        target = _resolve_workflows_path(request, path)
-        if target is None:
-            return web.json_response({"error": "Access denied"}, status=403)
-        if os.path.exists(target):
-            return web.json_response({"error": "A file or folder with that name already exists"}, status=409)
-        os.makedirs(target, exist_ok=False)
-        return web.json_response({"success": True})
-    except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
-
-async def api_delete_workflow_folder(request):
-    try:
-        path = (request.query.get('path') or '').strip().strip('/')
-        if not path:
-            return web.json_response({"error": "No path provided"}, status=400)
-        target = _resolve_workflows_path(request, path)
-        if target is None:
-            return web.json_response({"error": "Access denied"}, status=403)
-        if not os.path.isdir(target):
-            return web.json_response({"error": "Folder not found"}, status=404)
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, shutil.rmtree, target)
-        return web.json_response({"success": True})
-    except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
 
 async def api_mkdir(request):
     try:
@@ -739,92 +472,192 @@ async def api_mkdir(request):
 
         if source not in _ASSET_SOURCES:
             return web.json_response({"error": "source must be output/input/temp"}, status=400)
-        base_dir = _source_base_dir(source)
+        base_dir = os.path.abspath(_source_base_dir(source))
         target_path = _safe_join(base_dir, path)
         if target_path is None:
             return web.json_response({"error": "Access denied"}, status=403)
-        if os.path.isdir(target_path):
+        guarded = _mobile_auth.is_enabled()
+        viewer = _mobile_auth.current_user() if guarded else None
+        loop = asyncio.get_running_loop()
+
+        async def existing_path():
+            if not await loop.run_in_executor(None, _scope.may_name_asset, target_path, source, base_dir, viewer):
+                return web.json_response({"error": "Access denied"}, status=403)
+            if not os.path.isdir(target_path):
+                return web.json_response({"error": "A file with that name already exists"}, status=409)
+            return web.json_response({"success": True})
+
+        if os.path.lexists(target_path):
+            return await existing_path()
+        if target_path == base_dir:
+            if guarded and not _is_admin(viewer):
+                return web.json_response({"error": "Access denied"}, status=403)
+            os.makedirs(base_dir, exist_ok=True)
             return web.json_response({"success": True})
 
         # The first level that does not exist yet is the folder being made; a
         # nested path makes its parents too, and they all fall under it.
-        new_root = target_path
-        while not os.path.exists(os.path.dirname(new_root)):
-            new_root = os.path.dirname(new_root)
-        new_rel = os.path.relpath(new_root, base_dir).replace(os.sep, '/')
-        guarded = _mobile_auth.is_enabled()
-        viewer = _mobile_auth.current_user() if guarded else None
-        if guarded and not _mobile_auth.can_create_folder(new_rel, tree=source, user=viewer):
-            return web.json_response({"error": "Access denied"}, status=403)
-        os.makedirs(target_path)
-        # Like a file it writes, the folder is its creator's. Only ever the new
-        # one: claiming an existing folder would take a shared one.
-        if guarded and not _mobile_auth.assign_new_folder(new_rel, tree=source, user=viewer):
-            shutil.rmtree(new_root, ignore_errors=True)
-            return web.json_response({"error": "Could not record the folder's owner"}, status=500)
-        return web.json_response({"success": True})
+        missing = [target_path]
+        while os.path.dirname(missing[-1]) != base_dir and not os.path.lexists(os.path.dirname(missing[-1])):
+            missing.append(os.path.dirname(missing[-1]))
+        new_rel = _scope.tree_rel(missing[-1], base_dir)
+        parent = os.path.dirname(missing[-1])
+        if guarded:
+            if not _is_admin(viewer):
+                if not await loop.run_in_executor(
+                        None, _scope.may_name_asset, parent, source, base_dir, viewer):
+                    return web.json_response({"error": "Access denied"}, status=403)
+            if not _mobile_auth.can_create_folder(new_rel, tree=source, user=viewer):
+                return web.json_response({"error": "Access denied"}, status=403)
+        created = []
+        assigned = False
+        try:
+            if parent == base_dir:
+                # Stock can leave a content tree absent until the first write.
+                os.makedirs(base_dir, exist_ok=True)
+            for directory in reversed(missing):
+                os.mkdir(directory)
+                created.append(directory)
+            # Only claim a directory this request created.
+            assigned = not guarded or _mobile_auth.assign_new_folder(new_rel, tree=source, user=viewer)
+            if not assigned:
+                return web.json_response({"error": "Could not record the folder's owner"}, status=500)
+            return web.json_response({"success": True})
+        except FileExistsError:
+            if os.path.lexists(target_path):
+                return await existing_path()
+            return web.json_response({"error": "Could not create folder; retry"}, status=409)
+        finally:
+            if not assigned:
+                for directory in reversed(created):
+                    try:
+                        os.rmdir(directory)
+                    except OSError:
+                        pass  # Keep any files another writer added.
+    except OSError:
+        return web.json_response({"error": "Could not create folder"}, status=500)
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
 
-async def api_rename_file(request):
+
+def _same_file(a, b):
     try:
-        state_path = _file_state_path(request)
-        data = await request.json()
-        path = data.get('path')
-        new_name = (data.get('newName') or '').strip()
-        source = data.get('source', 'output')
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
-        if not path:
-            return web.json_response({"error": "No path provided"}, status=400)
-        if not new_name:
-            return web.json_response({"error": "No new name provided"}, status=400)
-        if '/' in new_name or '\\' in new_name or new_name in ('.', '..'):
-            return web.json_response({"error": "Invalid name"}, status=400)
 
-        base_dir = _source_base_dir(source)
-        src_path = _safe_join(base_dir, path)
-        if src_path is None:
+def _rename_no_replace(src_path, dst_path):
+    """Rename a file without replacing one that appeared at the new name.
+
+    POSIX `os.rename` replaces an existing file, so a name check before it
+    leaves a window. A hard link fails when the name is taken. Folders,
+    symlinks and filesystems without hard links are renamed as before
+    (renaming a folder onto a file or a non-empty folder fails by itself).
+    """
+    if os.name != 'nt' and not os.path.isdir(src_path) and not os.path.islink(src_path):
+        try:
+            os.link(src_path, dst_path)
+        except FileExistsError:
+            raise
+        except OSError:
+            pass
+        else:
+            os.unlink(src_path)
+            return
+    os.rename(src_path, dst_path)
+
+
+@json_errors
+async def api_rename_file(request):
+    data = await request.json()
+    path = data.get('path')
+    new_name = (data.get('newName') or '').strip()
+    source = data.get('source', 'output')
+
+    if not path:
+        return web.json_response({"error": "No path provided"}, status=400)
+    if not new_name:
+        return web.json_response({"error": "No new name provided"}, status=400)
+    if '/' in new_name or '\\' in new_name or new_name in ('.', '..'):
+        return web.json_response({"error": "Invalid name"}, status=400)
+
+    base_dir = _source_base_dir(source)
+    src_path = _safe_join(base_dir, path)
+    if src_path is None:
+        return web.json_response({"error": "Access denied"}, status=403)
+    _rename_viewer = _mobile_auth.current_user()
+    loop = asyncio.get_running_loop()
+    if not os.path.exists(src_path) or not await loop.run_in_executor(
+            None, _scope.may_name_asset, src_path, source, base_dir, _rename_viewer):
+        return web.json_response({"error": "Source not found"}, status=404)
+    # Ownership guard, off the loop: deciding it hashes file contents.
+    if not await loop.run_in_executor(
+            None, _scope.may_modify, src_path, _rename_viewer):
+        return web.json_response({"error": "Access denied"}, status=403)
+
+    dst_path = os.path.abspath(os.path.join(os.path.dirname(src_path), new_name))
+    if not _is_within_dir(base_dir, dst_path):
+        return web.json_response({"error": "Access denied"}, status=403)
+    # A case-only rename (photo.png -> Photo.png) on a volume that folds
+    # case finds its own file at the new name. That is not a clash.
+    case_only = (os.path.basename(src_path) != new_name
+                 and os.path.basename(src_path).casefold() == new_name.casefold()
+                 and os.path.exists(dst_path) and _same_file(src_path, dst_path))
+    async def name_conflict():
+        if not await loop.run_in_executor(None, _scope.may_name_asset, dst_path, source, base_dir, _rename_viewer):
             return web.json_response({"error": "Access denied"}, status=403)
-        if not os.path.exists(src_path):
-            return web.json_response({"error": "Source not found"}, status=404)
-        if not _may_modify(src_path, _mobile_auth.current_user()):
-            return web.json_response({"error": "Access denied"}, status=403)
+        return web.json_response({"error": "A file or folder with that name already exists"}, status=409)
 
-        dst_path = os.path.abspath(os.path.join(os.path.dirname(src_path), new_name))
-        if not _is_within_dir(base_dir, dst_path):
-            return web.json_response({"error": "Access denied"}, status=403)
-        if os.path.exists(dst_path):
-            return web.json_response({"error": "A file or folder with that name already exists"}, status=409)
+    if os.path.exists(dst_path) and not case_only:
+        return await name_conflict()
 
-        os.rename(src_path, dst_path)
+    _rename_state_path = _viewer_file_state_path(_rename_viewer)
+    def _rename():
+        if case_only:
+            os.rename(src_path, dst_path)
+        else:
+            _rename_no_replace(src_path, dst_path)
         if os.path.isdir(dst_path):
-            _mobile_auth.folder_moved(_tree_rel(src_path, base_dir), _tree_rel(dst_path, base_dir), tree=source)
+            _mobile_auth.folder_moved(_scope.tree_rel(src_path, base_dir), _scope.tree_rel(dst_path, base_dir), tree=source)
         # Keep hidden state attached to the item across the rename.
         new_rel = os.path.relpath(dst_path, os.path.abspath(base_dir))
         _mobile_file_state.rename_path(
-            state_path,
+            _rename_state_path,
             source,
             path,
             new_rel,
             base_dir,
         )
-        return web.json_response({"success": True})
-    except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+    try:
+        await loop.run_in_executor(None, _rename)
+    except FileExistsError:
+        return await name_conflict()
+    return web.json_response({"success": True})
+
+
+def _then_forget_folder_rows(handler):
+    """Drop every memoized folder row once a write route answers.
+
+    A folder's own mtime catches a file landing directly in it, not one deeper
+    down, a hide, or a soft delete; the TTL catches those eventually, and a
+    write made here should not wait for it.
+    """
+    @functools.wraps(handler)
+    async def wrapped(request):
+        try:
+            return await handler(request)
+        finally:
+            _scope.VIEWER_FOLDER_STATS.clear()
+    return wrapped
 
 
 def register_routes(mobile_app):
     """Register the file browser/mutation routes on the mobile sub-app."""
     mobile_app.router.add_get('/api/files', api_list_files)
-    mobile_app.router.add_delete('/api/files', api_delete_file)
+    mobile_app.router.add_delete('/api/files', _then_forget_folder_rows(api_delete_file))
     mobile_app.router.add_get('/api/files/state', api_get_file_state)
-    mobile_app.router.add_post('/api/files/state', api_set_file_state)
-    # does, so they stay until that branch moves over.
-    mobile_app.router.add_post('/api/files/hidden', api_set_hidden)
-    mobile_app.router.add_get('/api/files/favorites', api_get_file_favorites)
-    mobile_app.router.add_post('/api/files/favorites', api_set_file_favorite)
-    mobile_app.router.add_post('/api/files/move', api_move_files)
-    mobile_app.router.add_post('/api/files/mkdir', api_mkdir)
-    mobile_app.router.add_post('/api/files/rename', api_rename_file)
-    mobile_app.router.add_post('/api/workflows/folder', api_create_workflow_folder)
-    mobile_app.router.add_delete('/api/workflows/folder', api_delete_workflow_folder)
+    mobile_app.router.add_post('/api/files/state', _then_forget_folder_rows(api_set_file_state))
+    mobile_app.router.add_post('/api/files/move', _then_forget_folder_rows(api_move_files))
+    mobile_app.router.add_post('/api/files/mkdir', _then_forget_folder_rows(api_mkdir))
+    mobile_app.router.add_post('/api/files/rename', _then_forget_folder_rows(api_rename_file))

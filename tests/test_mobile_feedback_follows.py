@@ -79,6 +79,10 @@ def test_user_key_with_auth(monkeypatch):
     # shared list.
     monkeypatch.setattr(mobile_auth, "current_user", lambda: None)
     assert mobile_routes_system._feedback_user_key() is None
+    # A user the auth node returns without an id is just as unresolved: it
+    # must answer 403, not raise KeyError out of the handler.
+    monkeypatch.setattr(mobile_auth, "current_user", lambda: {"roles": ["user"]})
+    assert mobile_routes_system._feedback_user_key() is None
 
 
 @pytest.mark.parametrize("token_key", ["secret", "replyToken", "reply_token"])
@@ -132,3 +136,28 @@ def test_reply_token_is_scoped_to_signed_in_user(follows_file, monkeypatch, rout
     assert response.status == expected
     if expected == 200:
         assert response.data == {"replyToken": user + "-token"}
+
+
+def test_remove_user_drops_a_deleted_accounts_follows_and_tokens(follows_file):
+    follows.add_follow("42", 7, "Crash on save", "s3cret", True)
+    follows.add_follow("43", 8, "Other", "t0ken", True)
+
+    assert follows.remove_user(42)
+
+    stored = json.loads(follows_file.read_text())
+    assert "42" not in stored
+    assert "s3cret" not in follows_file.read_text()
+    assert follows.list_follows("43")[0]["number"] == 8
+    assert not follows.remove_user(42)
+    assert not follows.remove_user(None)
+
+
+def test_one_user_keeps_at_most_the_newest_follows(follows_file):
+    cap = follows.MAX_FOLLOWS_PER_USER
+    for number in range(1, cap + 2):
+        assert follows.add_follow("default", number, "t", "s", True)
+    numbers = [entry["number"] for entry in follows.list_follows("default")]
+    assert len(numbers) == cap
+    assert 1 not in numbers and cap + 1 in numbers
+    follows.add_follow("other", 1, "t", "s", True)
+    assert [e["number"] for e in follows.list_follows("other")] == [1]

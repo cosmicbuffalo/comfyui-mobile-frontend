@@ -5,12 +5,12 @@ constants and the small source/directory helpers several route domains use,
 so the route modules neither duplicate them nor import each other for it.
 """
 
+import functools
 import os
 
 import folder_paths
-from PIL import Image
+from aiohttp import web
 
-import mobile_video_thumbs as _mobile_video_thumbs
 
 EXTENSION_DIR = os.path.dirname(os.path.abspath(__file__))
 DIST_DIR = os.path.join(EXTENSION_DIR, "dist")
@@ -29,6 +29,13 @@ FILE_FAVORITES_CACHE_PATH = os.path.join(_MOBILE_USERDATA_DIR, "file_favorites.j
 # Unified favorite/reject/hidden state (content-hash identity). The two paths
 # above are left in place after migration for rollback safety (not deleted).
 FILE_STATE_CACHE_PATH = os.path.join(_MOBILE_USERDATA_DIR, "file_state.json")
+# Dead-end store for requests on an auth-enabled server whose viewer cannot be
+# resolved (a wedged or erroring auth layer). Nothing routes reads of it except
+# those same unresolvable requests, so a write here can never become a global
+# mark — the alternative (falling back to FILE_STATE_CACHE_PATH) let a broken
+# auth node route an anonymous "hide" into the store that applies to everyone.
+UNRESOLVED_FILE_STATE_PATH = os.path.join(
+    _MOBILE_USERDATA_DIR, "file_state.__unresolved__.json")
 INPUT_ALIASES_CACHE_PATH = os.path.join(_MOBILE_USERDATA_DIR, "input_aliases.json")
 FILE_PREFIX_ALIASES_CACHE_PATH = os.path.join(_MOBILE_USERDATA_DIR, "file_prefix_aliases.json")
 LEGACY_HIDDEN_ITEMS_CACHE_PATHS = [
@@ -44,19 +51,10 @@ LEGACY_FILE_PREFIX_ALIASES_CACHE_PATHS = [
     os.path.join(CACHE_DIR, "file_prefix_aliases_cache.json"),
 ]
 
-def _safe_int(value, default):
-    """Parse an int from a query param, falling back to default on junk input so
-    a malformed ?limit=abc degrades gracefully instead of raising a 500."""
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
+ASSET_SOURCES = ('output', 'input', 'temp')
 
 
-_ASSET_SOURCES = ('output', 'input', 'temp')
-
-
-def _source_base_dir(source):
+def source_base_dir(source):
     """Resolve the base directory for an asset ``source``.
 
     Anything that isn't input or temp resolves to the output directory, so an
@@ -69,34 +67,12 @@ def _source_base_dir(source):
     return folder_paths.get_output_directory()
 
 
-def _read_pnginfo_metadata(path):
-    """Open an image and return its merged info/text metadata dict, closing the
-    file handle. Synchronous (PIL parse + file I/O) — call via run_in_executor
-    so it doesn't block the aiohttp event loop, and use `with` so the handle
-    isn't leaked until GC.
-    """
-    with Image.open(path) as img:
-        metadata = dict(img.info)
-        text = getattr(img, 'text', None)
-        if isinstance(text, dict):
-            metadata.update(text)
-    return metadata
-
-
-def _render_image_thumbnail(path):
-    """Open + downscale/encode an image thumbnail, closing the file handle.
-    Synchronous (decode + resize + re-encode) — call via run_in_executor.
-    Returns (body_bytes, content_type).
-    """
-    with Image.open(path) as img:
-        return _mobile_video_thumbs.encode_thumbnail(img)
-
-
-def _render_preview_thumbnail(path, width):
-    """Downscale a still-image model preview to fit ~`width` px, for the model
-    dropdown rows (which show a tiny thumbnail — serving the full-res file there
-    wastes bandwidth/decode). Synchronous — call via run_in_executor.
-    Returns (body_bytes, content_type).
-    """
-    with Image.open(path) as img:
-        return _mobile_video_thumbs.encode_thumbnail(img, size=(width, width))
+def json_errors(handler):
+    """Answer an exception escaping a route handler as `{"error": ...}` with a 500."""
+    @functools.wraps(handler)
+    async def wrapped(request):
+        try:
+            return await handler(request)
+        except Exception as e:
+            return web.json_response({"error": str(e)}, status=500)
+    return wrapped

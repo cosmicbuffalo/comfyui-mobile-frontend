@@ -23,6 +23,9 @@ _LOG_PREFIX = "[\033[34mMobile\033[0m]"
 
 _MAX_TITLE_LEN = 200
 _MAX_REPLY_TOKEN_LEN = 100
+#: Follows kept per user; following one more forgets the oldest, so the file
+#: cannot grow without bound.
+MAX_FOLLOWS_PER_USER = 200
 
 _lock = threading.Lock()
 _follows = None
@@ -93,7 +96,7 @@ def add_follow(user_key: str, number, title, reply_token, can_reply) -> bool:
         now = now_ms()
         entries.append({"number": number, "title": title, "reply_token": reply_token, "canReply": can_reply,
                         "followedAt": now, "seenAt": now})
-        follows[user_key] = entries
+        follows[user_key] = entries[-MAX_FOLLOWS_PER_USER:]
         _save_locked(follows)
         return True
 
@@ -126,5 +129,24 @@ def remove_follow(user_key: str, number) -> bool:
             follows[user_key] = kept
         else:
             follows.pop(user_key, None)
+        _save_locked(follows)
+        return True
+
+
+def remove_user(user_id) -> bool:
+    """Forget every issue a deleted account followed, reply tokens included.
+
+    Called from the account-deletion sweep: nobody can sign in as that account
+    again to unfollow, so its titles and tokens would otherwise sit in this
+    file for good. Keyed the way the routes key it (`str(user["id"])`).
+    """
+    if user_id is None:
+        return False
+    key = str(user_id)
+    with _lock:
+        follows = dict(_load_locked())
+        if key not in follows:
+            return False
+        follows.pop(key)
         _save_locked(follows)
         return True

@@ -20,7 +20,7 @@ import os
 import threading
 from urllib.parse import urlsplit
 
-import folder_paths
+import mobile_push_prefs as _mobile_push_prefs
 from json_cache_io import atomic_write_json
 
 _LOG_PREFIX = "[\033[34mMobile Push\033[0m]"
@@ -125,16 +125,12 @@ def import_error():
     return _IMPORT_ERROR
 
 
-def _push_dir():
-    return os.path.join(folder_paths.get_user_directory(), "default", "mobile", "push")
-
-
 def _vapid_path():
-    return os.path.join(_push_dir(), "vapid.json")
+    return os.path.join(_mobile_push_prefs._push_dir(), "vapid.json")
 
 
 def _subscriptions_path():
-    return os.path.join(_push_dir(), "subscriptions.json")
+    return os.path.join(_mobile_push_prefs._push_dir(), "subscriptions.json")
 
 
 def _b64url_nopad(raw: bytes) -> str:

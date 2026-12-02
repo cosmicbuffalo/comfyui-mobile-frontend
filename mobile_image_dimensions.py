@@ -1,4 +1,5 @@
 """Pixel dimensions for image files, read from headers and cached by mtime.
+Videos are measured by mobile_video_metadata, which caches the same way.
 
 The queue card and outputs grid display a downscaled preview, so they cannot
 measure a large output's real size from what they render — the preview endpoint
@@ -12,6 +13,8 @@ replaced file is re-read.
 import os
 import threading
 from typing import Any
+
+import mobile_video_metadata as _mobile_video_metadata
 
 _LOCK = threading.Lock()
 # path -> ((mtime_ns, size), (width, height) | None)
@@ -119,11 +122,11 @@ def get_dimensions(path: str) -> tuple[int, int] | None:
 def get_dimensions_for_paths(base_dir: str, rel_paths: list[str]) -> dict[str, Any]:
     """Map each readable relative path to ``{"width": w, "height": h}``.
 
-    Paths that escape ``base_dir``, don't exist, or aren't images are simply
+    Paths that escape ``base_dir``, don't exist, or aren't images or videos are simply
     absent from the result rather than raising — the caller renders nothing for
     them, which is the same outcome as before it asked.
     """
-    from file_utils import safe_join
+    from file_utils import file_type, safe_join
 
     result: dict[str, Any] = {}
     for rel_path in rel_paths:
@@ -132,7 +135,8 @@ def get_dimensions_for_paths(base_dir: str, rel_paths: list[str]) -> dict[str, A
         full_path = safe_join(base_dir, rel_path)
         if full_path is None or not os.path.isfile(full_path):
             continue
-        dimensions = get_dimensions(full_path)
+        dimensions = (_mobile_video_metadata.get_dimensions(full_path)
+                      if file_type(rel_path) == 'video' else get_dimensions(full_path))
         if dimensions is None:
             continue
         result[rel_path] = {"width": dimensions[0], "height": dimensions[1]}

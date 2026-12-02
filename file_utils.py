@@ -133,7 +133,7 @@ def safe_join(base_dir, *rel_parts):
 
 
 # Cache of a folder's recursive (count, total_size, newest created, newest
-# modified), keyed by (abs_path, show_hidden).
+# modified, image_count, video_count), keyed by path and hidden state.
 # Walking a subtree to count files + sum sizes is the most expensive part of a
 # default (non-flattened) listing, and the outputs view re-lists constantly, so we
 # memoize it. The folder's own st_mtime_ns invalidates the entry when its direct
@@ -169,14 +169,60 @@ def _is_manually_hidden_rel_path(rel_path, hidden_paths):
     return False
 
 
+def file_type(filename):
+    ext = os.path.splitext(filename)[1].lower()
+    if ext in {'.png', '.jpg', '.jpeg', '.webp', '.gif'}:
+        return 'image'
+    if ext in {'.mp4', '.m4v', '.mov', '.webm', '.mkv', '.avi'}:
+        return 'video'
+    if ext in {'.glb', '.gltf', '.obj', '.fbx', '.stl', '.ply', '.splat', '.spz', '.ksplat'}:
+        return 'model'
+    return None
+
+
+def _is_link(path):
+    # A Windows junction is not a symlink to os.path.islink (and os.walk
+    # descends it), but realpath resolves it. isjunction exists from 3.12.
+    return os.path.islink(path) or getattr(os.path, 'isjunction', lambda _p: False)(path)
+
+
+def leaves_root(base_dir, path):
+    """True when `path` is a link whose real target is outside `base_dir`.
+
+    One rule for listings, folder statistics and prompt search. Only the entry
+    itself can be a link here (walks prune escaping folders before descending),
+    so a plain entry costs an lstat and a link inside the root keeps working.
+    """
+    if not _is_link(path):
+        return False
+    root = os.path.realpath(base_dir)
+    real = os.path.realpath(path)
+    return real != root and not real.startswith(root + os.sep)
+
+
+def _prune_escaping_dirs(base_dir, walk_root, walk_dirs):
+    """Drop linked folders that leave `base_dir` so os.walk never enters them.
+
+    os.walk skips only symlinks; a Windows junction would be walked as a plain
+    folder and its files listed as ordinary entries.
+    """
+    walk_dirs[:] = [
+        d for d in walk_dirs
+        if not leaves_root(base_dir, os.path.join(walk_root, d))
+    ]
+
+
 def _compute_folder_stats(base_dir, full_path, show_hidden, hidden_paths=()):
     count = 0
+    image_count = 0
+    video_count = 0
     total_size = 0
     newest_created = 0
     newest_modified = 0
     # Set membership, not a linear scan: this is consulted once per walked entry.
     hidden_paths = frozenset(hidden_paths)
     for walk_root, walk_dirs, files in os.walk(full_path):
+        _prune_escaping_dirs(base_dir, walk_root, walk_dirs)
         if not show_hidden:
             walk_dirs[:] = [
                 d for d in walk_dirs
@@ -197,8 +243,15 @@ def _compute_folder_stats(base_dir, full_path, show_hidden, hidden_paths=()):
                 )
             )
         ]
+        visible_files = [
+            f for f in visible_files
+            if not leaves_root(base_dir, os.path.join(walk_root, f))
+        ]
         count += len(visible_files)
         for f in visible_files:
+            kind = file_type(f)
+            image_count += kind == 'image'
+            video_count += kind == 'video'
             try:
                 stat = os.stat(os.path.join(walk_root, f))
             except OSError:
@@ -209,11 +262,11 @@ def _compute_folder_stats(base_dir, full_path, show_hidden, hidden_paths=()):
                 newest_created = created_ms
             if modified_ms > newest_modified:
                 newest_modified = modified_ms
-    return count, total_size, newest_created, newest_modified
+    return count, total_size, newest_created, newest_modified, image_count, video_count
 
 
 def folder_stats(base_dir, full_path, show_hidden, dir_mtime_ns, hidden_paths=()):
-    """Recursive (count, total_size, newest_created_ms, newest_modified_ms) for a
+    """Recursive (count, size, created, modified, image_count, video_count) for a
     folder, memoized. `dir_mtime_ns` is the folder's own st_mtime_ns; a change
     invalidates the cache, and a short TTL backstops deep-subtree changes that
     don't bump the top folder's mtime.
@@ -319,17 +372,65 @@ def file_cache_token(stat):
 _file_cache_token = file_cache_token
 
 
-def unique_basename(dest_dir, basename, claimed_names):
+_case_insensitive_volumes = {}
+
+
+def _volume_is_case_insensitive(directory):
+    """Whether names in `directory` match regardless of case.
+
+    Windows folds case everywhere (os.path.normcase covers it). macOS's default
+    APFS/HFS+ volumes do too while normcase there is the identity, so ask the
+    volume: create a lowercase probe file and look for its uppercase spelling.
+    Cached per device. Linux volumes are treated as case-sensitive.
+    """
+    import sys
+
+    if os.name == 'nt':
+        return True
+    if sys.platform != 'darwin':
+        return False
+    try:
+        device = os.stat(directory).st_dev
+    except OSError:
+        return False
+    if device in _case_insensitive_volumes:
+        return _case_insensitive_volumes[device]
+    import tempfile
+
+    answer = False
+    try:
+        with tempfile.NamedTemporaryFile(prefix='.cueforge-case-probe-', dir=directory) as probe:
+            head, tail = os.path.split(probe.name)
+            answer = os.path.exists(os.path.join(head, tail.upper()))
+    except OSError:
+        return False
+    _case_insensitive_volumes[device] = answer
+    return answer
+
+
+def name_key(dest_dir, name):
+    """How `dest_dir`'s volume compares `name`: as-is, or case-folded where
+    two spellings that differ only in case name the same file."""
+    if os.name == 'nt':
+        return os.path.normcase(name)
+    if _volume_is_case_insensitive(dest_dir):
+        return name.casefold()
+    return name
+
+
+def unique_basename(dest_dir, basename, claimed_names, key=None):
     """`basename`, suffixed `_1`, `_2`, ... until it is free in `dest_dir`.
 
     `claimed_names` covers names spoken for by earlier items in the same batch
     that have not been written to disk yet, so planning a whole move up front
-    can't hand two files the same target.
+    can't hand two files the same target. With `key`, they are stored as
+    `key(name)` and compared that way.
     """
+    key = key or (lambda name: name)
     stem, ext = os.path.splitext(basename)
     candidate = basename
     n = 1
-    while os.path.exists(os.path.join(dest_dir, candidate)) or candidate in claimed_names:
+    while os.path.exists(os.path.join(dest_dir, candidate)) or key(candidate) in claimed_names:
         candidate = '{}_{}{}'.format(stem, n, ext)
         n += 1
     return candidate
@@ -343,6 +444,29 @@ def _replaces_destination_file(dest_dir, basename, src_path):
     if not os.path.exists(target):
         return False
     return os.path.realpath(target) != os.path.realpath(src_path)
+
+
+# ERROR_NOT_SAME_DEVICE: os.replace cannot cross volumes on Windows.
+_WINERROR_NOT_SAME_DEVICE = 17
+
+
+def move_path(src_path, target, replacing=False):
+    """Move `src_path` to `target`, replacing the file there when `replacing`.
+
+    On Windows shutil.move cannot rename onto an existing file, so it falls
+    back to copying the whole file and deleting the source -- slow for a large
+    video, and a failure part way leaves two copies. os.replace does it as one
+    rename when both are on the same volume; only a move across volumes still
+    needs the copy.
+    """
+    if replacing and os.name == 'nt' and os.path.isfile(src_path):
+        try:
+            os.replace(src_path, target)
+            return
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) != _WINERROR_NOT_SAME_DEVICE:
+                raise
+    shutil.move(src_path, target)
 
 
 def plan_moves(move_specs, dest_dir, resolutions=None):
@@ -362,7 +486,10 @@ def plan_moves(move_specs, dest_dir, resolutions=None):
 
     Batch collisions are keyed on the *original* basenames, not the resolved
     ones, so two sources named `a.png` still count as colliding with each other
-    even after the first one is renamed out of the way.
+    even after the first one is renamed out of the way. Keys compare the way
+    the destination volume does: on Windows and a case-insensitive macOS
+    volume `Photo.png` and `photo.png` are one file, and the second must not
+    land on the first.
 
     Returns `(plan, conflicts)`. `plan` is `[(rel, src_path, basename), ...]` in
     input order. A non-empty `conflicts` means the caller must move nothing:
@@ -374,21 +501,25 @@ def plan_moves(move_specs, dest_dir, resolutions=None):
     conflicts = []
     seen_originals = set()
     claimed = set()
+
+    def key(name):
+        return name_key(dest_dir, name)
+
     for rel, src_path in move_specs:
         if not os.path.exists(src_path):
             continue
         original = os.path.basename(src_path)
         basename = original
-        if original in seen_originals:
-            basename = unique_basename(dest_dir, basename, claimed)
+        if key(original) in seen_originals or key(original) in claimed:
+            basename = unique_basename(dest_dir, basename, claimed, key)
         elif _replaces_destination_file(dest_dir, basename, src_path):
             resolution = resolutions.get(rel)
             if resolution == 'rename':
-                basename = unique_basename(dest_dir, basename, claimed)
+                basename = unique_basename(dest_dir, basename, claimed, key)
             elif resolution != 'overwrite':
                 conflicts.append({"source": rel, "name": basename})
-        seen_originals.add(original)
-        claimed.add(basename)
+        seen_originals.add(key(original))
+        claimed.add(key(basename))
         plan.append((rel, src_path, basename))
     return plan, conflicts
 
@@ -410,10 +541,6 @@ def list_files(base_dir, target_path, *, recursive=False, show_hidden=False,
     Returns:
         A list of dicts, each with keys like name, path, type, size, date, etc.
     """
-    IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.gif'}
-    VIDEO_EXTENSIONS = {'.mp4', '.m4v', '.mov', '.webm', '.mkv', '.avi'}
-    MODEL_EXTENSIONS = {'.glb', '.gltf', '.obj', '.fbx', '.stl', '.ply', '.splat', '.spz', '.ksplat'}
-
     results = []
     # Membership is consulted once per walked entry, so keep it a set rather
     # than scanning the whole hidden list for each one.
@@ -421,6 +548,8 @@ def list_files(base_dir, target_path, *, recursive=False, show_hidden=False,
 
     def process_file(root, filename):
         full_path = os.path.join(root, filename)
+        if leaves_root(base_dir, full_path):
+            return None
         stat = os.stat(full_path)
         mtime_ms = int(stat.st_mtime * 1000)
         created_ms, modified_ms = _stat_dates_ms(stat)
@@ -442,14 +571,8 @@ def list_files(base_dir, target_path, *, recursive=False, show_hidden=False,
         if not show_hidden and _is_manually_hidden_rel_path(rel_path, normalized_hidden_paths):
             return None
 
-        ext = os.path.splitext(filename)[1].lower()
-        if ext in IMAGE_EXTENSIONS:
-            kind = 'image'
-        elif ext in VIDEO_EXTENSIONS:
-            kind = 'video'
-        elif ext in MODEL_EXTENSIONS:
-            kind = 'model'
-        else:
+        kind = file_type(filename)
+        if kind is None:
             return None
 
         return {
@@ -470,6 +593,7 @@ def list_files(base_dir, target_path, *, recursive=False, show_hidden=False,
     if dirs_only:
         scope = _rel_fwd(target_path, base_dir) if target_path != base_dir else ""
         for root, dirs, files in os.walk(target_path):
+            _prune_escaping_dirs(base_dir, root, dirs)
             if not show_hidden:
                 dirs[:] = [
                     d for d in dirs
@@ -483,6 +607,8 @@ def list_files(base_dir, target_path, *, recursive=False, show_hidden=False,
                 full_path = os.path.join(root, name)
                 rel_path = _rel_fwd(full_path, base_dir)
                 if not show_hidden and _is_manually_hidden_rel_path(rel_path, normalized_hidden_paths):
+                    continue
+                if leaves_root(base_dir, full_path):
                     continue
                 try:
                     dir_stat = os.stat(full_path)
@@ -517,6 +643,7 @@ def list_files(base_dir, target_path, *, recursive=False, show_hidden=False,
 
     if is_flattened:
         for root, dirs, files in os.walk(target_path):
+            _prune_escaping_dirs(base_dir, root, dirs)
             if not show_hidden:
                 dirs[:] = [
                     d for d in dirs
@@ -540,6 +667,8 @@ def list_files(base_dir, target_path, *, recursive=False, show_hidden=False,
             rel_path = _rel_fwd(full_path, base_dir)
             if not show_hidden and _is_manually_hidden_rel_path(rel_path, normalized_hidden_paths):
                 continue
+            if leaves_root(base_dir, full_path):
+                continue
             if os.path.isdir(full_path):
                 try:
                     dir_stat = os.stat(full_path)
@@ -551,7 +680,7 @@ def list_files(base_dir, target_path, *, recursive=False, show_hidden=False,
                     dir_mtime_ns = 0
                     dir_created_ms = 0
                     dir_modified_ms = 0
-                count, total_size, content_created_ms, content_modified_ms = folder_stats(
+                count, total_size, content_created_ms, content_modified_ms, image_count, video_count = folder_stats(
                     base_dir,
                     full_path,
                     show_hidden,
@@ -570,6 +699,8 @@ def list_files(base_dir, target_path, *, recursive=False, show_hidden=False,
                     "type": "dir",
                     "path": rel_path,
                     "count": count,
+                    "imageCount": image_count,
+                    "videoCount": video_count,
                     "size": total_size,
                     "date": content_modified_ms or dir_mtime_ms,
                     "createdDate": content_created_ms or dir_created_ms,

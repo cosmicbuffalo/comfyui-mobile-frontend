@@ -133,3 +133,24 @@ def test_an_unresolvable_viewer_cannot_write_the_legacy_store(accounts, monkeypa
     assert prefs.get_prefs(viewer=U1)["notifyOnComplete"] is True
     quarantine = accounts.parent / "preferences.__unresolved__.json"
     assert json.loads(quarantine.read_text())["notifyOnComplete"] is False
+
+
+def test_remove_user_deletes_only_that_accounts_own_store(prefs_file, monkeypatch):
+    monkeypatch.setattr(prefs._mobile_auth, "is_enabled", lambda: True)
+    key = next(iter(prefs._DEFAULTS))
+    prefs.set_prefs({key: False}, viewer={"id": "u1", "roles": ["public"]})
+    prefs.set_prefs({key: False}, viewer={"id": "u2", "roles": ["public"]})
+    prefs.set_prefs({key: True}, viewer={"id": "boss", "roles": ["admin"]})  # legacy store
+    own = prefs_file.parent / "preferences.u_u1.json"
+    assert own.exists()
+
+    assert prefs.remove_user("u1")
+
+    assert not own.exists()
+    assert (prefs_file.parent / "preferences.u_u2.json").exists()
+    assert prefs_file.exists()
+    # The cache forgot it too: the owner now reads the server baseline.
+    assert prefs.prefs_for_owner("u1")[key] is True
+    assert not prefs.remove_user("u1")
+    assert not prefs.remove_user("../preferences")
+    assert prefs_file.exists()

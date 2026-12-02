@@ -4,7 +4,7 @@ Server-side settings that gate whether a completion fires a notification and
 what it contains. Historically one server-global file; on a multiuser server
 that let any signed-in account silence everyone's pushes, so preferences are
 now stored per account, keyed like the per-viewer file-state stores
-(mobile_common._viewer_file_state_path):
+(mobile_viewer_scope.viewer_file_state_path):
 
 - No accounts (auth off), no resolvable viewer, or an admin: the legacy
   global file, user/default/mobile/push/preferences.json — single-user
@@ -61,7 +61,7 @@ def _owner_prefs_path(owner):
 def _viewer_prefs_path(viewer=None):
     """Which store this request reads/writes.
 
-    Mirrors mobile_common._viewer_file_state_path: auth off, no viewer, or an
+    Mirrors mobile_viewer_scope.viewer_file_state_path: auth off, no viewer, or an
     admin -> the legacy global file; everyone else -> their own sibling file.
     Must be resolved on the event loop when `viewer` is omitted — the auth
     ContextVar does not survive an executor hop.
@@ -157,3 +157,26 @@ def prefs_for_owner(owner) -> dict:
     path = _prefs_path() if owner is None else _owner_prefs_path(owner)
     with _lock:
         return _effective_locked(path)
+
+
+def remove_user(user_id) -> bool:
+    """Delete a deleted account's own preferences file.
+
+    An admin's preferences live in the shared legacy store, which is never
+    touched here. Returns whether a personal file was removed.
+    """
+    if user_id is None:
+        return False
+    owner = str(user_id)
+    # The id names a file; one that could step out of the push directory is
+    # not one this module ever wrote.
+    if not owner or owner in (".", "..") or "/" in owner or "\\" in owner or "\0" in owner:
+        return False
+    path = _owner_prefs_path(owner)
+    with _lock:
+        _stores.pop(path, None)
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            return False
+        return True

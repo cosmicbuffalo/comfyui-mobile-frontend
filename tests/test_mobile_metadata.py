@@ -8,6 +8,7 @@ from mobile_metadata import (
     MetadataPathError,
     extract_prompt_from_metadata,
     extract_workflow_from_metadata,
+    loads_embedded_json,
     read_glb_metadata,
     resolve_metadata_path,
 )
@@ -200,3 +201,74 @@ def test_glb_invalid_chunk_boundaries_have_no_metadata(tmp_path: Path, version, 
     path = tmp_path / 'invalid-length.glb'
     path.write_bytes(struct.pack('<4sIIII', b'glTF', version, total, declared, 0x4E4F534A) + b'{}  ')
     assert read_glb_metadata(str(path)) == {}
+
+
+def test_embedded_prompt_with_nan_is_served_as_strict_json():
+    # Python's encoder writes a bare NaN for a node whose change check returned
+    # one, and its decoder reads it back. Passed through, the response is not
+    # JSON and a browser refuses all of it, workflow included.
+    metadata = {
+        "prompt": '{"3": {"class_type": "LoadImage", "inputs": {}, "is_changed": [NaN]},'
+                  ' "4": {"class_type": "KSampler", "inputs": {"cfg": Infinity, "seed": -Infinity}}}',
+        "workflow": '{"nodes": [{"id": 3, "widgets_values": [NaN]}]}',
+    }
+    payload = {
+        "workflow": extract_workflow_from_metadata(metadata),
+        "prompt": extract_prompt_from_metadata(metadata),
+    }
+
+    text = json.dumps(payload, allow_nan=False)
+    assert json.loads(text) == {
+        "workflow": {"nodes": [{"id": 3, "widgets_values": [None]}]},
+        "prompt": {
+            "3": {"class_type": "LoadImage", "inputs": {}, "is_changed": [None]},
+            "4": {"class_type": "KSampler", "inputs": {"cfg": None, "seed": None}},
+        },
+    }
+
+
+def test_embedded_json_keeps_ordinary_numbers():
+    assert loads_embedded_json('{"a": 1.5, "b": -2, "c": "NaN"}') == {"a": 1.5, "b": -2, "c": "NaN"}
+
+
+def test_resolve_metadata_path_refuses_video_sidecar_symlinked_outside_root(tmp_path: Path):
+    output_dir = tmp_path / "output"
+    input_dir = tmp_path / "input"
+    output_dir.mkdir()
+    input_dir.mkdir()
+    outside = tmp_path / "elsewhere.png"
+    outside.write_bytes(b"image")
+    (output_dir / "clip.mp4").write_bytes(b"video")
+    (output_dir / "clip.png").symlink_to(outside)
+
+    with pytest.raises(MetadataPathError) as exc:
+        resolve_metadata_path("clip.mp4", "output", str(input_dir), str(output_dir))
+    assert exc.value.status_code == 404
+
+
+def test_resolve_metadata_path_keeps_video_sidecar_symlinked_inside_root(tmp_path: Path):
+    output_dir = tmp_path / "output"
+    input_dir = tmp_path / "input"
+    (output_dir / "real").mkdir(parents=True)
+    input_dir.mkdir()
+    real = output_dir / "real" / "pic.png"
+    real.write_bytes(b"image")
+    (output_dir / "clip.mp4").write_bytes(b"video")
+    (output_dir / "clip.png").symlink_to(real)
+
+    resolved = resolve_metadata_path("clip.mp4", "output", str(input_dir), str(output_dir))
+    assert resolved == str(real.resolve())
+
+
+def test_resolve_metadata_path_resolves_temp_source_under_temp(tmp_path: Path):
+    output_dir = tmp_path / "output"
+    input_dir = tmp_path / "input"
+    temp_dir = tmp_path / "temp"
+    for d in (output_dir, input_dir, temp_dir):
+        d.mkdir()
+    (output_dir / "a.png").write_bytes(b"out")
+    (temp_dir / "a.png").write_bytes(b"tmp")
+
+    resolved = resolve_metadata_path(
+        "a.png", "temp", str(input_dir), str(output_dir), str(temp_dir))
+    assert resolved == str(temp_dir.resolve() / "a.png")

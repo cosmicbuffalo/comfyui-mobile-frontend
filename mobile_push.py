@@ -187,10 +187,10 @@ async def _handle_completion(prompt_id, entry):
     owner = None
     if _mobile_auth is not None and isinstance(entry, dict):
         owner = _mobile_auth.prompt_owner_or_unknown(entry.get("prompt"))
-        # None here still means genuinely unowned — a job from before the gate
-        # existed, or a server without accounts — and keeps notifying broadly,
-        # which is the long-standing behaviour. OWNER_UNKNOWN is the case that
-        # must not: downstream, None addresses EVERY paired device, so an auth
+        # None here means genuinely unowned — a server without accounts, where
+        # it keeps notifying broadly (the long-standing behaviour), or a job
+        # from before the gate existed, handled below. OWNER_UNKNOWN is the
+        # case that must not: downstream, None addresses EVERY paired device, so an auth
         # node that is gating but cannot say whose job this is would push one
         # account's completion -- deep link, and the thumbnail when enabled --
         # to everybody. Send nothing rather than send it to the wrong phone.
@@ -200,6 +200,15 @@ async def _handle_completion(prompt_id, entry):
                       f"the job's owner could not be determined", flush=True)
                 return
             owner = None
+        # A job nobody owns on a server WITH accounts (queued before the gate
+        # was switched on, or by a path that does not stamp an owner) belongs
+        # to no account either, and None downstream means every paired device.
+        # Same rule as the Live Activity relay (`_accounts_enabled` in
+        # mobile_progress_ws): with accounts on, no owner means no recipient.
+        elif owner is None and _mobile_auth.is_enabled():
+            print(f"{_LOG_PREFIX} skipping notification: accounts are on and "
+                  f"the job has no owner", flush=True)
+            return
 
     # The OWNER's preferences gate their notification — prefs are per account
     # now, and the person who queued the job is the one the push targets.

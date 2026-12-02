@@ -13,6 +13,17 @@ MODEL_METADATA_EXTENSIONS = ('.glb',)
 MAX_GLB_JSON_BYTES = 32 * 1024 * 1024
 
 
+def loads_embedded_json(text):
+    """Parse JSON embedded in a media file, reading NaN and Infinity as null.
+
+    ComfyUI writes the executed prompt with Python's encoder, which emits a
+    bare `NaN` for a node whose change check returned one. Python reads that
+    back and would send it on unchanged, but it is not JSON: a browser refuses
+    the whole response.
+    """
+    return json.loads(text, parse_constant=lambda _constant: None)
+
+
 # Metadata requests run in ComfyUI's executor. Protect the shared bounded cache
 # while keeping file/Pillow reads outside the lock so independent files still
 # load in parallel.
@@ -101,11 +112,17 @@ def resolve_metadata_path(
     source: str,
     input_dir: str,
     output_dir: str,
+    temp_dir: str | None = None,
 ) -> str:
     if not filepath:
         raise MetadataPathError("No path provided", 400)
 
-    base_dir = input_dir if source == 'input' else output_dir
+    if source == 'input':
+        base_dir = input_dir
+    elif source == 'temp' and temp_dir is not None:
+        base_dir = temp_dir
+    else:
+        base_dir = output_dir
     base_dir_real = os.path.realpath(base_dir)
     target_path = os.path.abspath(os.path.join(base_dir_real, filepath))
 
@@ -128,8 +145,12 @@ def resolve_metadata_path(
         folder_path = os.path.dirname(target_path)
         for image_ext in IMAGE_EXTENSIONS:
             candidate = os.path.join(folder_path, base_name + image_ext)
-            if os.path.exists(candidate):
-                return candidate
+            # The sidecar is a separate directory entry: a symlink here can
+            # point outside the root even though the video itself is inside.
+            candidate_real = os.path.realpath(candidate)
+            if (candidate_real.startswith(base_dir_real + os.sep)
+                    and os.path.isfile(candidate_real)):
+                return candidate_real
         raise MetadataPathError("No image metadata found for video", 404)
 
     if ext not in IMAGE_EXTENSIONS and ext not in MODEL_METADATA_EXTENSIONS:
@@ -156,7 +177,7 @@ def read_glb_metadata(path: str) -> dict[str, Any]:
         if len(chunk) != json_length:
             return {}
         try:
-            gltf = json.loads(chunk)
+            gltf = loads_embedded_json(chunk)
         except (ValueError, UnicodeDecodeError):
             return {}
     asset = gltf.get('asset') if isinstance(gltf, dict) else None
@@ -170,7 +191,7 @@ def extract_workflow_from_metadata(metadata: dict[str, Any]) -> Any | None:
         workflow_value = workflow_value.decode('utf-8', errors='ignore')
     if workflow_value:
         try:
-            return json.loads(workflow_value) if isinstance(workflow_value, str) else workflow_value
+            return loads_embedded_json(workflow_value) if isinstance(workflow_value, str) else workflow_value
         except Exception:
             pass
 
@@ -181,7 +202,7 @@ def extract_workflow_from_metadata(metadata: dict[str, Any]) -> Any | None:
     extra_pnginfo = prompt_data.get('extra_pnginfo', {})
     if isinstance(extra_pnginfo, str):
         try:
-            extra_pnginfo = json.loads(extra_pnginfo)
+            extra_pnginfo = loads_embedded_json(extra_pnginfo)
         except Exception:
             extra_pnginfo = {}
     return (
@@ -200,7 +221,7 @@ def extract_prompt_from_metadata(metadata: dict[str, Any]) -> dict[str, Any] | N
         return None
 
     try:
-        prompt_data = json.loads(prompt_value) if isinstance(prompt_value, str) else prompt_value
+        prompt_data = loads_embedded_json(prompt_value) if isinstance(prompt_value, str) else prompt_value
     except Exception:
         return None
     return prompt_data if isinstance(prompt_data, dict) else None
