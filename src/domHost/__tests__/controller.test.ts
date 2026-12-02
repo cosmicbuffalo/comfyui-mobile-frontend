@@ -864,6 +864,30 @@ describe('extension host', () => {
     useDomHostStore.setState({ virtualTypes: {} });
   });
 
+  it('asks again when the server does not say which pack owns a type, before calling the load finished', async () => {
+    vi.useFakeTimers();
+    const previousFetch = globalThis.fetch;
+    let asked = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      if (asked++ === 0) throw new TypeError('Failed to fetch');
+      return { ok: true, json: async () => ({ packs: { UnansweredNode: null } }) };
+    }));
+    try {
+      const unanswered: WorkflowNode = { ...panelNode(), id: 9, itemKey: 'root/node:9', type: 'UnansweredNode', outputs: [], widgets_values: [] };
+      useWorkflowStore.setState({ workflow: workflowWith([unanswered]), nodeTypes, activeSessionId: null, workflowLoadedAt: 42 });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(useDomHostStore.getState().settledLoadedAt).not.toBe(42);
+
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(asked).toBe(2);
+      expect(useDomHostStore.getState().settledLoadedAt).toBe(42);
+    } finally {
+      vi.stubGlobal('fetch', previousFetch);
+      vi.useRealTimers();
+      useWorkflowStore.setState({ workflowLoadedAt: undefined });
+    }
+  });
+
   it('builds a node on defaults, as stock does, when its pack cannot take the save read by schema slot', async () => {
     // Saved as desktop saves it: the pack's own widget first. By schema slot
     // `mode` would start as `true`, which the pack's creation hook cannot read.

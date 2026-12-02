@@ -11,8 +11,10 @@ on:
       - main
     paths:
       - "pyproject.toml"
-  # Manual re-publish (for example after a registry outage). Still gated on
-  # the tests; it does not touch the GitHub release.
+  # Manual publish (for example after a registry outage, or when the tests
+  # failed on the commit that bumped the version and a later commit fixed
+  # them). Still gated on the tests. The GitHub release step is safe to repeat:
+  # it keeps an existing tag and only updates a release not yet published.
   workflow_dispatch:
 
 jobs:
@@ -28,7 +30,7 @@ jobs:
     name: Publish GitHub Release
     needs: [tests, backend-tests]
     runs-on: ubuntu-latest
-    if: ${{ github.repository_owner == 'cosmicbuffalo' && github.event_name == 'push' }}
+    if: ${{ github.repository_owner == 'cosmicbuffalo' }}
     permissions:
       contents: write
     steps:
@@ -55,7 +57,19 @@ jobs:
           git tag "${TAG}" "${GITHUB_SHA}"
           git push origin "refs/tags/${TAG}"
 
+      # A manual run for a version that is already released (a registry
+      # retry) leaves that release alone: the action below refuses to update a
+      # published release and would fail the run.
+      - name: Check for a published release
+        id: existing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          STATE=$(gh release view "${{ steps.version.outputs.tag }}" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease' 2>/dev/null || true)
+          if [ "$STATE" = "false" ]; then echo "published=true" >> "$GITHUB_OUTPUT"; fi
+
       - name: Create and publish the release
+        if: ${{ steps.existing.outputs.published != 'true' }}
         uses: ncipollo/release-action@v1
         with:
           tag: ${{ steps.version.outputs.tag }}

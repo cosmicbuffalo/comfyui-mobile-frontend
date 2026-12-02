@@ -376,7 +376,7 @@ function sentLiterals(workflow: Workflow, nodeTypes: NodeTypes | null): Map<stri
   if (promptCache.has(workflow)) return promptCache.get(workflow) ?? null;
   let result: Map<string, Record<string, unknown>> | null = null;
   try {
-    const prompt = buildPromptFromWorkflow(workflow, nodeTypes) as Record<string, { inputs?: Record<string, unknown> }>;
+    const prompt = buildPromptFromWorkflow(workflow, nodeTypes, { keepFilenameTokens: true }) as Record<string, { inputs?: Record<string, unknown> }>;
     result = new Map();
     for (const [key, entry] of Object.entries(prompt)) {
       if (!key.includes(':') || !entry?.inputs) continue;

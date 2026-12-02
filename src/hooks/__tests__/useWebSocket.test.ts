@@ -1825,6 +1825,29 @@ describe('orphaned closed-tab run routing', () => {
       });
     });
 
+    it('clears a tab left executing by a backend restart even when another prompt identified itself during the queue read', async () => {
+      useWorkflowStore.setState({
+        sessions: [{ id: 'a' }, { id: 'b' }], activeSessionId: 'a',
+        promptToSession: { 'a-prompt': 'a', 'other-prompt': 'b' },
+        parkedSessions: { b: parkedTab },
+      });
+      await act(async () => { root.render(createElement(WebSocketHarness)); });
+      useWorkflowStore.setState({ isExecuting: true, executingPromptId: 'a-prompt' });
+      let releaseQueue!: (value: unknown) => void;
+      mockGetQueue.mockReturnValueOnce(new Promise((resolve) => { releaseQueue = resolve; }) as never);
+      const { settled } = await openSocket(0);
+      await fire({ type: 'progress', data: { value: 1, max: 10, node: '9', prompt_id: 'other-prompt' } });
+      await act(async () => {
+        releaseQueue({ queue_running: [], queue_pending: [] });
+        await settled;
+      });
+      expect(useWorkflowStore.getState()).toMatchObject({
+        isExecuting: false,
+        executingPromptId: null,
+        parkedSessions: { b: { executingPromptId: 'other-prompt' } },
+      });
+    });
+
     it('does not submit the same lost job from both reconnect continuations', async () => {
       vi.useFakeTimers();
       const autoRestore = useGenerationSettingsStore.getState().autoRestoreLostQueueJobs;

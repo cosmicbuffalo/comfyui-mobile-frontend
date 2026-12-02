@@ -72,7 +72,10 @@ export interface ChainBottomCall { refused: boolean; end(queued: boolean): void 
 export function beginChainBottom(): ChainBottomCall | null {
   const entry = inChain;
   if (!entry) return null;
-  if (entry.expired) return { refused: true, end() {} };
+  if (entry.expired) {
+    console.warn('[mobile extension host] app.queuePrompt call refused: the Run that owns it already timed out waiting for an extension');
+    return { refused: true, end() {} };
+  }
   entry.bottoms += 1;
   entry.reached = true;
   entry.onBottom?.(true);
@@ -89,10 +92,18 @@ export function beginChainBottom(): ChainBottomCall | null {
   };
 }
 
-/** Marks the entry as out of time; it stays the owner of late calls until its wrapper settles. */
+/** How long a timed-out entry keeps refusing late calls before it gives up ownership. */
+export const EXPIRED_OWNER_GRACE_MS = 30_000;
+
+/**
+ * Marks the entry as out of time; it stays the owner of late calls until its
+ * wrapper settles or the grace period ends. A wrapper that never settles must
+ * not make an extension's own later calls look like the timed-out Run's.
+ */
 export function expireChainEntry(entry: ChainEntry) {
   entry.expired = true;
   entry.onBottom = undefined;
+  setTimeout(() => { if (inChain === entry) inChain = null; }, EXPIRED_OWNER_GRACE_MS);
 }
 
 /** The wrapper's own work finished (or never will be waited for again). */

@@ -248,7 +248,7 @@ describe('teardownPushSubscription', () => {
 
     await teardownPushSubscription();
 
-    expect(removeMock).toHaveBeenCalledWith('https://push.example/abc');
+    expect(removeMock).toHaveBeenCalledWith('https://push.example/abc', expect.any(AbortSignal));
     expect(order).toEqual(['server', 'browser']);
   });
 
@@ -259,6 +259,28 @@ describe('teardownPushSubscription', () => {
 
     await expect(teardownPushSubscription()).resolves.toBeUndefined();
     expect(unsubscribe).toHaveBeenCalled();
+  });
+
+  it('gives up on a stalled server delete and still unsubscribes the browser', async () => {
+    vi.useFakeTimers();
+    try {
+      removeMock.mockImplementation((_endpoint, signal) => new Promise((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+      }));
+      const unsubscribe = vi.fn(async () => true);
+      stubRegistration({ endpoint: 'https://push.example/abc', unsubscribe });
+
+      const done = vi.fn();
+      void teardownPushSubscription().then(done);
+      await vi.advanceTimersByTimeAsync(3900);
+      expect(done).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(200);
+
+      expect(unsubscribe).toHaveBeenCalled();
+      expect(done).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('resolves quietly with no service worker and with no subscription', async () => {

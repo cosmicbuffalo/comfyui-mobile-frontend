@@ -8,6 +8,9 @@ import { touchBoundedMap, WORKFLOW_DIFF_CAP } from './queueHelpers';
 // is retried on the next load, not on every render.
 const upgradedDiffIds = new Set<string>();
 
+// The restore currently posting jobs, so a later caller can wait on its outcome.
+let restoreInFlight: Promise<void> | null = null;
+
 /**
  * Shadow-queue recovery: tracks queued prompts as "shadow jobs" so that, after a
  * server restart drops in-flight work, the lost jobs can be detected and
@@ -201,7 +204,13 @@ export const createQueueRecoverySlice: StateCreator<
     const { auto = false, onRestored } = options ?? {};
     const state = get();
     // A restore already posting jobs covers them; a second caller (a
-    // replacement socket) must not post the same jobs again.
+    // replacement socket) waits for it rather than posting the same jobs
+    // again. Whatever is still recoverable afterwards was not restored (the
+    // first attempt failed), so the retry runs on this caller's connection.
+    if (state.isRestoringLostJobs && restoreInFlight) {
+      await restoreInFlight.catch(() => {});
+      return get().restoreLostJobs(options);
+    }
     if (state.isRestoringLostJobs) return;
     const jobs = state.recoverableJobIds
       .map((id) => state.shadowQueueJobs[id])
@@ -209,7 +218,7 @@ export const createQueueRecoverySlice: StateCreator<
     if (jobs.length === 0) return;
 
     set({ isRestoringLostJobs: true });
-    try {
+    const run = (async () => {
       for (const job of jobs) {
         const response = await api.queuePrompt({
           prompt: job.prompt,
@@ -271,10 +280,15 @@ export const createQueueRecoverySlice: StateCreator<
         });
       }
       await get().fetchQueue();
+    })();
+    restoreInFlight = run;
+    try {
+      await run;
     } catch (err) {
       console.error('Failed to restore lost queue jobs:', err);
       throw err;
     } finally {
+      restoreInFlight = null;
       set({ isRestoringLostJobs: false });
     }
   },

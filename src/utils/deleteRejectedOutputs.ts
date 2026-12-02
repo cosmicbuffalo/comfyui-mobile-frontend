@@ -1,5 +1,11 @@
 import { deleteFile, type AssetSource } from '@/api/client';
-import { flushFileStateMutations, hasPendingFileStateMutation, useOutputsStore } from '@/hooks/useOutputs';
+import {
+  flushFileStateMutations,
+  hasPendingFileStateMutation,
+  rejectWriteFailedSince,
+  rejectWriteFailureMark,
+  useOutputsStore,
+} from '@/hooks/useOutputs';
 import { useHistoryStore } from '@/hooks/useHistory';
 import { settleWithConcurrency } from './settleWithConcurrency';
 
@@ -21,9 +27,14 @@ export async function deleteRejectedOutputs(): Promise<DeleteRejectedResult> {
   // write is still unresolved is not trusted for a permanent delete.
   // Only what the confirmation counted can be deleted: capture before waiting.
   const confirmed = new Set(useOutputsStore.getState().rejected);
+  const failureMark = rejectWriteFailureMark();
   await flushFileStateMutations();
+  // A reject write that failed meanwhile never reached the server, so a mark a
+  // hydration restored from it is not what the user last chose.
   const ids = useOutputsStore.getState().rejected.filter(
-    (id) => confirmed.has(id) && !hasPendingFileStateMutation(id),
+    (id) => confirmed.has(id)
+      && !hasPendingFileStateMutation(id)
+      && !rejectWriteFailedSince(id, failureMark),
   );
   if (ids.length === 0) return { attempted: 0, deleted: 0, failed: 0 };
 

@@ -97,6 +97,22 @@
 - A mask editor save writes the image as `clipspace/<name>.png`, without
   the ` [input]` suffix, as desktop does since frontend 1.61. Older saves
   still load and reopen with their layers.
+- A node that a pack's desktop script registers is no longer listed as
+  missing when the page loads while the server is still starting.
+- A confirmation or dialog dims the whole window, including the top and
+  bottom bars.
+- Command/Ctrl + Delete on the Queue panel opens **Delete rejected** with
+  its delete button focused.
+- A file un-rejected while **Delete rejected** is running is left alone
+  when that change could not be saved.
+- A lost job whose restore failed during a reconnect is restored on the
+  new connection instead of waiting in the banner.
+- After a server restart, a workflow tab no longer stays marked as running
+  when another job starts during the reconnect.
+- A pack's own queue button works again 30 seconds after one of its runs
+  timed out, instead of only after the next Run.
+- The queue preview no longer reports a changed filename prefix on every
+  run for a save node inside a subgraph whose prefix uses date tokens.
 
 ## 3.4.4 - 2026-11-11
 

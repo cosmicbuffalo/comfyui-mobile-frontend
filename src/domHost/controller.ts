@@ -18,7 +18,7 @@ import { makeLocationPointer } from '@/utils/mobileLayout';
 import { resolveScopeForHierarchicalKey, resolveNodeByHierarchicalKey, updateNodeInScope, findSubgraph } from '@/utils/canonicalWorkflowOps';
 import { registerDomHostBridge, takeAddedNode, takeRunArgs, type ResolvedPrompt } from './bridge';
 import { candidateTypes, packOfType, workflowNodeTypes, type NodePackMap } from './candidates';
-import { importPack, listExtensions, packsToRun, resolveNodePacks } from './loader';
+import { discoveryReadFailed, importPack, listExtensions, packsToRun, resolveNodePacks } from './loader';
 import { STOCK_MODULES, textReplacementSource } from './runtime/modules';
 import { api, app, extensionRuntime, installGlobals, invokeAsync, invokeOn, invokeSync, passPromptThrough, queueThrough, registeredNodeType, setNodeFactory, setQueueHandlers, setRootGraph, setHookLimitHandler, setServerNodeTypeLookup, type ComfyExtension } from './runtime/app';
 import { LGraph, LGraphNode, LLink, setWidgetValueQuietly, type NodeHostHooks } from './runtime/litegraph';
@@ -35,6 +35,8 @@ import { runRecord } from '@/utils/seedBump';
 import { applyNodeSlotEdit } from '@/utils/nodeSlotEdit';
 
 const FLUSH_DELAY_MS = 250;
+/** Waits between repeats of a discovery read the server did not answer: a minute in all, about what a restart takes. */
+const DISCOVERY_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 15000, 30000];
 
 interface NodeHost {
   itemKey: string;
@@ -235,10 +237,21 @@ class DomHostController {
     const { workflow, nodeTypes } = state;
     if (!workflow || !nodeTypes) return;
     if (workflow === this.lastWorkflow) return;
-    const [paths, packMap] = await Promise.all([listExtensions(), resolveNodePacks(workflow, nodeTypes)]);
+    let [paths, packMap] = await Promise.all([listExtensions(), resolveNodePacks(workflow, nodeTypes)]);
+    // A server that is still starting refuses these reads. Ask again before
+    // deciding anything from an empty answer: until then this pass is still
+    // running, so nothing calls a pack-registered node missing.
+    for (const delay of DISCOVERY_RETRY_DELAYS_MS) {
+      if (!discoveryReadFailed()) break;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      [paths, packMap] = await Promise.all([listExtensions(), resolveNodePacks(workflow, nodeTypes)]);
+    }
+    // Still unanswered: go on with what there is, and leave the workflow
+    // unmarked so the next change to it or to the node types asks again.
+    const complete = !discoveryReadFailed();
     this.packMap = packMap;
     const packs = packsToRun(workflow, nodeTypes, paths, packMap);
-    if (!packs.length && !this.hosts.size) { this.settleOrders(workflow); this.lastWorkflow = workflow; return; }
+    if (!packs.length && !this.hosts.size) { this.settleOrders(workflow); if (complete) this.lastWorkflow = workflow; return; }
     await this.ensurePacks(packs, paths, workflow, nodeTypes);
     // The workflow may have moved on while scripts loaded; work on the latest.
     const latest = useWorkflowStore.getState();
@@ -246,7 +259,7 @@ class DomHostController {
     await this.ensureClasses(latest.workflow, latest.nodeTypes);
     this.syncWorkflow(latest.workflow, latest.nodeTypes);
     this.settleOrders(latest.workflow);
-    this.lastWorkflow = latest.workflow;
+    if (complete) this.lastWorkflow = latest.workflow;
   }
 
   /** A node with no host (its class never registered) is read by schema slot; say so, so its card stops waiting. */

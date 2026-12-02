@@ -601,6 +601,35 @@ describe('Run through desktop extensions\' queue wrappers', () => {
       } finally { vi.useRealTimers(); }
     });
 
+    it('lets an extension\'s own call queue again after a wrapper that never settles has timed out', async () => {
+      fakeTimers();
+      try {
+        loadWorkflow([makeNode(1)]);
+        const posts = slowPrompt(10);
+        const queuePrompt = app.queuePrompt;
+        let calls = 0;
+        // Hangs for good on its first call only.
+        app.queuePrompt = async (...args: Parameters<typeof queuePrompt>) => {
+          calls += 1;
+          if (calls === 1) await new Promise<void>(() => {});
+          return queuePrompt(...args);
+        };
+        let result: boolean | undefined;
+        void useWorkflowStore.getState().queueWorkflow(1).then((r) => { result = r; });
+        await advance(EXTENSION_WAIT_LIMIT_MS + 1_000);
+        expect(result).toBe(false);
+        // Inside the grace period the timed-out Run still owns late calls.
+        expect(await app.queuePrompt(0, 1)).toBe(false);
+        expect(posts.started).toHaveLength(0);
+        await advance(31_000);
+        let own: boolean | undefined;
+        void app.queuePrompt(0, 1).then((r: boolean) => { own = r; });
+        await advance(60_000, () => own !== undefined);
+        expect(own).toBe(true);
+        expect(posts.started).toHaveLength(1);
+      } finally { vi.useRealTimers(); }
+    });
+
     it('queues nothing when a wrapper that already timed out finally calls through', async () => {
       fakeTimers();
       try {

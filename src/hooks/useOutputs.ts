@@ -250,6 +250,11 @@ const fileStateChangeStamps = new Map<string, number>();
 const hiddenChangeStamps = new Map<string, number>();
 const hiddenWritesPending = new Map<string, number>();
 let fileStateChangeCounter = 0;
+// Mark writes that failed, by prefixed id, with the order they failed in. The
+// server never saw those changes, so what it reports no longer says what the
+// user last chose.
+const rejectWriteFailures = new Map<string, number>();
+let rejectWriteFailureCounter = 0;
 // Same idea for files deleted locally: a listing requested earlier still names them.
 const fileDeleteStamps = new Map<string, number>();
 
@@ -322,7 +327,12 @@ function queueFileStateMutation(
       fileStateChangeStamps.set(key, ++fileStateChangeCounter);
     }
   };
-  request.then(cleanup, cleanup);
+  request.then(cleanup, () => {
+    // Any mark, not only reject: favoriting a rejected file clears its reject
+    // mark too, and that write failing leaves the server calling it rejected.
+    rejectWriteFailures.set(key, ++rejectWriteFailureCounter);
+    cleanup();
+  });
   return request;
 }
 
@@ -334,6 +344,16 @@ function queueFileStateMutation(
 // after a beat and render: the write is still in flight and its own retry path
 // is unaffected.
 const FILE_STATE_FLUSH_TIMEOUT_MS = 4000;
+
+/** Position in the order of failed mark writes; pair with rejectWriteFailedSince. */
+export function rejectWriteFailureMark(): number {
+  return rejectWriteFailureCounter;
+}
+
+/** True if a mark write for this file id failed after `mark` was taken. */
+export function rejectWriteFailedSince(id: string, mark: number): boolean {
+  return (rejectWriteFailures.get(id) ?? 0) > mark;
+}
 
 /** True while a mark write for this file id has not settled. */
 export function hasPendingFileStateMutation(id: string): boolean {

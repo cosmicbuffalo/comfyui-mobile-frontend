@@ -25,6 +25,7 @@ function buildExpandedPrompt(
   promptKeyMap: Map<number, string>,
   nodeTypes: NodeTypes,
   seedOverrides?: Record<number, number>,
+  keepFilenameTokens?: boolean,
 ): QueuePrompt {
   const prompt: QueuePrompt = {};
   const allowedNodeIds = new Set<number>();
@@ -79,6 +80,7 @@ function buildExpandedPrompt(
       getNodeWidgetIndexMap(expanded, node),
       seedOverrides,
       promptKeyMap,
+      keepFilenameTokens,
     );
     prompt[promptKey] = { class_type: classType, inputs, _meta: buildPromptMetadata(node, classType, nodeTypes[classType]?.display_name) };
   }
@@ -147,6 +149,7 @@ export async function buildQueuePrompt(
 export function buildPromptFromWorkflow(
   workflow: Workflow,
   nodeTypes: NodeTypes,
+  options?: { keepFilenameTokens?: boolean },
 ): Record<string, unknown> {
   // Repair link/slot consistency before building the prompt — the prompt is
   // built from inputs[].link, so a stale link would silently drop a branch.
@@ -158,5 +161,5 @@ export function buildPromptFromWorkflow(
   // Everywhere's broadcasts are links like UE makes them at queue time.
   const { workflow: expanded, promptKeyMap } = expandWorkflowSubgraphs(addUseEverywhereLinks(validated, nodeTypes), nodeTypes);
 
-  return buildExpandedPrompt(expanded, promptKeyMap, nodeTypes);
+  return buildExpandedPrompt(expanded, promptKeyMap, nodeTypes, undefined, options?.keepFilenameTokens);
 }

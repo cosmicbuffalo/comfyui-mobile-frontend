@@ -1,6 +1,7 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useAnyMediaViewerOpen } from '@/hooks/useAnyMediaViewerOpen';
+import { Z_LAYERS } from '@/components/zLayers';
 
 interface DialogAction {
   label: ReactNode;
@@ -74,11 +75,11 @@ export function Dialog({
     return 'px-3 py-2 rounded-lg text-sm font-medium text-slate-200 hover:bg-white/10 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-transparent';
   };
 
-  // The chrome bars are inset out of the backdrop so a dialog never covers
-  // them — except when a full-screen media viewer is up, which paints over the
-  // top bar itself. Leaving the inset in place there cuts a top-bar-sized strip
-  // of un-dimmed viewer out of the top of the backdrop, so ask about the viewer
-  // here rather than relying on every call site to pass `fullscreen`.
+  // The backdrop always dims the whole window, bars included, and sits above
+  // them whatever layer the caller asked for. The dialog itself stays clear of
+  // the bars by padding — except over a full-screen media viewer (or a caller's
+  // own full-screen overlay), which paints over the bars, so the dialog centres
+  // on the whole screen there.
   const mediaViewerOpen = useAnyMediaViewerOpen();
   const coversChrome = fullscreen || mediaViewerOpen;
 
@@ -228,11 +229,13 @@ export function Dialog({
     <div
       ref={dialogRootRef}
       data-dialog-root="true"
-      className={`fixed left-0 right-0 pointer-events-auto bg-black/50 flex ${alignClass} justify-center p-4 overscroll-contain`}
+      className={`fixed inset-0 pointer-events-auto bg-black/50 flex ${alignClass} justify-center p-4 overscroll-contain`}
       style={{
-        zIndex,
-        top: coversChrome ? 0 : 'var(--top-bar-offset, 0px)',
-        bottom: coversChrome ? 0 : 'var(--bottom-bar-offset, 0px)',
+        zIndex: Math.max(zIndex, Z_LAYERS.aboveBottomBar),
+        ...(coversChrome ? null : {
+          paddingTop: `calc(var(--top-bar-offset, 0px) + ${align === 'top' ? '1.5rem' : '1rem'})`,
+          paddingBottom: 'calc(var(--bottom-bar-offset, 0px) + 1rem)',
+        }),
       }}
       onClick={handleBackdropClick}
       onTouchMove={(event) => {
