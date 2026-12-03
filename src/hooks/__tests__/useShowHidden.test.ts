@@ -18,6 +18,33 @@ describe('useShowHiddenStore', () => {
     expect(useShowHiddenStore.getState().showHidden).toBe(false);
   });
 
+  it('mirrors the switch into a cookie the server can read', () => {
+    const written: string[] = [];
+    const spy = vi.spyOn(document, 'cookie', 'set').mockImplementation((value) => {
+      written.push(value);
+    });
+    try {
+      useShowHiddenStore.getState().setShowHidden(true);
+      // Lapses after the auto-hide wait, so the files hide again elsewhere
+      // once this app has been gone that long.
+      expect(written.at(-1)).toBe(
+        `mobile_show_hidden=1; path=/; max-age=${DEFAULT_AUTO_HIDE_MINUTES * 60}; samesite=lax`,
+      );
+
+      useShowHiddenStore.getState().setAutoHideMinutes(null);
+      expect(written.at(-1)).toContain('max-age=31536000');
+
+      // "As soon as I leave" still has to outlive the gap between idle polls.
+      useShowHiddenStore.getState().setAutoHideMinutes(0);
+      expect(written.at(-1)).toContain('max-age=90;');
+
+      useShowHiddenStore.getState().setShowHidden(false);
+      expect(written.at(-1)).toBe('mobile_show_hidden=; path=/; max-age=0; samesite=lax');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('persists and rehydrates the preference for the next page load', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_700_000_000_000);

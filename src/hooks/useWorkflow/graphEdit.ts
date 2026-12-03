@@ -11,6 +11,8 @@ import {useWorkflowClipboardStore, type WorkflowClipboardPayload} from "@/hooks/
 import {applyClipboardPaste, type PasteResult, buildGroupClipboardPayload, buildNodeClipboardPayload, buildMultiNodeClipboardPayload, collectGroupMoveSelection, placeGroupsIntoGroup, placePastedNodesIntoGroup} from "@/utils/workflowClipboard";
 import {isComboType, buildDefaultConnectionInputs, buildDefaultWidgetValues} from "@/utils/workflowInputs";
 import { nativeNewNode } from "@/utils/workflowInputs/nativeNewNode";
+import { withoutHiddenFileOptions } from "@/utils/hiddenFileOptions";
+import { useShowHiddenStore } from "@/hooks/useShowHidden";
 import {growAutogrowNode} from '@/utils/workflowInputs/dynamicComboRebuild';
 import { growSwitchSockets } from "@/utils/dynamicSwitchSockets";
 import {collectMoveIntoSubgraphTargets, subgraphTypesAddableIn} from "@/utils/moveIntoSubgraphTargets";
@@ -478,7 +480,10 @@ const addNode: WorkflowState["addNode"] = (nodeType, options) => {
   // Build default widget values in slot order, including the sub-inputs a
   // DynamicCombo's default option contributes and any schema-declared
   // control_after_generate slot that follows an INT seed.
-  const { widgets_values: widgetsValues, properties: nativeProperties } = nativeNewNode(nodeType, typeDef, buildDefaultWidgetValues(typeDef, {
+  // Stock is given its file dropdowns without hidden files while Show hidden
+  // is off, so a new node there starts on the first file that is not hidden.
+  const defaultsDef = useShowHiddenStore.getState().showHidden ? typeDef : withoutHiddenFileOptions(typeDef);
+  const { widgets_values: widgetsValues, properties: nativeProperties } = nativeNewNode(nodeType, typeDef, buildDefaultWidgetValues(defaultsDef, {
     emitSeedControl: !nodeTypeStripsSeedControl(nodeType),
   }));
 

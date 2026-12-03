@@ -146,6 +146,10 @@ export function useWebSocket() {
   // Binary preview frames carry no prompt_id, so this tells us which session's
   // node the preview belongs to (it may be a parked, non-active session).
   const executingPromptIdRef = useRef<string | null>(null);
+  // The SaveImageWebsocket node the core socket last said is running. Its image
+  // follows that frame on the same socket, so this, unlike the execution state
+  // the progress socket also writes, always names the node the image is for.
+  const websocketSaveTargetRef = useRef<{ itemKey: string; sessionId: string | null | undefined } | null>(null);
   /**
    * Core sends one id-less `executing` frame when a socket opens. Whose node it
    * is can only be read from the refreshed queue, so it waits here until this
@@ -687,6 +691,14 @@ export function useWebSocket() {
           }
           if (nodeId !== null && !promptId) break;
           const ctx = getSessionContext(promptId);
+          websocketSaveTargetRef.current = null;
+          if (nodeId !== null && !ctx.orphaned) {
+            const saveKey = resolveNodeHierarchicalKey(nodeId, ctx);
+            const nodes = saveKey && ctx.workflow ? collectAllWorkflowNodes(ctx.workflow) : [];
+            if (saveKey && nodes.some((node) => node.itemKey === saveKey && node.type === 'SaveImageWebsocket')) {
+              websocketSaveTargetRef.current = { itemKey: saveKey, sessionId: ctx.sessionId };
+            }
+          }
           // Per-node timings for the desktop Queue panel's Progress section.
           if (promptId) useRunNodeTimelineStore.getState().recordExecuting(promptId, nodeId);
 
@@ -1201,6 +1213,10 @@ export function useWebSocket() {
       }
       // Node card: the active node, or a parked binary-only output.
       const nodeUrl = URL.createObjectURL(blob);
+      // A websocket save's image is the node's whole result. The progress
+      // socket may already have ended the run by the time it arrives.
+      const saveTarget = websocketSaveTargetRef.current;
+      if (saveTarget) { storeActions().setLatentPreview(nodeUrl, saveTarget.itemKey, saveTarget.sessionId ?? undefined); return; }
       const itemKey = resolvePreviewItemKey();
       if (!itemKey) { URL.revokeObjectURL(nodeUrl); return; }
       storeActions().setLatentPreview(nodeUrl, itemKey, execPromptId ? useWorkflowStore.getState().promptToSession[execPromptId] : undefined);
@@ -1219,7 +1235,9 @@ export function useWebSocket() {
         }
         return;
       }
-      if (useGenerationSettingsStore.getState().lowResourceMode) return;
+      // Low resource mode drops previews, not a websocket save's image: that
+      // is the node's output and exists nowhere else.
+      if (useGenerationSettingsStore.getState().lowResourceMode && !websocketSaveTargetRef.current) return;
       const parsed = parseBinaryPreviewMessage(data);
       if (!parsed || parsed.kind === 'text') return;
       if (parsed.kind === 'image') {

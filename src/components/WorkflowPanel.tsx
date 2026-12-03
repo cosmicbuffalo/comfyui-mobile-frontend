@@ -298,6 +298,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
   const {
     bookmarkBarRef,
     bookmarkListRef,
+    bookmarkListOverflows,
     bookmarkListMaskStyle,
     bookmarkTopFade,
     bookmarkBottomFade,
@@ -1565,18 +1566,25 @@ export const WorkflowPanel = memo(function WorkflowPanel({
           {/* Pinned above the scrolling list, like the forward control below it,
               so both stay reachable however far the list is scrolled. */}
           {isDesktop && (
-            <button
-              type="button"
-              // Pinned above the list rather than scrolling with it: it is the
-              // way out of a bar too tall to see the end of, which is exactly
-              // when it would otherwise be scrolled out of reach.
-              className="desktop-bookmark-collapse flex h-8 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-slate-900/95 text-xs text-slate-300 shadow-sm hover:bg-white/5"
-              aria-label={t("Collapse bookmarks")}
-              onClick={() => setBookmarkBarCollapsed(true)}
-            >
-              <BookmarkIconSvg className="w-4 h-4 text-amber-500" />
-              {t("Collapse bookmarks")}
-            </button>
+            // Reserves the same right-hand gutter as the list below whenever
+            // the list scrolls (its `pr-2` and scrollbar), so the button is
+            // exactly as wide as the entries instead of overhanging them.
+            <div className={`desktop-bookmark-collapse-gutter flex shrink-0 overflow-y-hidden ${bookmarkListOverflows ? "pr-2 [scrollbar-gutter:stable]" : ""}`}>
+              <button
+                type="button"
+                // Pinned above the list rather than scrolling with it: it is the
+                // way out of a bar too tall to see the end of, which is exactly
+                // when it would otherwise be scrolled out of reach.
+                // `px-3` and `whitespace-nowrap`: however narrow the bar gets,
+                // the icon and the words keep clear of the button's edges.
+                className="desktop-bookmark-collapse flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-white/10 bg-slate-900/95 px-3 text-xs text-slate-300 shadow-sm hover:bg-white/5"
+                aria-label={t("Collapse bookmarks")}
+                onClick={() => setBookmarkBarCollapsed(true)}
+              >
+                <BookmarkIconSvg className="w-4 h-4 shrink-0 text-amber-500" />
+                {t("Collapse bookmarks")}
+              </button>
+            </div>
           )}
           {!isDesktop && canCycleBookmarksBack && (
             <button
@@ -1607,7 +1615,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
               bookmarkListScrollLocked ? "overflow-y-hidden" : "overflow-y-auto"
             } ${
               isDesktop
-                ? "items-stretch pr-2"
+                ? `items-stretch ${bookmarkListOverflows ? "pr-2 [scrollbar-gutter:stable]" : ""}`
                 : "items-center [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
             } ${
               isBookmarkRepositioning ? "cursor-grab" : ""
@@ -1617,7 +1625,10 @@ export const WorkflowPanel = memo(function WorkflowPanel({
             // have followed the hold.
             style={{
               ...bookmarkListMaskStyle,
-              touchAction: isBookmarkRepositioning ? "none" : "pan-y",
+              // Also `none` on a phone when the list has nothing to scroll, so
+              // an up or down flick reaches the bar and puts it away instead of
+              // being taken as a pan that goes nowhere.
+              touchAction: isBookmarkRepositioning || (!isDesktop && !bookmarkListOverflows) ? "none" : "pan-y",
             }}
           >
             {bookmarkEntries.map((entry, index) => isDesktop ? (

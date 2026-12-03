@@ -1081,6 +1081,77 @@ describe('orphaned closed-tab run routing', () => {
     expect(revoke).toHaveBeenCalledWith(frame);
   });
 
+  // The progress socket is a second connection: on a fast (cached) run its
+  // terminal frame can overtake the core socket's node start and image.
+  it.each(['before', 'after'])('shows a SaveImageWebsocket frame when the progress socket reports the run finished %s the node starts', async (order) => {
+    let seq = 0;
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = () => `blob:binary-${++seq}`;
+      static revokeObjectURL = vi.fn();
+    });
+    const workflow = { ...emptyWorkflow, nodes: [{
+      id: 9, itemKey: 'root/node:9', type: 'SaveImageWebsocket', inputs: [], outputs: [],
+      pos: [0, 0], size: [200, 200], flags: {}, order: 0, mode: 0, properties: {}, widgets_values: [],
+    }] } as Workflow;
+    useWorkflowStore.setState({
+      workflow, expandedNodeIdMap: { '9': 'root/node:9' }, expandedNodePathMap: {},
+      promptToSession: { 'fast-prompt': 'active' }, parkedSessions: {},
+    });
+    useGenerationSettingsStore.setState({ lowResourceMode: false });
+    await mount();
+    const finished = async () => act(async () => {
+      progressCallbacks[0]?.onMessage({ type: 'finished', prompt_id: 'fast-prompt' });
+      await Promise.resolve();
+    });
+    const bytes = new Uint8Array(12);
+    new DataView(bytes.buffer).setUint32(0, 1, false);
+    new DataView(bytes.buffer).setUint32(4, 1, false);
+    bytes.set([0xff, 0xd8, 0xff, 0xd9], 8);
+
+    if (order === 'before') await finished();
+    await fire({ type: 'executing', data: { node: '9', prompt_id: 'fast-prompt' } });
+    if (order === 'after') await finished();
+    await act(async () => { onBinaryMessage?.(bytes.buffer); });
+
+    expect(useWorkflowStore.getState().latentPreviews['root/node:9']).toMatch(/^blob:binary-/);
+    await fire({ type: 'executing', data: { node: null, prompt_id: 'fast-prompt' } });
+    expect(useWorkflowStore.getState().latentPreviews['root/node:9']).toMatch(/^blob:binary-/);
+  });
+
+  it('shows a SaveImageWebsocket frame in low resource mode: it is the node\'s output, not a preview', async () => {
+    let seq = 0;
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = () => `blob:binary-${++seq}`;
+      static revokeObjectURL = vi.fn();
+    });
+    const workflow = { ...emptyWorkflow, nodes: [{
+      id: 9, itemKey: 'root/node:9', type: 'SaveImageWebsocket', inputs: [], outputs: [],
+      pos: [0, 0], size: [200, 200], flags: {}, order: 0, mode: 0, properties: {}, widgets_values: [],
+    }, {
+      id: 3, itemKey: 'root/node:3', type: 'KSampler', inputs: [], outputs: [],
+      pos: [0, 0], size: [200, 200], flags: {}, order: 0, mode: 0, properties: {}, widgets_values: [],
+    }] } as Workflow;
+    useWorkflowStore.setState({
+      workflow, expandedNodeIdMap: { '9': 'root/node:9', '3': 'root/node:3' }, expandedNodePathMap: {},
+      promptToSession: { 'low-prompt': 'active' }, parkedSessions: {},
+    });
+    useGenerationSettingsStore.setState({ lowResourceMode: true });
+    await mount();
+    const bytes = new Uint8Array(12);
+    new DataView(bytes.buffer).setUint32(0, 1, false);
+    new DataView(bytes.buffer).setUint32(4, 1, false);
+    bytes.set([0xff, 0xd8, 0xff, 0xd9], 8);
+
+    await fire({ type: 'executing', data: { node: '3', prompt_id: 'low-prompt' } });
+    await act(async () => { onBinaryMessage?.(bytes.buffer); });
+    expect(useWorkflowStore.getState().latentPreviews['root/node:3']).toBeUndefined();
+
+    await fire({ type: 'executing', data: { node: '9', prompt_id: 'low-prompt' } });
+    await act(async () => { onBinaryMessage?.(bytes.buffer); });
+    expect(useWorkflowStore.getState().latentPreviews['root/node:9']).toMatch(/^blob:binary-/);
+    useGenerationSettingsStore.setState({ lowResourceMode: false });
+  });
+
   it.each([
     { end: 'finishes', msg: { type: 'executing', data: { node: null, prompt_id: 'bg-prompt' } } },
     { end: 'errors', msg: { type: 'execution_error', data: { prompt_id: 'bg-prompt', node_id: '9', exception_message: 'boom' } } },

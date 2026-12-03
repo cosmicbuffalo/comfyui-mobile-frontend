@@ -877,16 +877,12 @@ export function useBookmarkBar(deps: BookmarkBarDeps) {
       const dx = event.clientX - pointerState.startX;
       const dy = event.clientY - pointerState.startY;
       const dt = Date.now() - pointerState.startTime;
-      if (!isDesktop && Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) && dt < 500) {
-        // Toward the edge it is pinned to means "get out of the way"; away from
-        // it still means "move to the other side". One gesture, read by its
-        // direction, because both are about where the bar should sit.
-        const towardPinnedEdge = bookmarkBarSide === "left" ? dx < 0 : dx > 0;
-        if (towardPinnedEdge) {
-          setBookmarkBarCollapsed(true);
-        } else {
-          setBookmarkBarPosition({ side: bookmarkBarSide === "left" ? "right" : "left" });
-        }
+      if (!isDesktop && Math.hypot(dx, dy) > 40 && dt < 500) {
+        // Any flick puts the bar away, whichever way it goes: on a phone the
+        // bar is too narrow to aim a sideways one at. A list long enough to
+        // scroll takes vertical drags for itself and never reaches here.
+        // Changing sides is done by holding the bar and carrying it across.
+        setBookmarkBarCollapsed(true);
         // A flick that began on a bookmark still ends in that button's click.
         // Without swallowing it, swiping the bar away would also navigate to
         // whichever bookmark the finger happened to start on.
@@ -894,13 +890,11 @@ export function useBookmarkBar(deps: BookmarkBarDeps) {
       }
     },
     [
-      bookmarkBarSide,
       clearBookmarkLongPress,
       finalizeBookmarkPosition,
       isBookmarkDragging,
       isBookmarkRepositioning,
       isDesktop,
-      setBookmarkBarPosition,
       setBookmarkBarCollapsed,
       stopBookmarkRepositioning,
     ],
@@ -991,11 +985,17 @@ export function useBookmarkBar(deps: BookmarkBarDeps) {
   const bookmarkListRef = useRef<HTMLDivElement>(null);
   const [bookmarkTopFade, setBookmarkTopFade] = useState(0);
   const [bookmarkBottomFade, setBookmarkBottomFade] = useState(0);
+  // Whether the list has more bookmarks than fit, i.e. shows a scrollbar. The
+  // desktop bar reserves the scrollbar's gutter only then: reserved always, it
+  // leaves an empty strip down the bar's right edge that the move outline
+  // visibly wraps.
+  const [bookmarkListOverflows, setBookmarkListOverflows] = useState(false);
 
   const updateBookmarkScrollFades = useCallback(() => {
     const list = bookmarkListRef.current;
     if (!list) return;
     const maxScroll = list.scrollHeight - list.clientHeight;
+    setBookmarkListOverflows(maxScroll > BOOKMARK_EDGE_EPSILON);
     const hiddenAbove = list.scrollTop;
     const hiddenBelow = maxScroll - list.scrollTop;
     setBookmarkTopFade(
@@ -1121,6 +1121,7 @@ export function useBookmarkBar(deps: BookmarkBarDeps) {
   return {
     bookmarkBarRef,
     bookmarkListRef,
+    bookmarkListOverflows,
     bookmarkListMaskStyle,
     bookmarkTopFade,
     bookmarkBottomFade,

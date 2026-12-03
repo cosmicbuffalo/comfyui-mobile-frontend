@@ -10,6 +10,7 @@ import { NodeCardNote } from '@/components/WorkflowPanel/NodeCard/Note';
 import type { LGraphNode } from '@/domHost/runtime/litegraph';
 import { touchDomHost } from '@/domHost/bridge';
 import { commitWidget, comboValues, drawLegacyWidget, pressButton, roundNumber, useAdoptElement } from './panelWidgetActions';
+import { attachTouchAsMouse } from './touchAsMouse';
 
 const GEOMETRY = ['width', 'height', 'left', 'top'] as const;
 
@@ -36,6 +37,8 @@ export function DomWidgetSlot({ widget, itemKey, className, style }: { widget: a
     observer.observe(el, { attributes: true, attributeFilter: ['style'] });
     return () => observer.disconnect();
   }, []);
+  // The pack's element expects a mouse; a finger drag is replayed as one.
+  useEffect(() => (ref.current ? attachTouchAsMouse(ref.current) : undefined), []);
   const touch = () => touchDomHost(itemKey);
   return (
     <div
