@@ -1244,6 +1244,8 @@ On the Outputs page, `Command+F` / `Ctrl+F` opens and focuses output search.
 
 **Show hidden** is one preference shared by every list that can hide things — outputs, the queue, the workflow lists, the input picker — and `Command+Shift+.` toggles it from anywhere in the app, the way Finder does. It is `Command` specifically: `Ctrl+Shift+.` is deliberately left alone. By default it also turns itself back off after five minutes away from the app or idle in front of it, so hidden things do not stay on display for whoever picks the device up next — tune or disable that under [Preferences](#preferences) → **Re-hide hidden files when you leave**.
 
+Hidden files stay hidden in the stock ComfyUI frontend too: its assets panel, its job history, `/view` and node dropdowns that list files, such as Load Image, leave them out while **Show hidden** is off in the same browser, and show them once you turn it on here. The stock frontend has no switch of its own, so that follows this app's, including the automatic re-hide. Dropdowns catch up when the stock frontend is reloaded or its node definitions are refreshed, and a workflow that uses a hidden file is listed there under missing inputs until then; it still runs.
+
 The image viewer accepts these keys when no text input is focused:
 
 | Key | Action |

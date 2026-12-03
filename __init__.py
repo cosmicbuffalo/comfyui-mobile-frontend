@@ -60,6 +60,7 @@ def _bootstrap():
     import mobile_routes_system
     import mobile_routes_workflows
     import mobile_static
+    import mobile_stock_hidden
     import mobile_telemetry
     import mobile_validate_inputs
     from aiohttp import web
@@ -104,6 +105,9 @@ def _bootstrap():
 
         server.PromptServer.instance.app.middlewares.append(
             mobile_object_info._object_info_alias_middleware
+        )
+        server.PromptServer.instance.app.middlewares.append(
+            web.middleware(mobile_stock_hidden.stock_hidden_middleware)
         )
 
         server.PromptServer.instance.app.router.add_get('/mobile', redirect_to_mobile)

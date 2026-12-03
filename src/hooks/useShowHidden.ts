@@ -227,8 +227,37 @@ if (!hadPersistedPreference) {
   useShowHiddenStore.getState().setShowHidden(initialShowHidden);
 }
 
+/**
+ * The switch, as the server can read it. Stock ComfyUI's own file listings and
+ * `/view` withhold hidden files unless this cookie is set, and a cookie is the
+ * only form of the preference that rides on requests this app does not make.
+ *
+ * It lapses by itself after the auto-hide wait, counted from the last change
+ * to this store — which the idle poll makes every `IDLE_POLL_MS` while the app
+ * is on screen — so the other frontend hides the files again once this one has
+ * been away that long, with no page left running to say so.
+ */
+const SHOW_HIDDEN_COOKIE = 'mobile_show_hidden';
+const NEVER_LAPSE_SECONDS = 365 * 24 * 60 * 60;
+
+function writeShowHiddenCookie({ showHidden, autoHideMinutes }: ShowHiddenState): void {
+  const maxAge = !showHidden
+    ? 0
+    : autoHideMinutes === null
+      ? NEVER_LAPSE_SECONDS
+      : Math.max(autoHideMinutes * 60, SUSPENDED_GAP_MS / 1000);
+  try {
+    document.cookie = `${SHOW_HIDDEN_COOKIE}=${showHidden ? 1 : ''}; path=/; max-age=${maxAge}; samesite=lax`;
+  } catch {
+    // Cookies blocked: the other frontend simply keeps hidden files hidden.
+  }
+}
+
+useShowHiddenStore.subscribe(writeShowHiddenCookie);
+
 // Closing the app is time away too, so a start-up is settled by the same rule
 // as a return from the background — using the timestamp the last exit left
 // behind. Nothing happens when the app was never backgrounded while showing
 // hidden files, which is the ordinary case.
 useShowHiddenStore.getState().noteForegrounded(Date.now());
+writeShowHiddenCookie(useShowHiddenStore.getState());
