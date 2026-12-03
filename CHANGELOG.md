@@ -1,5 +1,27 @@
 # Changelog
 
+## 3.5.1 - 2026-12-03
+
+### Changed
+
+- **Hidden files stay hidden in the stock ComfyUI frontend too.** Its assets
+  panel, its job history, `/view` and node dropdowns that list files leave
+  them out while **Show hidden** is off in the same browser, and show them
+  once it is turned on here. A workflow that uses a hidden file still runs
+  there, but is listed under missing inputs while the file is hidden.
+- **A finger drag inside a desktop extension panel** reaches the pack as the
+  mouse drag it listens for, so panels built around dragging work by touch.
+  A vertical drag the pack does not use still scrolls the page.
+- **On a phone, a flick in any direction on the bookmark bar collapses it.**
+  The bar changes sides by holding and carrying it across.
+
+### Fixed
+
+- Save Image (Websocket) shows its image on the node card when a run
+  finishes quickly, and in low resource mode.
+- The **Collapse bookmarks** button is as wide as the bookmarks beside it
+  and keeps padding on both sides.
+
 ## 3.5.0 - 2026-12-02
 
 ### Added
