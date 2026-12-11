@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Restarting ComfyUI from the app works when its Python path has a space**
+  on Windows, such as `C:\Users\John Smith\...` or `C:\AI Stuff\...`.
+  ComfyUI shut down and never came back.
+
 ## 3.5.1 - 2026-12-03
 
 ### Changed
