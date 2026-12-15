@@ -164,10 +164,12 @@ export const MANIFESTS = [
         why: 'Live progress is driven entirely by these message types: execution_start opens a run, execution_cached marks nodes that will never report, execution_success closes it. Renaming one strands the UI mid-generation — the run never visibly ends.',
         ours: 'src/hooks/useWorkflow/execution.ts',
         file: 'execution.py',
+        // 0.49.0 added a leading `run` argument for --max-concurrent-workflows
+        // (comfyanonymous/ComfyUI#17488); the message names are unchanged.
         contains: [
-          /add_message\("execution_start"/,
-          /add_message\("execution_cached"/,
-          /add_message\("execution_success"/,
+          /add_message\((?:run, *)?"execution_start"/,
+          /add_message\((?:run, *)?"execution_cached"/,
+          /add_message\((?:run, *)?"execution_success"/,
         ],
       },
       {
