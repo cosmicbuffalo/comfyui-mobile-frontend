@@ -1,5 +1,5 @@
 {
-  "templateCount": 751,
+  "templateCount": 752,
   "withSubgraphs": 229,
   "stockRejects": [],
   "templates": {
@@ -434,6 +434,7 @@
     "api_wavespeed_flshvsr_video_upscale.json": "20627ed368d2",
     "api_wavespeed_image_upscale.json": "097eb55e209e",
     "api_wavespeed_seedvr2_ai_image_fix.json": "5b39428c7e88",
+    "audio_ace_music_flash.json": "3b305c7e9e40",
     "audio_ace_step_1_5_checkpoint.json": "ba1ea2160602",
     "audio_ace_step_1_5_split_4b.json": "6e5303a5b1e8",
     "audio_ace_step_1_5_split_llm.json": "94b595236632",
@@ -691,7 +692,7 @@
     "video_capybara_v0_1_video_edit.json": "c40b0b09827b",
     "video_causal_forcing_i2v.json": "be75438cd4f5",
     "video_fasth3_ominiref_r2v.json": "1658b1b03352",
-    "video_fastpan2.json": "1d60c11a6483",
+    "video_fastpan2.json": "a2c67601e966",
     "video_fastvideo_fasth3_i2v.json": "fd72c59937bd",
     "video_fastvideo_fasth3_t2v.json": "106b804c292a",
     "video_humo.json": "89a0b1fe786e",
