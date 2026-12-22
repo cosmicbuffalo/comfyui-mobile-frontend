@@ -16,6 +16,7 @@ import {
 } from "@/utils/replaceSubgraphInstance";
 import { dissolveSubgraph } from "@/utils/dissolveSubgraph";
 import { cloneSubgraphDefinition, generateUniqueSubgraphId } from "@/utils/duplicateNode";
+import { dedupeDefinitionIds } from "@/utils/dedupeDefinitionIds";
 import {
   MOBILE_SLOT_LABELS_PROPERTY,
   collectSubgraphInstances,
@@ -206,11 +207,12 @@ const forkSubgraphType: WorkflowState["forkSubgraphType"] = (
   if (moving.size === 0) return null;
 
   const newId = generateUniqueSubgraphId(defs);
-  const { def: forked, nodeIdMap } = cloneSubgraphDefinition(
+  const { def: cloned, nodeIdMap } = cloneSubgraphDefinition(
     source,
     newId,
     maxNodeIdAcrossScopes(workflow) + 1,
   );
+  const { definitions: [forked], lastLinkId } = dedupeDefinitionIds(workflow, [cloned]);
   const trimmed = name.trim();
 
   // A direct proxyWidgets entry names an inner node by id, and the clone just
@@ -249,6 +251,7 @@ const forkSubgraphType: WorkflowState["forkSubgraphType"] = (
 
     let patched: Workflow = {
       ...workflow,
+      last_link_id: lastLinkId,
       nodes: (workflow.nodes ?? []).map(repoint),
       definitions: {
         ...(workflow.definitions ?? {}),
