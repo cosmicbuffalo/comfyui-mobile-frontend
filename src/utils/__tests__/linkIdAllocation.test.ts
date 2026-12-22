@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { Workflow } from '@/api/types';
 import { resolveCurrentScope } from '@/utils/canonicalWorkflowOps';
+import { createSubgraphFromSelection } from '@/utils/createSubgraphFromSelection';
+import { dissolveSubgraph } from '@/utils/dissolveSubgraph';
+import { moveNodesIntoSubgraph } from '@/utils/moveIntoSubgraph';
+import { popNodeOutOfSubgraph } from '@/utils/popNodeOutOfSubgraph';
 import { validateAndNormalizeWorkflow } from '@/utils/workflowValidator';
 
 // Stock mints every link id from one counter held by the root graph, skipping
@@ -64,5 +68,99 @@ describe('link id allocation across scopes', () => {
     expect(rootScope(loaded).linkIdBase).toBe(big);
     expect(subgraphScope(loaded, 'b').linkIdBase).toBe(big);
     expect(Number.isSafeInteger(big + 1)).toBe(true);
+  });
+});
+
+// Root links 1..5 and another definition's interior links 6..8 are taken, so any
+// operation numbering from one scope alone would collide.
+describe('link ids written by subgraph edits', () => {
+  const slot = (name: string, link: number | null) => ({ name, type: 'INT', link });
+  const node = (id: number, input: number | null, outputs: number[]) => ({
+    id,
+    type: 'Any',
+    pos: [id * 200, 0],
+    size: [100, 50],
+    flags: {},
+    order: id,
+    mode: 0,
+    inputs: [slot('in', input)],
+    outputs: [{ name: 'out', type: 'INT', links: outputs }],
+    properties: {},
+    widgets_values: [],
+  });
+  const link = (id: number, origin_id: number, target_id: number) =>
+    ({ id, origin_id, origin_slot: 0, target_id, target_slot: 0, type: 'INT' });
+
+  // Root: 1 -> 2 -> 3 -> 4. Definition "a": input -> 11 -> 12 -> output.
+  const workflow = () => ({
+    last_node_id: 20,
+    last_link_id: 8,
+    nodes: [
+      node(1, null, [1]),
+      node(2, 1, [2]),
+      node(3, 2, [3]),
+      node(4, 3, []),
+      { ...node(5, null, []), type: 'a' },
+    ],
+    links: [[1, 1, 0, 2, 0, 'INT'], [2, 2, 0, 3, 0, 'INT'], [3, 3, 0, 4, 0, 'INT']],
+    groups: [],
+    config: {},
+    version: 0.4,
+    definitions: {
+      subgraphs: [
+        {
+          id: 'a',
+          name: 'A',
+          inputs: [{ name: 'in', type: 'INT', linkIds: [6] }],
+          outputs: [{ name: 'out', type: 'INT', linkIds: [8] }],
+          nodes: [node(11, 6, [7]), node(12, 7, [8])],
+          links: [link(6, -10, 11), link(7, 11, 12), link(8, 12, -20)],
+        },
+      ],
+    },
+  }) as unknown as Workflow;
+
+  const expectUniqueAndCounted = (result: Workflow) => {
+    const ids = [
+      ...result.links.map((l) => l[0]),
+      ...(result.definitions?.subgraphs ?? []).flatMap((sg) => (sg.links ?? []).map((l) => l.id)),
+    ];
+    expect(ids).toEqual([...new Set(ids)]);
+    expect(result.last_link_id).toBeGreaterThanOrEqual(Math.max(...ids));
+  };
+
+  it('creating a subgraph from a selection', () => {
+    const result = createSubgraphFromSelection(workflow(), null, { nodeIds: [2, 3], groupIds: [] }, 'B');
+
+    expectUniqueAndCounted(result!.workflow);
+  });
+
+  it('moving nodes into a subgraph', () => {
+    const result = moveNodesIntoSubgraph(workflow(), null, 5, [2, 3]);
+
+    expectUniqueAndCounted(result!.workflow);
+  });
+
+  it('popping a node out of a subgraph', () => {
+    const start = workflow();
+    // With no output link, the node is a sink and can leave the definition.
+    const definition = start.definitions!.subgraphs![0];
+    definition.links = definition.links!.filter((l) => l.id !== 8);
+    definition.outputs![0].linkIds = [];
+    start.definitions!.subgraphs!.push({ id: 'b', nodes: [], links: [8, 9, 10].map((id) => link(id, -10, 30 + id)) });
+    const result = popNodeOutOfSubgraph(start, 'a', 12);
+
+    expectUniqueAndCounted(result!.workflow);
+  });
+
+  it('dissolving a subgraph', () => {
+    const start = workflow();
+    // The dissolved links move to the root, past another definition's ids.
+    start.links = [];
+    start.definitions!.subgraphs!.push({ id: 'b', nodes: [], links: [link(1, -10, 30), link(9, 30, -20)] });
+    start.last_link_id = 8;
+    const result = dissolveSubgraph(start, 'a', null, null);
+
+    expectUniqueAndCounted(result!.workflow);
   });
 });
