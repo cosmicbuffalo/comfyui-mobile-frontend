@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A link added on mobile gets an id no other link in the workflow has**,
+  inside subgraphs too, as in the stock ComfyUI frontend.
+
 ## 3.5.2 - 2026-12-15
 
 ### Fixed
