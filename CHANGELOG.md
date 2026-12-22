@@ -6,6 +6,8 @@
 
 - **A link added on mobile gets an id no other link in the workflow has**,
   inside subgraphs too, as in the stock ComfyUI frontend.
+- **A subgraph saved without its input or output node** gets them placed
+  beside its nodes, where ComfyUI frontend 1.63.0 puts them.
 
 ## 3.5.2 - 2026-12-15
 
