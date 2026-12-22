@@ -26,9 +26,10 @@ describe('nextStockNumber (computeNextNumberValue + the widget callback)', () =>
     expect(nextStockNumber('INT', { min: 10, max: 20, step: 2 }, 'randomize', 0, fixed(0.99))).toBe(18);
   });
 
-  it('steps a FLOAT by 0.5 when it declares no step, and rounds it to its step\'s decimals', () => {
+  it('steps a FLOAT by 0.5 when it declares no step, and rounds it only by its own round', () => {
     expect(nextStockNumber('FLOAT', { min: 0, max: 10 }, 'increment', 1)).toBe(1.5);
-    expect(nextStockNumber('FLOAT', { min: 0, max: 1, step: 0.1 }, 'increment', 0.2)).toBe(0.3);
+    expect(nextStockNumber('FLOAT', { min: 0, max: 1, step: 0.1 }, 'increment', 0.2)).toBe(0.2 + 0.1);
+    expect(nextStockNumber('FLOAT', { min: 0, max: 1, step: 0.1, round: 0.1 }, 'increment', 0.2)).toBe(0.3);
   });
 
   it('leaves a value that is not a number alone', () => {
@@ -79,8 +80,8 @@ describe('advanceValueControls', () => {
   it('advances a non-seed INT, a FLOAT and a COMBO on a root node', () => {
     const before = wf([node(1, 'Counter', [3, 'increment', 0.5, 'decrement']), node(2, 'Picker', ['a', 'increment', '', 'x', 'increment', ''])]);
     const after = advanceValueControls(before, before, NODE_TYPES);
-    // A 0.25 step gives the FLOAT one decimal (useFloatWidget), so 0.25 rounds to 0.3.
-    expect(valuesOf(after, 1)).toEqual([4, 'increment', 0.3, 'decrement']);
+    // Without a `round` of its own the FLOAT keeps every digit.
+    expect(valuesOf(after, 1)).toEqual([4, 'increment', 0.25, 'decrement']);
     // A remote combo's list is the server's; it is left as it is.
     expect(valuesOf(after, 2)).toEqual(['b', 'increment', '', 'x', 'increment', '']);
   });

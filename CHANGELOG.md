@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- **A decimal number keeps the digits you type** unless its node declares its
+  own rounding, as in current stock ComfyUI: 0.123 is no longer cut to 0.12
+  by a step of 0.01. If you turned default float rounding back on in ComfyUI's
+  settings, that is followed.
 - **A link added on mobile gets an id no other link in the workflow has**,
   inside subgraphs too, as in the stock ComfyUI frontend. So do the links of a
   pasted or forked subgraph.
