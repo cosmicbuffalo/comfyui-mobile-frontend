@@ -13,6 +13,9 @@
   pasted or forked subgraph.
 - **A subgraph saved without its input or output node** gets them placed
   beside its nodes, where ComfyUI frontend 1.63.0 puts them.
+- **An unconnected input a saved node leaves out stays a socket** when an
+  installed node outputs its type, so the widget values after it are no longer
+  read one place off.
 
 ## 3.5.2 - 2026-12-15
 

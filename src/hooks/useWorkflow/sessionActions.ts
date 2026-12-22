@@ -24,6 +24,7 @@ import {collectOasisPreviewIoIds, ensureOasisPreviewIoIds} from "@/utils/nodeFro
 import {maxNodeIdAcrossScopes, maxRootLinkId} from "@/utils/canonicalWorkflowOps";
 import {normalizeSubgraphPlaceholders} from "@/utils/normalizeSubgraphPlaceholders";
 import {isWorkflowModified} from "./signature";
+import {registerNodeOutputTypes} from "@/utils/workflowInputs/socketTypes";
 import {migrateProxyWidgets} from "@/utils/migrateProxyWidgets";
 import {runRecord} from "@/utils/seedBump";
 import {materializeSubgraphTitles} from "@/utils/materializeSubgraphTitles";
@@ -1145,6 +1146,7 @@ const setSavedWorkflow: WorkflowState["setSavedWorkflow"] = (
 };
 
 const setNodeTypes: WorkflowState["setNodeTypes"] = (types) => {
+  registerNodeOutputTypes(types);
   // Refreshed limits can clamp a Primitive number. Clamp the saved baseline the
   // same way, as a load does before it takes the baseline, so the clamp alone
   // never marks the tab modified.
