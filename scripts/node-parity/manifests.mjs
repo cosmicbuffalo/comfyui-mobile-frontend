@@ -290,7 +290,7 @@ export const MANIFESTS = [
   {
     pack: 'comfyui-frontend',
     repo: 'https://github.com/Comfy-Org/ComfyUI_frontend',
-    verifiedVersion: '1.61.8',
+    verifiedVersion: '1.63.0',
     localDir: false,
     versionFile: 'package.json',
     versionPattern: /"version":\s*"([^"]+)"/,
@@ -328,18 +328,31 @@ export const MANIFESTS = [
       // stock could not open.
       // ---------------------------------------------------------------
       {
-        id: 'subgraph-io-configure-unguarded',
-        why: 'Loading a subgraph calls configure() on the boundary IO nodes with whatever the file holds, with NO guard for their absence. This is why a definition missing inputNode/outputNode does not merely warn — it throws mid-load, after the canvas has been cleared, so the workflow disappears rather than failing to open. ensureSubgraphDefinitionEnvelopes exists solely to keep us from ever writing such a file.',
+        id: 'subgraph-io-nodes-defaulted',
+        why: 'Loading a subgraph fills in a missing or unusable IO node before configuring it. ensureSubgraphDefinitionEnvelopes writes the same placement, so a definition reads the same whichever side completed it. Stock before 1.63.0 passes the file\'s records straight through and throws on an absent one, which is why we always write both.',
         ours: 'src/utils/subgraphDefinitionShape.ts',
         file: 'src/lib/litegraph/src/LGraph.ts',
+        since: '1.63.0',
         contains: [
-          /this\.inputNode\.configure\(data\.inputNode\)/,
-          /this\.outputNode\.configure\(data\.outputNode\)/,
+          /const \{ inputNode, outputNode \} = subgraphIoNodes\(\{\s*\.\.\.data,\s*nodes: this\.nodes,?\s*\}\)\s*this\.inputNode\.configure\(inputNode\)\s*this\.outputNode\.configure\(outputNode\)/,
+        ],
+      },
+      {
+        id: 'subgraph-io-node-placement',
+        why: 'The defaults themselves: 75 x 100, 100 clear of the interior nodes on the input and output sides, and a record\'s own id and pinned flag are kept.',
+        ours: 'src/utils/subgraphDefinitionShape.ts',
+        file: 'src/lib/litegraph/src/subgraph/subgraphIoNodeDefaults.ts',
+        since: '1.63.0',
+        contains: [
+          /const IO_NODE_WIDTH = 75\s*const IO_NODE_HEIGHT = 100\s*const IO_NODE_GAP = 100\s/,
+          /left - IO_NODE_GAP - IO_NODE_WIDTH,\s*top,/,
+          /\[right \+ IO_NODE_GAP, top, IO_NODE_WIDTH, IO_NODE_HEIGHT\]/,
+          /id: record\?\.id \?\? id,\s*bounding: finiteBounding\(record\?\.bounding\) \?\? fallback\(\),\s*\.\.\.\(record\?\.pinned === undefined \? \{\} : \{ pinned: record\.pinned \}\)/,
         ],
       },
       {
         id: 'subgraph-io-bounding-required',
-        why: 'The throw itself: configure reads .bounding straight off its argument, so an absent IO node is a TypeError rather than a default. If upstream ever guards this, a whole class of file we refuse to write becomes survivable — worth knowing, though we would keep writing the complete shape.',
+        why: 'configure itself still reads .bounding straight off its argument; only the subgraph loader above supplies a default, and only since 1.63.0. On older stock an absent IO node is a TypeError, so we keep writing the complete shape.',
         ours: 'src/utils/subgraphDefinitionShape.ts',
         file: 'src/lib/litegraph/src/subgraph/SubgraphIONodeBase.ts',
         // 1.61 writes into the layout store's geometry buffer instead of a
@@ -360,24 +373,32 @@ export const MANIFESTS = [
       },
       {
         id: 'link-id-allocation',
-        why: 'New link ids still come from advancing state.lastLinkId, one counter for the whole file (a subgraph has none of its own), but since 1.57.0 the mint skips any id already live anywhere under the root — its links and floating links and every subgraph\'s — so a definition numbered past a stale root counter no longer gets an id reissued over it. Older stock has no such check and hands out lastLinkId + 1 blind, which is why reconcileIdAllocators still raises the counter past every interior link: the files we write are opened by whatever frontend the user\'s ComfyUI pins, and on 1.57.0+ a correct counter simply means the skip never fires. If upstream ever drops the reservation check, the hazard is back on current stock too; if it stops advancing lastLinkId, the counter we write stops mattering.',
+        why: 'New link ids (outside the agent-document mode checked next) still come from advancing state.lastLinkId, one counter for the whole file (a subgraph has none of its own), but since 1.57.0 the mint skips any id already live anywhere under the root — its links and floating links and every subgraph\'s — so a definition numbered past a stale root counter no longer gets an id reissued over it. Older stock has no such check and hands out lastLinkId + 1 blind, which is why reconcileIdAllocators still raises the counter past every interior link: the files we write are opened by whatever frontend the user\'s ComfyUI pins, and on 1.57.0+ a correct counter simply means the skip never fires. If upstream ever drops the reservation check, the hazard is back on current stock too; if it stops advancing lastLinkId, the counter we write stops mattering.',
         ours: 'src/utils/subgraphDefinitionShape.ts',
         file: 'src/lib/litegraph/src/idAllocation.ts',
         contains: [
-          /export function mintLinkId\([\s\S]{0,200}mintSequentialId\(lastLinkId, reservedIds\)[\s\S]{0,60}state\.lastLinkId\s*=/,
+          /export function mintLinkId\(\s*state: LGraphState,\s*reservedIds: ReservedIds,\s*mode: NodeIdMintMode = 'sequential',?\s*\): LinkId \{\s*if \(mode === 'crdt-disjoint'\) return toLinkId\(mintCrdtDisjointId\(reservedIds\)\)\s*const lastLinkId = Number\(state\.lastLinkId\)\s*const id = mintSequentialId\(lastLinkId, reservedIds\)\s*state\.lastLinkId = toLinkId\(id\)/,
           /function mintSequentialId[\s\S]{0,200}!reservedIds\.has\(nextId\)/,
           /export function linkIdReservations[\s\S]{0,200}\[graph, \.\.\.graph\.subgraphs\.values\(\)\][\s\S]{0,80}owner\.links\.has\(linkId\)/,
-          /export function observeLinkId[\s\S]{0,200}state\.lastLinkId\s*=\s*id/,
+          /export function observeLinkId\([\s\S]{0,120}mode: NodeIdMintMode = 'sequential',?\s*\): void \{[\s\S]{0,120}\(mode === 'sequential' \|\| id < AGENT_RESERVED_BIT\) &&\s*id > state\.lastLinkId\s*\) \{\s*state\.lastLinkId = id/,
         ],
       },
       {
+        id: 'link-id-disjoint-mode-agent-only',
+        why: 'Since 1.63.0 a graph bound to the in-app agent\'s shared document mints link ids from a random range above 2^41 and leaves lastLinkId behind. Mobile has no such document, so it mints sequentially, and it loads those files by raising the counter past the large ids, as an unbound stock graph does. If another kind of graph ever takes the disjoint range, revisit that.',
+        ours: 'src/utils/canonicalWorkflowOps.ts',
+        file: 'src/lib/litegraph/src/docBoundGraphs.ts',
+        since: '1.63.0',
+        contains: [/return isRootGraphDocBound\(graph\.rootGraph\.id\)\s*\?\s*'crdt-disjoint'\s*:\s*'sequential'/],
+      },
+      {
         id: 'link-id-reservations-root-wide',
-        why: 'The other half of the check above: drawing a connection reserves against the ROOT graph, which is what makes a subgraph\'s interior ids visible to a mint made inside another subgraph. A reservation scoped to the graph being edited would bring the reissue back for ids that live in a sibling definition.',
-        ours: 'src/utils/subgraphDefinitionShape.ts',
+        why: 'The other half of the check above: drawing a connection reserves against the ROOT graph, which is what makes a subgraph\'s interior ids visible to a mint made inside another subgraph. A reservation scoped to the graph being edited would bring the reissue back for ids that live in a sibling definition. Mobile mints above every id in the file for the same reason.',
+        ours: 'src/utils/canonicalWorkflowOps.ts',
         // connectSlots moved out of LGraphNode into connectivitySystem in 1.61.
         file: 'src/lib/litegraph/src/connectivitySystem.ts',
         // The reservation is taken into a local first since 1.61.11 (a caller may now ask for an id).
-        contains: [/reservedIds = linkIdReservations\(graph\.rootGraph\)[\s\S]{0,400}mintLinkId\(graph\.state, reservedIds\)/],
+        contains: [/reservedIds = linkIdReservations\(graph\.rootGraph\)[\s\S]{0,400}mintLinkId\(graph\.state, reservedIds, idMintModeFor\(graph\)\)/],
       },
       {
         id: 'clipspace-layer-filenames',
@@ -408,7 +429,7 @@ export const MANIFESTS = [
         ours: 'src/utils/maskEditor/session.ts',
         file: 'src/renderer/extensions/maskEditor/composables/useMaskEditorLoader.ts',
         contains: [
-          /imageLayerFilenamesIfApplicable\(\s*nodeImageRef\.filename\s*\)/,
+          /imageLayerFilenamesIfApplicable\(\s*nodeImageRef\.filename,?\s*\)/,
           /const layerSubfolder = maskLayersFromApi\s*\?\s*'clipspace'\s*:\s*\(nodeImageRef\.subfolder \?\? ''\)/,
         ],
       },
