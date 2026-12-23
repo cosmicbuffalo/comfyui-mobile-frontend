@@ -1,4 +1,5 @@
 import { clientId } from './base';
+import { responseErrorMessage } from './errorMessage';
 
 export async function restartServer(): Promise<void> {
   // Abort rather than hang: on a flaky link a lost response would otherwise
@@ -24,7 +25,7 @@ export async function restartServer(): Promise<void> {
 
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new Error(error.error || 'Failed to restart server');
+    throw new Error(responseErrorMessage(error) ?? 'Failed to restart server');
   }
 }
 

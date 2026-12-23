@@ -32,7 +32,7 @@ function ModelThumb({
     // Keep the raw URL extension check below as the safe fallback.
   }
   const isVideo = /\.(mp4|webm)$/i.test(previewPath);
-  // Both providers expose the model preview's absolute path in the query. Route
+  // Both providers name the preview file in the query's `path`. Route
   // Lora Manager video previews through our own validated preview endpoint so
   // it can return a cached still frame rather than making every dropdown row a
   // live <video>. Still previews also use this endpoint's small-width variant.

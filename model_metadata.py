@@ -290,10 +290,34 @@ def _find_preview(model_path):
     return None
 
 
+def _preview_ref(preview_path):
+    """`(<folder key>/<path in that folder>, index of the folder)` for a
+    preview, or None when it is in no model folder (the route would refuse it)."""
+    keys = [key for entries in PREFIX_FOLDER_KEYS.values() for key, _sub in entries]
+    for resolve in (os.path.abspath, os.path.realpath):
+        path = resolve(preview_path)
+        for key in keys:
+            try:
+                roots = folder_paths.get_folder_paths(key)
+            except Exception:
+                continue
+            for index, root in enumerate(roots or []):
+                root = resolve(root)
+                if path.startswith(root + os.sep):
+                    return key + "/" + os.path.relpath(path, root).replace(os.sep, "/"), index
+    return None
+
+
 def _preview_url(preview_path):
-    if not preview_path:
+    # Named relative to its model folder, so the URL does not tell the client
+    # where that folder is on the server's disk.
+    ref = _preview_ref(preview_path) if preview_path else None
+    if ref is None:
         return ""
-    url = PREVIEW_ROUTE + "?path=" + urllib.parse.quote(preview_path, safe="")
+    path, root_index = ref
+    url = PREVIEW_ROUTE + "?path=" + urllib.parse.quote(path, safe="")
+    if root_index:
+        url += "&root=" + str(root_index)
     # The file's mtime as a version: a refreshed lookup rewrites the preview
     # under the same name, and a standalone server lets browsers keep a
     # preview for a day, so without this the old picture would stay.

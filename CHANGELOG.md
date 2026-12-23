@@ -1,5 +1,15 @@
 # Changelog
 
+## 3.5.4 - 2026-12-23
+
+### Changed
+
+- **The model list no longer includes your server's folder paths.** Models and
+  their preview images are named by their path inside the model folder, as in
+  ComfyUI's own dropdowns.
+- **Unexpected server errors no longer show local paths.** The app says what
+  failed, and the details are in the ComfyUI log.
+
 ## 3.5.3 - 2026-12-23
 
 ### Fixed

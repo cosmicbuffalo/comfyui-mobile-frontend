@@ -18,6 +18,7 @@ from aiohttp import web
 from file_utils import is_within_dir as _is_within_dir, safe_join as _safe_join
 from mobile_common import (
     ASSET_SOURCES as _ASSET_SOURCES,
+    error_text,
     json_errors,
     source_base_dir as _source_base_dir,
 )
@@ -537,7 +538,7 @@ async def api_mkdir(request):
     except OSError:
         return web.json_response({"error": "Could not create folder"}, status=500)
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 
 def _same_file(a, b):

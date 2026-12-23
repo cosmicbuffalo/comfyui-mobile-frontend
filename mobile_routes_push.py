@@ -10,6 +10,7 @@ import asyncio
 import functools
 
 from aiohttp import web
+from mobile_common import error_text
 
 import mobile_app_prefs as _mobile_app_prefs
 import mobile_app_push as _mobile_app_push
@@ -69,7 +70,7 @@ async def api_push_config(request):
             "subscriptions": _mobile_web_push.subscription_count(_push_owner()),
         })
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_push_subscribe(request):
     try:
@@ -96,7 +97,7 @@ async def api_push_subscribe(request):
             return web.json_response({"error": "invalid_subscription"}, status=400)
         return web.json_response({"ok": True, "subscriptions": _mobile_web_push.subscription_count(owner)})
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_push_unsubscribe(request):
     try:
@@ -105,7 +106,7 @@ async def api_push_unsubscribe(request):
         removed = _mobile_web_push.remove_subscription(endpoint, owner=_push_owner())
         return web.json_response({"ok": True, "removed": removed})
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_push_unsubscribe_all(request):
     """Shed every push subscription belonging to the calling account.
@@ -122,7 +123,7 @@ async def api_push_unsubscribe_all(request):
         removed = _mobile_web_push.remove_owned_subscriptions(owner)
         return web.json_response({"ok": True, "removed": removed})
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_push_test(request):
     """Send a test notification to all subscriptions — used by the UI's
@@ -138,7 +139,7 @@ async def api_push_test(request):
             None, functools.partial(_mobile_web_push.send_test, owner=owner))
         return web.json_response(result)
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 # --- App push targets (native app pairs automatically via these) ---
 # Pairing is on by default. mobile_app_push refuses any relay outside an
@@ -163,7 +164,7 @@ async def api_capabilities(request):
             relay_origins=_mobile_app_push.allowed_relay_origins(),
         ))
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_push_app_targets_get(request):
     # Gated with the writes: this lists the registered relay URLs and pairing
@@ -174,7 +175,7 @@ async def api_push_app_targets_get(request):
     try:
         return web.json_response({"targets": _mobile_app_push.list_targets(_push_owner())})
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_push_app_targets_add(request):
     """Called by the native app on pairing — registers a relay + pairing code
@@ -210,7 +211,7 @@ async def api_push_app_targets_add(request):
             return web.json_response({"error": "invalid_target"}, status=400)
         return web.json_response({"ok": True, "targets": _mobile_app_push.target_count(owner)})
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_push_app_targets_remove(request):
     if not _app_push_pairing_enabled:
@@ -237,7 +238,7 @@ async def api_push_app_targets_remove(request):
         )
         return web.json_response({"ok": True, "removed": removed})
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_push_app_live_activity_remove(request):
     if not _app_push_pairing_enabled:
@@ -252,7 +253,7 @@ async def api_push_app_live_activity_remove(request):
         )
         return web.json_response({"ok": True, "removed": removed})
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_push_app_test(request):
     # Gated too: this fires a POST at every configured relay, which is the
@@ -266,7 +267,7 @@ async def api_push_app_test(request):
             None, functools.partial(_mobile_app_push.send_test, owner=owner))
         return web.json_response(result)
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_push_prefs_get(request):
     try:
@@ -275,7 +276,7 @@ async def api_push_prefs_get(request):
         viewer = _mobile_auth.current_user()
         return web.json_response(_mobile_push_prefs.get_prefs(viewer=viewer))
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_push_prefs_set(request):
     try:
@@ -287,13 +288,13 @@ async def api_push_prefs_set(request):
         return web.json_response(
             _mobile_push_prefs.set_prefs(body, viewer=viewer))
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_app_prefs_get(request):
     try:
         return web.json_response(_mobile_app_prefs.get_prefs())
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_app_prefs_set(request):
     try:
@@ -324,7 +325,7 @@ async def api_app_prefs_set(request):
             _mobile_telemetry.forget()
         return web.json_response(prefs)
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_telemetry_status(request):
     """Whether telemetry is on, whether the environment decided that, and
@@ -335,7 +336,7 @@ async def api_telemetry_status(request):
             "adminOnly": not _mobile_auth.may_change_server_settings(),
         })
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 
 def _refuse_when_unscopable(handler):

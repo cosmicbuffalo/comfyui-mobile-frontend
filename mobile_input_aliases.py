@@ -191,7 +191,7 @@ def ensure_aliases(
                 os.link(source_path, alias_path)
             except OSError as error:
                 raise OSError(
-                    f"Unable to create a hard-link input alias for {relative_path}: {error}"
+                    f"Unable to create a hard-link input alias for {relative_path}: {error.strerror}"
                 ) from error
             aliases[alias] = {
                 "sourcePath": relative_path,

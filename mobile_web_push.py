@@ -91,7 +91,10 @@ try:
     _IMPORT_ERROR = None
 except Exception as exc:  # pragma: no cover - depends on environment
     _PUSH_AVAILABLE = False
-    _IMPORT_ERROR = str(exc)
+    # Sent to the client, so only the missing module's name: other import
+    # errors quote the path of the file that failed.
+    _IMPORT_ERROR = f"No module named '{exc.name}'" if isinstance(exc, ModuleNotFoundError) else None
+    print(f"[Mobile Frontend push] web push unavailable: {exc}", flush=True)
 
 # Contact for the VAPID `sub` claim. Push services want a mailto:/https: here as
 # a way to reach the sender; some (Apple) reject a non-FQDN like "localhost".

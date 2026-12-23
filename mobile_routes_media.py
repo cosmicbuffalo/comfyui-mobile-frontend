@@ -15,6 +15,7 @@ import folder_paths
 import mobile_auth as _mobile_auth
 import file_utils as _file_utils
 from file_utils import safe_join as _safe_join
+from mobile_common import error_text
 from mobile_metadata import (
     MODEL_METADATA_EXTENSIONS,
     MetadataPathError,
@@ -151,7 +152,7 @@ async def api_file_dimensions(request):
         )
         return web.json_response({"dimensions": dimensions})
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 
 async def api_video_durations(request):
@@ -183,7 +184,7 @@ async def api_video_durations(request):
         )
         return web.json_response({"durations": durations})
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 def _read_workflow_metadata(path):
     if path.lower().endswith(MODEL_METADATA_EXTENSIONS):
@@ -218,7 +219,7 @@ async def api_file_metadata(request):
     except MetadataPathError as e:
         return web.json_response({"error": str(e)}, status=e.status_code)
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_workflow_availability(request):
     try:
@@ -242,7 +243,7 @@ async def api_workflow_availability(request):
     except MetadataPathError as e:
         return web.json_response({"error": str(e)}, status=e.status_code)
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_image_metadata(request):
     try:
@@ -334,7 +335,7 @@ async def api_image_metadata(request):
             "workflow": workflow
         })
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 def _media_cache_headers(cache_token, *, private=False):
     # Account and role changes must go through server authorization even
