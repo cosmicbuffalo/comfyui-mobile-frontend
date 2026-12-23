@@ -1,5 +1,22 @@
 # Changelog
 
+## 3.5.3 - 2026-12-23
+
+### Fixed
+
+- **A decimal number keeps the digits you type** unless its node declares its
+  own rounding, as in current stock ComfyUI: 0.123 is no longer cut to 0.12
+  by a step of 0.01. If you turned default float rounding back on in ComfyUI's
+  settings, that is followed.
+- **A link added on mobile gets an id no other link in the workflow has**,
+  inside subgraphs too, as in the stock ComfyUI frontend. So do the links of a
+  pasted or forked subgraph.
+- **A subgraph saved without its input or output node** gets them placed
+  beside its nodes, where ComfyUI frontend 1.63.0 puts them.
+- **An unconnected input a saved node leaves out stays a socket** when an
+  installed node outputs its type, so the widget values after it are no longer
+  read one place off.
+
 ## 3.5.2 - 2026-12-15
 
 ### Fixed

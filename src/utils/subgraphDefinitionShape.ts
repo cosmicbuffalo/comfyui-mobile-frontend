@@ -3,7 +3,7 @@
  * reads, and that mobile therefore has no reason to invent for itself — until
  * it writes a definition of its own, at which point leaving them out is fatal.
  *
- * Stock's `Subgraph` constructor ends with:
+ * Before 1.63.0, stock's `Subgraph` constructor ends with:
  *
  *   this.inputNode.configure(data.inputNode)
  *   this.outputNode.configure(data.outputNode)
@@ -29,17 +29,44 @@ import {
   SUBGRAPH_OUTPUT_NODE_ID,
 } from '@/utils/canonicalWorkflowOps';
 
-/**
- * Where the IO nodes sit on the desktop canvas when mobile had no say in it.
- * Stock re-arranges them itself (`inputNode.arrange()`) the first time the
- * subgraph is opened, so these only have to be finite and out of the way.
- */
-const DEFAULT_INPUT_NODE_BOUNDING: [number, number, number, number] = [-400, 0, 120, 60];
-const DEFAULT_OUTPUT_NODE_BOUNDING: [number, number, number, number] = [400, 0, 120, 60];
+// Stock 1.63.0 `subgraph/subgraphIoNodeDefaults.ts`: a missing IO node is
+// placed beside the interior nodes, input on the left and output on the right.
+const IO_NODE_WIDTH = 75;
+const IO_NODE_HEIGHT = 100;
+const IO_NODE_GAP = 100;
+
+type Bounding = [number, number, number, number];
 
 function hasBounding(value: unknown): boolean {
   const bounding = (value as { bounding?: unknown } | undefined)?.bounding;
-  return Array.isArray(bounding) && bounding.length === 4 && bounding.every((n) => typeof n === 'number');
+  return Array.isArray(bounding) && bounding.length === 4 && bounding.every((n) => Number.isFinite(n));
+}
+
+function interiorBounds(nodes: WorkflowSubgraphDefinition['nodes']): { left: number; top: number; right: number } {
+  const placed = (nodes ?? []).flatMap((node) => {
+    const x = node.pos?.[0];
+    const y = node.pos?.[1];
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return [];
+    const width = node.size?.[0];
+    const right = x + (Number.isFinite(width) ? width : 0);
+    return Number.isFinite(right) ? [{ x, y, right }] : [];
+  });
+  if (placed.length === 0) return { left: 0, top: 0, right: 0 };
+  return {
+    left: Math.min(...placed.map((node) => node.x)),
+    top: Math.min(...placed.map((node) => node.y)),
+    right: Math.max(...placed.map((node) => node.right)),
+  };
+}
+
+function inputNodeBounding(def: WorkflowSubgraphDefinition): Bounding {
+  const { left, top } = interiorBounds(def.nodes);
+  return [left - IO_NODE_GAP - IO_NODE_WIDTH, top, IO_NODE_WIDTH, IO_NODE_HEIGHT];
+}
+
+function outputNodeBounding(def: WorkflowSubgraphDefinition): Bounding {
+  const { right, top } = interiorBounds(def.nodes);
+  return [right + IO_NODE_GAP, top, IO_NODE_WIDTH, IO_NODE_HEIGHT];
 }
 
 function isCompleteState(value: unknown): boolean {
@@ -74,10 +101,10 @@ export function ensureSubgraphDefinitionEnvelope(
   return {
     ...def,
     ...(needsInputNode
-      ? { inputNode: { id: SUBGRAPH_INPUT_NODE_ID, bounding: [...DEFAULT_INPUT_NODE_BOUNDING] } }
+      ? { inputNode: { ...def.inputNode, id: def.inputNode?.id ?? SUBGRAPH_INPUT_NODE_ID, bounding: inputNodeBounding(def) } }
       : {}),
     ...(needsOutputNode
-      ? { outputNode: { id: SUBGRAPH_OUTPUT_NODE_ID, bounding: [...DEFAULT_OUTPUT_NODE_BOUNDING] } }
+      ? { outputNode: { ...def.outputNode, id: def.outputNode?.id ?? SUBGRAPH_OUTPUT_NODE_ID, bounding: outputNodeBounding(def) } }
       : {}),
     ...(needsVersion ? { version: 1 } : {}),
     ...(needsRevision ? { revision: 0 } : {}),

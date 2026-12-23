@@ -132,7 +132,7 @@ export type ScopeFrame =
 export interface ScopePatch {
   nodes?: WorkflowNode[];
   links?: WorkflowLink[] | WorkflowSubgraphLink[];
-  /** Only meaningful for root scope; subgraph links have their own ID space. */
+  /** Root counter. Subgraph patches advance it themselves from their links. */
   last_link_id?: number;
 }
 
@@ -142,9 +142,8 @@ export interface ScopeContext {
   links: WorkflowLink[] | WorkflowSubgraphLink[];
   groups: WorkflowGroup[];
   /**
-   * Highest link ID in use in this scope; mint new link IDs as base+1, base+2…
-   * Root scope uses `last_link_id`; subgraph links have their own ID space with
-   * no stored counter, so the base is derived from the existing link IDs.
+   * Mint new link IDs as base+1, base+2… Every scope shares one ID space: see
+   * {@link maxLinkIdAcrossScopes}.
    */
   linkIdBase: number;
   applyPatch: (canonical: Workflow, patch: ScopePatch) => Workflow;
@@ -170,18 +169,29 @@ export function maxRootLinkId(workflow: Workflow): number {
   return max;
 }
 
-function maxSubgraphLinkId(subgraph: WorkflowSubgraphDefinition): number {
-  let max = 0;
-  for (const link of subgraph.links ?? []) {
-    if (link.id > max) max = link.id;
-  }
-  // Boundary linkIds reference links that should be in subgraph.links, but a
-  // repaired/imported definition can list IDs there that links no longer carry.
-  for (const io of [...(subgraph.inputs ?? []), ...(subgraph.outputs ?? [])]) {
-    for (const id of io.linkIds ?? []) {
-      if (id > max) max = id;
+/**
+ * Highest link ID in use or already counted anywhere in the workflow. Stock
+ * mints every link from one counter on the root graph, subgraph interiors
+ * included, so new IDs must be allocated above this from any scope.
+ */
+export function maxLinkIdAcrossScopes(workflow: Workflow): number {
+  let max = Math.max(workflow.last_link_id ?? 0, workflow.state?.lastLinkId ?? 0, maxRootLinkId(workflow));
+  const walk = (definitions: WorkflowSubgraphDefinition[] | undefined): void => {
+    for (const subgraph of definitions ?? []) {
+      for (const link of subgraph.links ?? []) {
+        if (link.id > max) max = link.id;
+      }
+      // Boundary linkIds reference links that should be in subgraph.links, but a
+      // repaired/imported definition can list IDs there that links no longer carry.
+      for (const io of [...(subgraph.inputs ?? []), ...(subgraph.outputs ?? [])]) {
+        for (const id of io.linkIds ?? []) {
+          if (id > max) max = id;
+        }
+      }
+      walk(subgraph.definitions?.subgraphs);
     }
-  }
+  };
+  walk(workflow.definitions?.subgraphs);
   return max;
 }
 
@@ -205,7 +215,7 @@ export function resolveCurrentScope(
       // Never trust the stored counter alone: a stale/absent last_link_id in a
       // tool-generated file would mint a duplicate id, and disconnectInput
       // deletes by id — one duplicate silently kills two links.
-      linkIdBase: Math.max(canonical.last_link_id ?? 0, maxRootLinkId(canonical)),
+      linkIdBase: maxLinkIdAcrossScopes(canonical),
       applyPatch: (c, patch) => ({
         ...c,
         ...(patch.nodes != null ? { nodes: patch.nodes } : {}),
@@ -230,9 +240,14 @@ export function resolveCurrentScope(
     nodes: subgraph.nodes ?? [],
     links: subgraph.links ?? [],
     groups: subgraph.groups ?? [],
-    linkIdBase: maxSubgraphLinkId(subgraph),
+    linkIdBase: maxLinkIdAcrossScopes(canonical),
     applyPatch: (c, patch) => ({
       ...c,
+      // Keep the root counter ahead, so deleting this link later does not
+      // free its ID for reuse.
+      ...(patch.links != null
+        ? { last_link_id: (patch.links as WorkflowSubgraphLink[]).reduce((max, link) => Math.max(max, link.id), c.last_link_id ?? 0) }
+        : {}),
       definitions: {
         ...(c.definitions ?? {}),
         subgraphs: (c.definitions?.subgraphs ?? []).map((sg) =>

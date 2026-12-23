@@ -8,6 +8,7 @@ import type {
 import {
   SUBGRAPH_INPUT_NODE_ID,
   SUBGRAPH_OUTPUT_NODE_ID,
+  maxLinkIdAcrossScopes,
   maxNodeIdAcrossScopes,
 } from '@/utils/canonicalWorkflowOps';
 import { normalizeSubgraphPlaceholders } from '@/utils/normalizeSubgraphPlaceholders';
@@ -196,18 +197,7 @@ export function popNodeOutOfSubgraph(
   if (!target || !node || !kind) return null;
 
   let nextNodeId = maxNodeIdAcrossScopes(next) + 1;
-  let nextRootLinkId = Math.max(
-    next.last_link_id ?? 0,
-    ...(next.links ?? []).map((link) => link[0]),
-    0,
-  ) + 1;
-  const nextDefinitionLinkId = new Map<string, number>();
-  const allocateDefinitionLinkId = (definition: WorkflowSubgraphDefinition) => {
-    const id = nextDefinitionLinkId.get(definition.id)
-      ?? (Math.max(0, ...definition.links.map((link) => link.id)) + 1);
-    nextDefinitionLinkId.set(definition.id, id + 1);
-    return id;
-  };
+  let nextLinkId = maxLinkIdAcrossScopes(next) + 1;
   const addDefinitionLink = (
     definition: WorkflowSubgraphDefinition,
     originId: number,
@@ -224,7 +214,7 @@ export function popNodeOutOfSubgraph(
     );
     if (duplicate) return;
     definition.links.push({
-      id: allocateDefinitionLinkId(definition),
+      id: nextLinkId++,
       origin_id: originId,
       origin_slot: originSlot,
       target_id: targetId,
@@ -246,7 +236,7 @@ export function popNodeOutOfSubgraph(
         && link[4] === targetSlot,
     );
     if (duplicate) return;
-    next.links.push([nextRootLinkId++, originId, originSlot, targetId, targetSlot, type]);
+    next.links.push([nextLinkId++, originId, originSlot, targetId, targetSlot, type]);
   };
 
   const involvedLinkIds = new Set(
@@ -458,7 +448,7 @@ export function popNodeOutOfSubgraph(
 
   for (const definition of definitions.values()) rebuildDefinitionCaches(definition);
   next.last_node_id = Math.max(next.last_node_id ?? 0, nextNodeId - 1);
-  next.last_link_id = Math.max(next.last_link_id ?? 0, nextRootLinkId - 1);
+  next.last_link_id = Math.max(next.last_link_id ?? 0, nextLinkId - 1);
 
   const normalized = normalizeSubgraphPlaceholders(next);
   normalized.nodes = rebuildNodeLinkRefs(normalized.nodes, normalized.links);

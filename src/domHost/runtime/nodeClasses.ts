@@ -105,7 +105,7 @@ export function buildSchemaWidget(node: LGraphNode, name: string, typeOrOptions:
     const step = Number(stock.step ?? 1);
     return node.addWidget(options.display === 'slider' ? 'slider' : 'number', name, resolved, () => {}, {
       min: stock.min, max: stock.max, step: step * 10, step2: step,
-      precision: upper === 'INT' ? 0 : stock.precision, round: upper === 'INT' ? undefined : stock.round,
+      precision: upper === 'INT' ? 0 : stock.precision, round: upper === 'INT' ? undefined : stock.round, ...(upper === 'FLOAT' && { float: true }),
     });
   }
   if (upper === 'BOOLEAN') return node.addWidget('toggle', name, resolved, () => {}, { on: options.label_on, off: options.label_off });

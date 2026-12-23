@@ -31,6 +31,7 @@ import {
   generateUniqueSubgraphId,
   uniquifySubgraphName,
 } from '@/utils/duplicateNode';
+import { dedupeDefinitionIds } from '@/utils/dedupeDefinitionIds';
 import { expandGroupToFitNodes, getBottomPlacementForScope } from '@/utils/nodePositioning';
 import { computeGroupParentsFor, computeNodeGroupsFor } from '@/utils/nodeGroups';
 import type {
@@ -263,6 +264,9 @@ export function applyClipboardPaste(
     newDefs.push(forked);
   }
 
+  const deduped = dedupeDefinitionIds(nextWorkflow, newDefs);
+  allDefs.splice(allDefs.length - newDefs.length, newDefs.length, ...deduped.definitions);
+
   // 3. Position the whole payload below everything already in the target scope,
   //    preserving the copied items' relative offsets.
   //    getBottomPlacementForScope only looks at nodes, so also drop below any
@@ -345,6 +349,7 @@ export function applyClipboardPaste(
   if (newDefs.length > 0 || countersChanged) {
     nextWorkflow = {
       ...nextWorkflow,
+      ...(newDefs.length > 0 ? { last_link_id: deduped.lastLinkId } : {}),
       definitions: { ...(nextWorkflow.definitions ?? {}), subgraphs: finalDefs },
     };
   }

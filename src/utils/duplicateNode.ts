@@ -148,9 +148,9 @@ function buildNodeDuplicateInScope(
 
 /**
  * Deep-copy a subgraph definition into a new definition with a fresh id and
- * fresh, globally-unique inner node IDs. Inner link IDs and the boundary
- * inputs/outputs `linkIds` are kept (subgraph links have their own per-definition
- * ID space); only link endpoints are remapped to the new node IDs, with the
+ * fresh, globally-unique inner node IDs. Link and reroute IDs are kept here:
+ * pass the clones through {@link dedupeDefinitionIds} before adding them. Link
+ * endpoints are remapped to the new node IDs, with the
  * -10 (input) / -20 (output) boundary sentinels left untouched. Without a
  * `subgraphIdMap`, nested subgraph placeholders keep their type, so they
  * continue to reference (share) the same nested definition — standard
@@ -185,6 +185,7 @@ export function cloneSubgraphDefinition(
     origin_id: remapEndpoint(link.origin_id),
     target_id: remapEndpoint(link.target_id),
   }));
+  const { floatingLinks } = def as { floatingLinks?: Array<{ origin_id: number; target_id: number }> };
   const groups = (def.groups ?? []).map((group) => {
     const clone = structuredClone(group);
     clone.itemKey = undefined;
@@ -198,6 +199,15 @@ export function cloneSubgraphDefinition(
     nodes,
     links,
     groups,
+    ...(floatingLinks
+      ? {
+          floatingLinks: floatingLinks.map((link) => ({
+            ...link,
+            origin_id: remapEndpoint(link.origin_id),
+            target_id: remapEndpoint(link.target_id),
+          })),
+        }
+      : {}),
   };
 
   // The mobile meta's proxyLabels are keyed "<innerNodeId>:<widgetName>";

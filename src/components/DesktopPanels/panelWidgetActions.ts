@@ -4,6 +4,7 @@
 import { useLayoutEffect, type RefObject } from 'react';
 import { app } from '@/domHost/runtime/app';
 import type { LGraphNode } from '@/domHost/runtime/litegraph';
+import { roundStockFloat } from '@/utils/workflowInputs/numberWidgetOptions';
 
 /** A widget edit from the UI: value, then callback and onWidgetChanged, as a canvas edit runs them. */
 export function commitWidget(node: LGraphNode, widget: any, value: unknown, event?: Event) {
@@ -29,13 +30,10 @@ export function pressButton(node: LGraphNode, widget: any, event?: Event) {
 }
 
 export function roundNumber(value: number, options: any) {
-  let v = value;
-  if (Number.isFinite(options?.min)) v = Math.max(options.min, v);
-  if (Number.isFinite(options?.max)) v = Math.min(options.max, v);
-  const round = Number(options?.round);
-  if (round > 0) v = Math.round(v / round) * round;
-  if (Number.isFinite(options?.precision)) v = Number(v.toFixed(options.precision));
-  return v;
+  // `precision` alone only formats the display; 0 also marks an INT widget,
+  // which a schema FLOAT with a whole step is not.
+  const isInt = options?.precision === 0 && !options.float && !options.round;
+  return roundStockFloat(isInt ? Math.round(value) : value, options);
 }
 
 export function comboValues(widget: any): unknown[] {

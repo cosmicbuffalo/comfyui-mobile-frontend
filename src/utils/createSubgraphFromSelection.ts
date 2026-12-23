@@ -17,6 +17,7 @@ import {
   getLinkType,
   MOBILE_INSTANCE_NUMBER_PROPERTY,
   makeScopeLink,
+  maxLinkIdAcrossScopes,
   maxNodeIdAcrossScopes,
   withMobileDefMeta,
 } from '@/utils/canonicalWorkflowOps';
@@ -145,7 +146,7 @@ export function createSubgraphFromSelection(
   const newSubgraphId = generateUniqueSubgraphId(defs);
   const placeholderNodeId = maxNodeIdAcrossScopes(workflow) + 1;
 
-  let nextInnerLinkId = 0;
+  let nextInnerLinkId = maxLinkIdAcrossScopes(workflow);
   const innerLinks: WorkflowSubgraphLink[] = internal.map((link) => ({
     id: (nextInnerLinkId += 1),
     origin_id: getLinkOriginId(link),
@@ -345,7 +346,7 @@ export function createSubgraphFromSelection(
     // slots on the definition and marks them, the same pass a loaded workflow
     // goes through — without it every widget-backed input renders as a blank,
     // editable field instead of the connection that feeds it.
-    workflow: normalizeSubgraphPlaceholders(nextWorkflow),
+    workflow: normalizeSubgraphPlaceholders({ ...nextWorkflow, last_link_id: nextInnerLinkId }),
     subgraphId: newSubgraphId,
     placeholderNodeId,
     inputCount: boundaryInputs.length,

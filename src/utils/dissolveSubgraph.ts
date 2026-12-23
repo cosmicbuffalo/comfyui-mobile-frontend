@@ -22,6 +22,7 @@ import {
   getLinkTargetSlot,
   getLinkType,
   makeScopeLink,
+  maxLinkIdAcrossScopes,
   maxNodeIdAcrossScopes,
 } from '@/utils/canonicalWorkflowOps';
 
@@ -216,14 +217,7 @@ export function dissolveSubgraph(
   );
 
   let nextNodeId = maxNodeIdAcrossScopes(workflow) + 1;
-  let nextLinkId =
-    (parentSubgraphId == null
-      ? Math.max(
-          workflow.last_link_id ?? 0,
-          ...(workflow.links ?? []).map((l) => l[0]),
-          0,
-        )
-      : Math.max(0, ...(parentDef!.links ?? []).map((l) => l.id))) + 1;
+  let nextLinkId = maxLinkIdAcrossScopes(workflow) + 1;
   let nextGroupId = Math.max(0, ...parentGroups.map((g) => g.id)) + 1;
 
   const promotedNodes: WorkflowNode[] = [];
@@ -606,7 +600,6 @@ export function dissolveSubgraph(
           nodes: nextParentNodes,
           links: finalLinks as WorkflowLink[],
           groups: nextParentGroups,
-          last_link_id: Math.max(workflow.last_link_id ?? 0, nextLinkId - 1),
           ...(touchesReroutes
             ? {
                 extra: {
@@ -624,6 +617,8 @@ export function dissolveSubgraph(
       subgraphs: nextDefs,
     },
   };
+
+  nextWorkflow.last_link_id = Math.max(workflow.last_link_id ?? 0, nextLinkId - 1);
 
   return { workflow: nextWorkflow, groupIdMap };
 }

@@ -1,4 +1,5 @@
 import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { loadFloatRoundingSettings } from '@/utils/workflowInputs/numberWidgetOptions';
 import { TopBar } from './components/TopBar';
 import { LoadingSpinner } from './components/LoadingSpinner';
 import { WorkflowPanel } from './components/WorkflowPanel';
@@ -273,8 +274,13 @@ function App() {
       })
       .catch(() => {});
 
+    // The number widgets built from these definitions follow the user's stock
+    // float rounding settings; unreadable settings leave stock's defaults.
+    const settingsRead = loadFloatRoundingSettings();
+
     api.getNodeTypes()
-      .then((types) => {
+      .then(async (types) => {
+        await settingsRead;
         if (cancelled) return;
         setNodeTypes(types);
         void setCachedNodeTypes(types);

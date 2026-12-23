@@ -16,6 +16,7 @@ import {
   getLinkTargetSlot,
   getLinkType,
   makeScopeLink,
+  maxLinkIdAcrossScopes,
   maxNodeIdAcrossScopes,
 } from '@/utils/canonicalWorkflowOps';
 import { newBoundarySlotId, uniqueBoundaryName } from '@/utils/subgraphBoundaryNames';
@@ -96,7 +97,7 @@ export function moveNodesIntoSubgraph(
   for (const node of moving) innerIdByOuter.set(node.id, nextInnerNodeId++);
 
   const innerLinks: WorkflowSubgraphLink[] = (target.links ?? []).map((link) => ({ ...link }));
-  let nextInnerLinkId = Math.max(0, ...innerLinks.map((link) => link.id)) + 1;
+  let nextInnerLinkId = maxLinkIdAcrossScopes(workflow) + 1;
 
   /** Inner endpoints a boundary input slot feeds. */
   const inputTargets = new Map<number, Array<{ nodeId: number; slot: number; type: string }>>();
@@ -376,7 +377,7 @@ export function moveNodesIntoSubgraph(
   // parent links first and then normalizing used to double-remap shared
   // instances, while a remove+add at the same index made the edited instance's
   // new input look like a link to the removed old slot and dropped it.
-  next = normalizeSubgraphPlaceholders(next);
+  next = normalizeSubgraphPlaceholders({ ...next, last_link_id: nextInnerLinkId - 1 });
 
   // Instance widgets_values are NOT touched here: a placeholder carrying a
   // proxyWidgets list does not index its values by boundary-widget position,
