@@ -17,7 +17,7 @@ import mobile_history_search as _history_search
 import mobile_queue_metadata as _mobile_queue_metadata
 from aiohttp import web
 from file_utils import safe_join
-from mobile_common import QUEUE_METADATA_CACHE_PATH, source_base_dir
+from mobile_common import QUEUE_METADATA_CACHE_PATH, error_text, source_base_dir
 from mobile_viewer_scope import hidden_file_paths, is_admin as _is_admin, resolve_prompt_owners
 from restart_utils import build_restart_exec_args
 
@@ -199,7 +199,7 @@ async def api_restart_server(request):
         asyncio.create_task(delayed_restart())
         return response
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_cpu_stats(request):
     try:
@@ -209,7 +209,7 @@ async def api_cpu_stats(request):
     except ImportError:
         return web.json_response({"cpu_percent": None})
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 # Runs queued from a workflow the user has hidden carry this marker in the
 # prompt's extra_data (see HIDDEN_WORKFLOW_EXTRA_DATA_KEY in the frontend).
@@ -291,7 +291,7 @@ async def api_history_count(request):
             "hidden_count": _count_hidden_history_entries(entries),
         })
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 
 HISTORY_PAGE_MAX_ITEMS = 200
@@ -384,7 +384,7 @@ async def api_history_page(request):
             response["visibility_revision"] = revision
         return web.json_response(response)
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 
 async def api_history_item(request):
@@ -414,7 +414,7 @@ async def api_history_item(request):
         loop = asyncio.get_event_loop()
         return web.json_response(await loop.run_in_executor(None, _visible_item))
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 
 def _expired_temp_file(path):
@@ -561,7 +561,7 @@ async def api_queue_metadata_get(request):
             body = {"prompts": scoped, "attribution": attribution}
         return web.json_response(body)
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_queue_metadata_post(request):
     try:
@@ -588,7 +588,7 @@ async def api_queue_metadata_post(request):
         )
         return web.json_response({"prompt": entry})
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_queue_metadata_remap(request):
     try:
@@ -630,7 +630,7 @@ async def api_queue_metadata_remap(request):
         )
         return web.json_response({"prompt": entry})
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 def _feedback_user_key():
     """Whose follows this request reads: the signed-in user's, or the one shared
@@ -650,7 +650,7 @@ async def api_feedback_follows_get(request):
     try:
         return web.json_response({"follows": _mobile_feedback_follows.list_follows(user_key)})
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_feedback_follows_reply_token(request):
     # Issued by the feedback service for one issue, only ever sent back there
@@ -664,7 +664,7 @@ async def api_feedback_follows_reply_token(request):
             return web.json_response({"error": "not_found"}, status=404)
         return web.json_response({"replyToken": reply_token})
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_feedback_follows_add(request):
     user_key = _feedback_user_key()
@@ -677,7 +677,7 @@ async def api_feedback_follows_add(request):
             return web.json_response({"error": "invalid_follow"}, status=400)
         return web.json_response({"follows": _mobile_feedback_follows.list_follows(user_key)})
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_feedback_follows_seen(request):
     user_key = _feedback_user_key()
@@ -691,7 +691,7 @@ async def api_feedback_follows_seen(request):
             return web.json_response({"error": "not_found"}, status=404)
         return web.json_response({"follows": _mobile_feedback_follows.list_follows(user_key)})
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_feedback_follows_delete(request):
     user_key = _feedback_user_key()
@@ -701,7 +701,7 @@ async def api_feedback_follows_delete(request):
         _mobile_feedback_follows.remove_follow(user_key, int(request.match_info['number']))
         return web.json_response({"follows": _mobile_feedback_follows.list_follows(user_key)})
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 
 def register_routes(mobile_app):

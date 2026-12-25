@@ -16,7 +16,7 @@ import mobile_input_aliases as _mobile_input_aliases
 import mobile_file_prefix_aliases as _mobile_file_prefix_aliases
 from aiohttp import web
 from file_utils import link_or_copy
-from mobile_common import FILE_PREFIX_ALIASES_CACHE_PATH, INPUT_ALIASES_CACHE_PATH
+from mobile_common import FILE_PREFIX_ALIASES_CACHE_PATH, INPUT_ALIASES_CACHE_PATH, error_text
 from mobile_viewer_scope import hidden_file_paths
 
 
@@ -44,12 +44,16 @@ async def api_create_input_aliases(request):
         return web.json_response({"aliases": aliases})
     except PermissionError:
         return web.json_response({"error": "Input file not found"}, status=404)
-    except (ValueError, FileNotFoundError) as e:
+    except ValueError as e:
         return web.json_response({"error": str(e)}, status=400)
     except OSError as e:
-        return web.json_response({"error": str(e)}, status=409)
+        # Raised by the alias store with a message for the client; one from
+        # the system itself (it has an errno) names the full path.
+        status = 400 if isinstance(e, FileNotFoundError) else 409
+        text = str(e) if e.errno is None else error_text(e)
+        return web.json_response({"error": text}, status=status)
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 
 async def api_resolve_input_aliases(request):
@@ -72,7 +76,7 @@ async def api_resolve_input_aliases(request):
         resolved = await asyncio.get_running_loop().run_in_executor(None, _resolve)
         return web.json_response({"resolved": resolved})
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_create_file_prefix_aliases(request):
     try:
@@ -88,7 +92,7 @@ async def api_create_file_prefix_aliases(request):
     except ValueError as e:
         return web.json_response({"error": str(e)}, status=400)
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_resolve_file_prefix_aliases(request):
     try:
@@ -102,7 +106,7 @@ async def api_resolve_file_prefix_aliases(request):
         )
         return web.json_response({"resolved": resolved})
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_copy_file_to_input(request):
     try:
@@ -192,7 +196,7 @@ async def api_copy_file_to_input(request):
             "type": "input"
         })
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 
 def register_routes(mobile_app):

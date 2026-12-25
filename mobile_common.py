@@ -6,10 +6,14 @@ so the route modules neither duplicate them nor import each other for it.
 """
 
 import functools
+import logging
 import os
 
 import folder_paths
 from aiohttp import web
+from mobile_file_state import DamagedStore
+
+logger = logging.getLogger(__name__)
 
 
 EXTENSION_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -67,6 +71,23 @@ def source_base_dir(source):
     return folder_paths.get_output_directory()
 
 
+# The frontend words this itself (src/api/client/errorMessage.ts).
+INTERNAL_ERROR = "internal_error"
+
+
+def error_text(exc):
+    """What a client is told about an unexpected exception.
+
+    Exception text can carry local paths (every OSError names its file), so it
+    goes to the server log and the client gets a fixed code. DamagedStore
+    words its message for the client.
+    """
+    if isinstance(exc, DamagedStore):
+        return str(exc)
+    logger.error("Mobile route failed", exc_info=exc)
+    return INTERNAL_ERROR
+
+
 def json_errors(handler):
     """Answer an exception escaping a route handler as `{"error": ...}` with a 500."""
     @functools.wraps(handler)
@@ -74,5 +95,5 @@ def json_errors(handler):
         try:
             return await handler(request)
         except Exception as e:
-            return web.json_response({"error": str(e)}, status=500)
+            return web.json_response({"error": error_text(e)}, status=500)
     return wrapped

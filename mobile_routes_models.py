@@ -14,6 +14,7 @@ import mobile_viewer_scope as _mobile_viewer_scope
 import model_metadata as _model_metadata
 import mobile_video_thumbs as _mobile_video_thumbs
 from aiohttp import web
+from mobile_common import error_text
 from mobile_media_utils import render_preview_thumbnail as _render_preview_thumbnail, safe_int as _safe_int
 # --- Standalone model-metadata provider (Lora Manager-compatible) -------- #
 # These power the rich model picker for users without Lora Manager. The
@@ -39,6 +40,16 @@ def _model_rel_path(prefix, abs_path):
     return None
 
 
+def _with_relative_paths(prefix, result):
+    """Give each listed model the path ComfyUI's dropdowns name it by. Where
+    the model folders are on this server's disk stays here."""
+    for item in result['items']:
+        path = item['file_path']
+        rel = _model_rel_path(prefix, path)
+        item['file_path'] = rel.split('/', 1)[1] if rel else os.path.basename(path)
+    return result
+
+
 async def api_models_list(request):
     try:
         prefix = request.match_info.get('prefix', '')
@@ -59,7 +70,7 @@ async def api_models_list(request):
         def _build():
             result = _model_metadata.list_models(prefix, page, page_size)
             if not auth_on:
-                return result
+                return _with_relative_paths(prefix, result)
             items = result.get('items', [])
             rels = {id(item): _model_rel_path(prefix, item.get('file_path', ''))
                     for item in items}
@@ -90,7 +101,7 @@ async def api_models_list(request):
             # Totals stay as scanned; a filtered page may run short, which the
             # browser's pagination already tolerates.
             result['items'] = kept
-            return result
+            return _with_relative_paths(prefix, result)
 
         # The first scan walks every model root + reads a sidecar per file;
         # keep it off the event loop (cached for subsequent pages).
@@ -98,7 +109,7 @@ async def api_models_list(request):
         result = await loop.run_in_executor(None, _build)
         return web.json_response(result)
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 def _preview_model_rel_path(preview_path):
     """`<key>/<rel>` of the model file this preview belongs to, or None.
@@ -144,6 +155,23 @@ def _preview_category_keys():
     return keys + [key for key in extra if key not in keys]
 
 
+def _preview_disk_path(path, root_index):
+    """The file a preview URL names, or None. Our own listing names it
+    `<category>/<path in that category's folder>`, with the folder's index when
+    the category has several. Lora Manager's preview URLs, which the picker
+    sends here for thumbnails, carry the full path. Either way the caller
+    still checks the result with `_preview_is_servable`."""
+    if os.path.isabs(path):
+        return path
+    key, _, rel = path.partition('/')
+    if not rel or key not in _preview_category_keys():
+        return None
+    roots = _mobile_models_tree.category_roots(key)
+    if not 0 <= root_index < len(roots):
+        return None
+    return os.path.join(roots[root_index], *rel.split('/'))
+
+
 def _preview_is_servable(path):
     """Under one of the picker's roots (as before), or beside a model file in
     any other model category. Outside the picker's roots a preview-shaped
@@ -159,6 +187,9 @@ async def api_models_preview(request):
         path = request.query.get('path', '')
         if not path:
             return web.Response(status=400)
+        path = _preview_disk_path(path, _safe_int(request.query.get('root'), 0))
+        if path is None:
+            return web.Response(status=404)
         if not _preview_is_servable(path):
             return web.Response(status=403)
         # Only serve image/video preview files — never arbitrary files (e.g.
@@ -245,7 +276,7 @@ async def api_models_scan(request):
         total = await loop.run_in_executor(None, _model_metadata.rescan_models, prefix)
         return web.json_response({"status": "success", "total": total})
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 
 async def api_models_fetch_all(request):
@@ -295,7 +326,7 @@ async def api_models_fetch_all(request):
             {"running": True, "total": 0, "processed": 0, "updated": 0}
         )
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 def _may_look_up(prefix, value, viewer):
     resolved = _model_metadata.resolve_model_value(prefix, value)
@@ -339,7 +370,7 @@ async def api_models_fetch_missing(request):
             return web.json_response(result, status=403)
         return web.json_response(result, status=202)
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_models_fetch_missing_status(request):
     """How many queued automatic lookups for this prefix are still pending."""
@@ -349,7 +380,7 @@ async def api_models_fetch_missing_status(request):
             return web.json_response({"error": "unknown prefix"}, status=400)
         return web.json_response(_model_metadata.missing_status(prefix))
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_models_civitai_status(request):
     """Whether CivitAI lookups are on, whether the environment decided,
@@ -362,14 +393,14 @@ async def api_models_civitai_status(request):
             "mayLookUp": bool(_mobile_auth.can_manage_hidden(_mobile_auth.current_user())),
         })
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 async def api_models_fetch_status(request):
     try:
         prefix = request.match_info.get('prefix', '')
         return web.json_response(_model_metadata.get_fetch_status(prefix))
     except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
+        return web.json_response({"error": error_text(e)}, status=500)
 
 
 def register_routes(mobile_app):

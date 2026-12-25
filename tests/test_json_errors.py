@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from mobile_common import json_errors
+from mobile_file_state import DamagedStore
 
 
 @pytest.fixture(autouse=True)
@@ -13,14 +14,27 @@ def stub_web(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_raised_error_becomes_a_500_with_its_message():
+async def test_a_raised_error_becomes_a_500_and_its_text_only_reaches_the_log(caplog):
     @json_errors
     async def handler(request):
-        raise ValueError("boom")
+        open("/no/such/folder/file.png")
 
     response = await handler(None)
     assert response.status == 500
-    assert response.body == {"error": "boom"}
+    assert response.body == {"error": "internal_error"}
+    assert "/no/such/folder/file.png" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_damaged_store_keeps_its_message():
+    @json_errors
+    async def handler(request):
+        raise DamagedStore("/some/folder/file_state.json")
+
+    response = await handler(None)
+    assert response.status == 500
+    assert "file_state.json" in response.body["error"]
+    assert "/some/folder" not in response.body["error"]
 
 
 @pytest.mark.asyncio

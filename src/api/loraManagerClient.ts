@@ -39,7 +39,9 @@ export interface LoraManagerModel {
   base_model: string; // e.g. "Illustrious", "SDXL 1.0", "Flux.1 D"
   folder: string;
   sha256: string;
-  file_path: string; // absolute, forward slashes, includes extension
+  // Forward slashes, includes extension. Absolute from Lora Manager; relative
+  // to the model folder from the standalone provider.
+  file_path: string;
   file_size: number;
   sub_type: string; // lora | locon | dora | checkpoint | diffusion_model | embedding
   favorite?: boolean;

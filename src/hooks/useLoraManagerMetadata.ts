@@ -107,9 +107,10 @@ function buildMaps(models: LoraManagerModel[]): {
   // the filename-only index rather than resolve to a wrong guess.
   const ambiguousStems = new Set<string>();
   for (const model of models) {
-    // file_path is absolute; ComfyUI widget values are paths relative to the
-    // model root, i.e. `<folder>/<basename>`. Key byPath on that relative path
-    // (plus the absolute path as a harmless secondary key).
+    // Lora Manager's file_path is absolute; ComfyUI widget values are paths
+    // relative to the model root, i.e. `<folder>/<basename>`. Key byPath on that
+    // relative path, plus file_path itself: the standalone provider's already is
+    // the widget value.
     const basename =
       (model.file_path || "").replace(/\\/g, "/").split("/").pop() ?? "";
     if (basename) {
