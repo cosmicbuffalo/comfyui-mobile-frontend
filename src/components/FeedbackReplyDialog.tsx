@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { getFeedbackReplyToken, type FeedbackFollow } from '@/api/client';
+import type { FeedbackFollow } from '@/api/client';
 import { Dialog } from '@/components/modals/Dialog';
 import { Z_LAYERS } from '@/components/zLayers';
 import { feedbackInputClassName } from '@/components/AppMenu/menuStyles';
-import { FEEDBACK_ENDPOINT, submitFeedbackReply } from '@/utils/feedbackApi';
+import { submitFeedbackReply } from '@/utils/feedbackApi';
 import { feedbackIssueUrl } from '@/utils/feedbackUrl';
 import { t as globalT, useI18n } from '@/i18n';
 
@@ -58,10 +58,7 @@ export function FeedbackReplyDialog({
     if (!canSend) return;
     setReply({ kind: 'sending' });
     try {
-      const replyToken = await getFeedbackReplyToken(follow.number);
-      const result = await submitFeedbackReply(FEEDBACK_ENDPOINT, {
-        number: follow.number,
-        replyToken,
+      const result = await submitFeedbackReply(follow.number, {
         body: body.trim(),
         website: website || undefined,
       });
@@ -72,7 +69,7 @@ export function FeedbackReplyDialog({
         setReply({ kind: 'error', message: replyErrorMessage(result.error, result.status) });
       }
     } catch {
-      setReply({ kind: 'error', message: replyErrorMessage('reply_token_failed') });
+      setReply({ kind: 'error', message: replyErrorMessage('reply_failed') });
     }
   };
 

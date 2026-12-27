@@ -102,3 +102,17 @@ def test_deleting_an_account_sweeps_its_follows_and_push_prefs(monkeypatch):
         ("mobile_web_push", "u9"), ("mobile_app_push", "u9"),
         ("mobile_push_prefs", "u9"), ("mobile_feedback_follows", "u9"),
     ])
+
+
+def test_private_migration_runs_even_without_dist(monkeypatch, tmp_path):
+    import folder_paths
+    import mobile_common
+
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path))
+    monkeypatch.setattr(mobile_common, "CACHE_DIR", str(tmp_path / "cache"))
+    old = tmp_path / "default" / "mobile" / "feedback_follows.json"
+    old.parent.mkdir(parents=True)
+    old.write_text("{}")
+    _load_entry_point(monkeypatch, dist_ok=False)
+    assert not old.exists()
+    assert (tmp_path / "__mobile" / old.name).read_text() == "{}"

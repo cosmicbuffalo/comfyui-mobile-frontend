@@ -15,23 +15,19 @@ import asyncio
 from collections import deque
 import json
 import logging
-import os
 import time
 
 from aiohttp import web, WSMsgType
 from json_cache_io import atomic_write_json
 import mobile_common as _mobile_common
+from mobile_private_store import RELAY_STATE_FILE
+import mobile_push_prefs as _mobile_push_prefs
 import mobile_viewer_scope as _viewer_scope
 
 try:
     import mobile_app_push as _mobile_app_push
 except Exception:  # pragma: no cover - unavailable only outside the node
     _mobile_app_push = None
-
-try:
-    import mobile_push_prefs as _mobile_push_prefs
-except Exception:  # pragma: no cover - unavailable only outside the node
-    _mobile_push_prefs = None
 
 try:
     import mobile_queue_metadata as _mobile_queue_metadata
@@ -195,23 +191,8 @@ def _clamp_interval(value):
     return min(max(ms / 1000.0, _MIN_CLIENT_INTERVAL_S), _MAX_CLIENT_INTERVAL_S)
 
 
-_RELAY_STATE_FILE = "live_activity_relay_state.json"
-
-
-def _legacy_relay_state_path():
-    """Where a build without the push directory kept the state."""
-    return os.path.join(_mobile_common.CACHE_DIR, _RELAY_STATE_FILE)
-
-
 def _relay_state_path():
-    # The user's push directory, where 3.4.x kept it: the extension's own
-    # cache is not promised to be writable and is wiped by reinstalls.
-    if _mobile_push_prefs is not None:
-        try:
-            return os.path.join(_mobile_push_prefs._push_dir(), _RELAY_STATE_FILE)
-        except Exception:
-            pass
-    return _legacy_relay_state_path()
+    return _mobile_push_prefs._push_path(RELAY_STATE_FILE)
 
 
 def _save_relay_state():
@@ -243,19 +224,9 @@ def _restore_relay_state():
     global _relay_was_active, _relay_last_prompt_id
     global _relay_active_prompt_id, _relay_active_prompt_was_running
     global _relay_last_payload, _relay_finished_phases
-    path = _relay_state_path()
     try:
-        try:
-            with open(path, "r", encoding="utf-8") as handle:
-                state = json.load(handle)
-        except FileNotFoundError:
-            # A build that fell back to the extension cache left its outbox
-            # there; it is only read when the real location has none.
-            legacy = _legacy_relay_state_path()
-            if legacy == path:
-                return
-            with open(legacy, "r", encoding="utf-8") as handle:
-                state = json.load(handle)
+        with open(_relay_state_path(), "r", encoding="utf-8") as handle:
+            state = json.load(handle)
     except FileNotFoundError:
         return
     except Exception as exc:
@@ -289,7 +260,7 @@ def _restore_relay_state():
         if not (isinstance(item, list) and len(item) == 2 and isinstance(item[1], dict)):
             continue
         owner, stored = item
-        if owner is None or stored.get("was_active") is not True:
+        if not isinstance(owner, (str, int)) or stored.get("was_active") is not True:
             continue
         lane = _new_relay_lane()
         lane["was_active"] = True
@@ -301,8 +272,10 @@ def _restore_relay_state():
             lane["last_payload"] = dict(stored["last_payload"])
         _relay_owner_lanes[owner] = lane
     _relay_keyframes.clear()
-    for payload in state.get("keyframes", []):
-        if isinstance(payload, dict) and payload.get("delivery") == "keyframe":
+    keyframes = state.get("keyframes")
+    for payload in keyframes if isinstance(keyframes, list) else []:
+        if (isinstance(payload, dict) and payload.get("delivery") == "keyframe"
+                and isinstance(payload.get("_owner"), (str, int, type(None)))):
             restored_payload = dict(payload)
             restored_payload.pop("started_at", None)
             _relay_keyframes.append((restored_payload, 0.0))

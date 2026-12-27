@@ -89,24 +89,34 @@ def is_available():
 
 
 def _targets_path():
-    return os.path.join(_mobile_push_prefs._push_dir(), "app_targets.json")
+    return _mobile_push_prefs._push_path("app_targets.json")
+
+
+_TARGETS_RETRY_SECONDS = 30
+_targets_retry_at = 0.0
 
 
 def _load_targets():
-    global _targets
+    global _targets, _targets_retry_at
     if _targets is not None:
         return _targets
-    path = _targets_path()
-    if os.path.isfile(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-            _targets = loaded if isinstance(loaded, list) else []
-        except Exception as exc:
-            print(f"{_LOG_PREFIX} failed to read app targets, starting empty: {exc}", flush=True)
-            _targets = []
-    else:
-        _targets = []
+    # Only a missing file means nobody is paired: any other read error is
+    # raised, or the next save would unpair every device. The relay asks on
+    # every tick from the event loop, so a failing disk is not asked each time.
+    if time.monotonic() < _targets_retry_at:
+        raise OSError("App targets unreadable")
+    try:
+        with open(_targets_path(), "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+    except FileNotFoundError:
+        loaded = []
+    except OSError:
+        _targets_retry_at = time.monotonic() + _TARGETS_RETRY_SECONDS
+        raise
+    except (ValueError, RecursionError) as exc:
+        print(f"{_LOG_PREFIX} failed to read app targets, starting empty: {exc}", flush=True)
+        loaded = []
+    _targets = loaded if isinstance(loaded, list) else []
     return _targets
 
 

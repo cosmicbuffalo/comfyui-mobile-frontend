@@ -45,7 +45,7 @@ def test_add_target_persists_to_disk(tmp_path: Path):
     assert m.add_target("https://relay.example/", "ABCD-EFGH", label="iPhone")
 
     saved = json.loads(
-        (tmp_path / "default" / "mobile" / "push" / "app_targets.json").read_text()
+        (tmp_path / "__mobile" / "push" / "app_targets.json").read_text()
     )
     # Stored canonicalized: the allowlist compares origins, so the trailing
     # slash the app sent is normalized away before it hits disk.
@@ -201,7 +201,7 @@ def test_add_target_verifies_before_persisting_and_targets_the_right_pairing(mon
 def test_add_target_verification_failure_leaves_no_trace_on_disk(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(m.requests, "post", lambda *a, **k: _Resp(404))
     assert not m.add_target("https://relay.example/", "NOT-REAL")
-    assert not (tmp_path / "default" / "mobile" / "push" / "app_targets.json").exists()
+    assert not (tmp_path / "__mobile" / "push" / "app_targets.json").exists()
 
 
 # --- pairing gate ---------------------------------------------------------
@@ -642,7 +642,7 @@ def test_add_target_persists_server_id_when_provided(tmp_path: Path):
         label="iPhone", server_id="server-uuid-1",
     )
     saved = json.loads(
-        (tmp_path / "default" / "mobile" / "push" / "app_targets.json").read_text()
+        (tmp_path / "__mobile" / "push" / "app_targets.json").read_text()
     )
     assert saved[0]["server_id"] == "server-uuid-1"
 
@@ -652,7 +652,7 @@ def test_add_target_omits_server_id_when_missing_or_invalid(tmp_path: Path):
     # don't see an unexpected null.
     assert m.add_target("https://relay.example/", "ABCD-EFGH")
     saved = json.loads(
-        (tmp_path / "default" / "mobile" / "push" / "app_targets.json").read_text()
+        (tmp_path / "__mobile" / "push" / "app_targets.json").read_text()
     )
     assert "server_id" not in saved[0]
 
@@ -661,7 +661,7 @@ def test_add_target_omits_server_id_when_missing_or_invalid(tmp_path: Path):
         "https://relay.example/", "WXYZ-1234", server_id=12345,  # wrong type
     )
     saved = json.loads(
-        (tmp_path / "default" / "mobile" / "push" / "app_targets.json").read_text()
+        (tmp_path / "__mobile" / "push" / "app_targets.json").read_text()
     )
     new_entry = [t for t in saved if t["pairing_code"] == "WXYZ-1234"][0]
     assert "server_id" not in new_entry
@@ -711,7 +711,7 @@ def test_live_target_forwards_server_presentation_and_capabilities(monkeypatch, 
         relevance_score=3,
     )
     saved = json.loads(
-        (tmp_path / "default" / "mobile" / "push" / "app_targets.json").read_text()
+        (tmp_path / "__mobile" / "push" / "app_targets.json").read_text()
     )[0]
     assert saved["server_label"] == "Homelab"
     assert saved["frequent_updates"] is False

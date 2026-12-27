@@ -126,7 +126,7 @@ on the default port. A subscription pointing anywhere else is refused, so a
 client cannot make the server POST to a loopback or LAN address. If your
 browser uses a different push service, add its hostname with
 `COMFYUI_MOBILE_WEB_PUSH_HOSTS`; see
-[Allowing another push service](./README.md#allowing-another-push-service)
+[Allowing another push service](./SERVER_SETTINGS.md#allowing-another-push-service)
 for the syntax and how to find the host. A stored subscription that falls
 outside the list is discarded without being contacted.
 
@@ -192,16 +192,16 @@ own new-issue page instead and send nothing themselves.
 unticked before you send the form. When it's ticked, the feedback service returns
 a random reply token with the issue number and keeps only its hash. Your server
 stores the number, the title you typed, the reply token and whether you can
-reply from the app in `user/default/mobile/feedback_follows.json` (per user when
-the multiuser node is on). The server hands the reply token to your browser
-only when you reply or stop following. No requests go out from the server itself.
+reply from the app in `user/__mobile/feedback_follows.json` (per user when
+the multiuser node is on). When you reply or stop following, your server
+sends the stored token directly to the feedback service.
 When the app opens, and every 10 minutes while it's open and visible, your **browser**
 sends the followed issue numbers to the feedback service, to see whether anyone
 other than you has commented or the issue was closed. The service uses your IP
 address only to rate-limit these checks and does not store it.
 
 From the activity banner or **App menu → About → Feedback History** you can
-reply. Your browser sends the reply text, the issue number and the reply token, and
+reply. Your server sends the reply text, the issue number and the reply token, and
 the service posts the reply on the public issue without your name. If your
 contact was a GitHub handle that got mentioned on the issue, replying from the
 app is off and you reply on GitHub instead. An email contact is never used for

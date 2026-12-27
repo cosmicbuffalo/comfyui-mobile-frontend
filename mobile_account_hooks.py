@@ -21,12 +21,9 @@ def _sweep_deleted_account(user_id):
     no longer exists. Each store is swept on its own, so one failing leaves the
     others done.
     """
-    def push_registrations():
-        mobile_web_push.remove_owned_subscriptions(user_id)
-        mobile_app_push.remove_owned_targets(user_id)
-
     for label, sweep in (
-        ('push', push_registrations),
+        ('browser push', lambda: mobile_web_push.remove_owned_subscriptions(user_id)),
+        ('app push', lambda: mobile_app_push.remove_owned_targets(user_id)),
         # Its notification preferences, and the feedback issues it followed
         # (titles and reply tokens).
         ('push preferences', lambda: mobile_push_prefs.remove_user(user_id)),
