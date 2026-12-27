@@ -8,8 +8,8 @@ endpoint (outbound only — ComfyUI need not be internet-reachable). The vendor
 wakes the page's service worker, which shows the notification.
 
 State lives under ComfyUI's user-data dir (durable, not a regenerable cache):
-  user/default/mobile/push/vapid.json          — our VAPID keypair
-  user/default/mobile/push/subscriptions.json  — registered browser subscriptions
+  user/__mobile/push/vapid.json          — our VAPID keypair
+  user/__mobile/push/subscriptions.json  — registered browser subscriptions
 
 Sending is blocking (pywebpush uses requests), so callers on the event loop must
 invoke send_completion via run_in_executor.
@@ -129,11 +129,11 @@ def import_error():
 
 
 def _vapid_path():
-    return os.path.join(_mobile_push_prefs._push_dir(), "vapid.json")
+    return _mobile_push_prefs._push_path("vapid.json")
 
 
 def _subscriptions_path():
-    return os.path.join(_mobile_push_prefs._push_dir(), "subscriptions.json")
+    return _mobile_push_prefs._push_path("subscriptions.json")
 
 
 def _b64url_nopad(raw: bytes) -> str:
@@ -168,14 +168,21 @@ def _load_or_create_vapid():
         return _vapid
 
     path = _vapid_path()
-    if os.path.isfile(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            _vapid = _build_vapid(data["private_pem"])
+    # Only a missing or damaged key is replaced. One that can't be read right
+    # now is raised, or every live subscription would silently stop working.
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        text = None
+    try:
+        if text is not None:
+            _vapid = _build_vapid(json.loads(text)["private_pem"])
             return _vapid
-        except Exception as exc:
-            print(f"{_LOG_PREFIX} failed to read VAPID key, regenerating: {exc}", flush=True)
+    except OSError:
+        raise
+    except Exception as exc:
+        print(f"{_LOG_PREFIX} saved VAPID key is damaged, regenerating: {type(exc).__name__}", flush=True)
 
     private_key = ec.generate_private_key(ec.SECP256R1())
     private_pem = private_key.private_bytes(
@@ -195,15 +202,13 @@ def _load_subscriptions():
     global _subscriptions
     if _subscriptions is not None:
         return _subscriptions
-    path = _subscriptions_path()
-    if os.path.isfile(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                _subscriptions = json.load(f)
-        except Exception as exc:
-            print(f"{_LOG_PREFIX} failed to read subscriptions, starting empty: {exc}", flush=True)
-            _subscriptions = {}
-    else:
+    try:
+        with open(_subscriptions_path(), "r", encoding="utf-8") as f:
+            _subscriptions = json.load(f)
+    except FileNotFoundError:
+        _subscriptions = {}
+    except (ValueError, RecursionError) as exc:
+        print(f"{_LOG_PREFIX} failed to read subscriptions, starting empty: {exc}", flush=True)
         _subscriptions = {}
     return _subscriptions
 
@@ -408,10 +413,10 @@ def _send_one(subscription, payload_json: str, vapid_obj):
         # browser data cleared) — caller should forget it.
         if status in (404, 410):
             return "gone"
-        print(f"{_LOG_PREFIX} push send failed (status={status}): {exc}", flush=True)
+        print(f"{_LOG_PREFIX} push send failed (status={status})", flush=True)
         return "error"
     except Exception as exc:
-        print(f"{_LOG_PREFIX} push send error: {exc}", flush=True)
+        print(f"{_LOG_PREFIX} push send error: {type(exc).__name__}", flush=True)
         return "error"
 
 

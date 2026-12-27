@@ -1,6 +1,6 @@
 // Feedback issues this server follows for the submitter (see
-// mobile_feedback_follows.py). The server only stores them; the browser checks
-// the feedback service for activity.
+// mobile_feedback_follows.py). The browser checks for activity. The server
+// sends replies and forgets follows with the stored token.
 
 export interface FeedbackFollow {
   number: number;
@@ -43,10 +43,4 @@ export function markFeedbackFollowSeen(number: number, seenAt: number): Promise<
 
 export function removeFeedbackFollow(number: number): Promise<FeedbackFollow[]> {
   return followsRequest(`/${number}`, { method: 'DELETE' });
-}
-
-export async function getFeedbackReplyToken(number: number): Promise<string> {
-  const response = await fetch(`/mobile/api/feedback/follows/${number}/reply-token`);
-  if (!response.ok) throw new Error('Failed to fetch feedback reply token');
-  return (await response.json()).replyToken;
 }

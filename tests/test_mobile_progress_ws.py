@@ -12,6 +12,7 @@ import json
 import sys
 import types
 
+import folder_paths
 import pytest
 
 
@@ -1753,10 +1754,10 @@ def test_a_hand_off_reports_the_old_run_and_starts_the_next_in_one_step(monkeypa
 
 
 def _use_real_state_path(monkeypatch, tmp_path):
-    push = tmp_path / "userdata" / "push"
+    push = tmp_path / "__mobile" / "push"
     cache = tmp_path / "cache"
     cache.mkdir()
-    monkeypatch.setattr(m._mobile_push_prefs, "_push_dir", lambda: str(push))
+    monkeypatch.setattr(folder_paths, "get_user_directory", lambda: str(tmp_path))
     monkeypatch.setattr(m._mobile_common, "CACHE_DIR", str(cache))
     monkeypatch.setattr(m, "_relay_state_path", _REAL_RELAY_STATE_PATH)
     return push, cache
@@ -1781,6 +1782,9 @@ def test_relay_state_recovers_an_outbox_left_in_the_cache_directory(monkeypatch,
     m._restore_relay_state()
     assert m._relay_active_prompt_id == "p1"
     assert [p["prompt_id"] for p, _ in m._relay_keyframes] == ["p1"]
+    assert (push / "live_activity_relay_state.json").exists()
+    # Other user folders share the cache, so the copy there stays.
+    assert (cache / "live_activity_relay_state.json").exists()
 
 
 def test_relay_state_prefers_the_push_directory_copy(monkeypatch, tmp_path):

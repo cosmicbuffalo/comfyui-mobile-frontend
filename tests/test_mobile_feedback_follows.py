@@ -113,7 +113,7 @@ def route_call(monkeypatch):
 
 
 @pytest.mark.parametrize("action", ["get", "add", "seen", "delete"])
-def test_route_lists_never_include_tokens(follows_file, monkeypatch, route_call, action):
+def test_route_lists_never_include_tokens(follows_file, monkeypatch, route_call, service, action):
     monkeypatch.setattr(mobile_auth, "is_enabled", lambda: False)
     follows.add_follow("default", 7, "t", "private", True)
     follows.add_follow("default", 8, "kept", "other", False)
@@ -125,17 +125,34 @@ def test_route_lists_never_include_tokens(follows_file, monkeypatch, route_call,
         assert set(entry) == {"number", "title", "canReply", "followedAt", "seenAt"}
 
 
+@pytest.mark.parametrize("action", ["reply", "delete"])
 @pytest.mark.parametrize("user,number,expected", [("alice", 7, 200), ("alice", 8, 404),
                                                   ("bob", 7, 200), ("eve", 7, 404), (None, 7, 403)])
-def test_reply_token_is_scoped_to_signed_in_user(follows_file, monkeypatch, route_call, user, number, expected):
+def test_token_use_is_scoped_to_signed_in_user(follows_file, monkeypatch, route_call, service, action, user, number, expected):
     monkeypatch.setattr(mobile_auth, "is_enabled", lambda: True)
     monkeypatch.setattr(mobile_auth, "current_user", lambda: {"id": user} if user else None)
     follows.add_follow("alice", 7, "a", "alice-token", True)
     follows.add_follow("bob", 7, "b", "bob-token", True)
-    response = route_call(mobile_routes_system.api_feedback_follows_reply_token, number=number)
-    assert response.status == expected
+    post, _ = service
+    handler = getattr(mobile_routes_system, "api_feedback_follows_" + action)
+    response = route_call(handler, number=number, body={"body": "a useful reply"})
+    # Removing a follow that isn't there leaves the caller's list as it is.
+    assert response.status == (200 if (action, expected) == ("delete", 404) else expected)
+    assert "token" not in json.dumps(response.data)
     if expected == 200:
-        assert response.data == {"replyToken": user + "-token"}
+        assert post.call_args.kwargs["json"]["secret"] == user + "-token"
+    else:
+        post.assert_not_called()
+        assert follows.get_reply_token("alice", 7) == "alice-token"
+
+
+def test_a_forget_the_service_did_not_confirm_keeps_the_follow(follows_file, service, route_call):
+    _, response = service
+    follows.add_follow("default", 7, "t", "stored-token", True)
+    response.status = 200
+    response.json.return_value = {"ok": False}
+    assert route_call(mobile_routes_system.api_feedback_follows_delete).status == 502
+    assert follows.get_reply_token("default", 7) == "stored-token"
 
 
 def test_remove_user_drops_a_deleted_accounts_follows_and_tokens(follows_file):
@@ -161,3 +178,157 @@ def test_one_user_keeps_at_most_the_newest_follows(follows_file):
     assert 1 not in numbers and cap + 1 in numbers
     follows.add_follow("other", 1, "t", "s", True)
     assert [e["number"] for e in follows.list_follows("other")] == [1]
+
+
+def test_no_route_serves_a_stored_reply_token():
+    from unittest.mock import Mock
+
+    app = Mock()
+    mobile_routes_system.register_routes(app)
+    paths = [call.args[0] for call in app.router.add_get.call_args_list]
+    assert not any("reply-token" in path for path in paths)
+    assert any(call.args[0].endswith("/reply") for call in app.router.add_post.call_args_list)
+
+
+@pytest.fixture
+def service(monkeypatch):
+    import aiohttp
+    from unittest.mock import AsyncMock, MagicMock
+
+    monkeypatch.delenv("COMFYUI_MOBILE_FEEDBACK_ENDPOINT", raising=False)
+    monkeypatch.setattr(mobile_auth, "is_enabled", lambda: False)
+    session = MagicMock()
+    monkeypatch.setattr(aiohttp, "ClientSession", session)
+    post = MagicMock()
+    session.return_value.__aenter__.return_value.post = post
+    response = post.return_value.__aenter__.return_value
+    response.status = 200
+    response.json = AsyncMock(return_value={"ok": True, "url": "https://github.com/a/b/issues/7#issuecomment-1",
+                                           "secret": "stored-token"})
+    monkeypatch.setattr(follows.aiohttp, "ClientTimeout", lambda total: total)
+    return post, response
+
+
+def test_delete_forgets_on_server_before_removal(follows_file, route_call, service):
+    post, response = service
+    follows.add_follow("default", 7, "t", "stored-token", True)
+    response.status = 429
+    response.json.return_value = {"error": "rate_limited", "secret": "stored-token"}
+    result = route_call(mobile_routes_system.api_feedback_follows_delete)
+    assert result.status == 429
+    assert result.data == {"error": "rate_limited"}
+    assert follows.get_reply_token("default", 7) == "stored-token"
+    response.status = 200
+    response.json.return_value = {"ok": True}
+    result = route_call(mobile_routes_system.api_feedback_follows_delete)
+    assert result.status == 200
+    assert result.data == {"follows": []}
+    assert post.call_args.args == ("https://feedback.comfyui-mobile-frontend.com/feedback/forget",)
+    assert post.call_args.kwargs["json"] == {"number": 7, "secret": "stored-token"}
+    assert post.call_args.kwargs["allow_redirects"] is False
+    assert post.call_args.kwargs["timeout"] == 25
+    assert follows.get_reply_token("default", 7) is None
+
+
+def test_reply_uses_only_stored_token_and_configured_endpoint(follows_file, service, route_call, monkeypatch):
+    post, response = service
+    follows.add_follow("default", 7, "t", "stored-token", True)
+    body = {"body": "   long enough   ", "website": "", "secret": "injected",
+            "number": 99, "endpoint": "https://other.example"}
+    result = route_call(mobile_routes_system.api_feedback_follows_reply, body=body)
+    assert result.status == 200
+    assert result.data == {"url": response.json.return_value["url"]}
+    post.assert_called_once_with("https://feedback.comfyui-mobile-frontend.com/feedback/reply",
+                                 json={"number": 7, "secret": "stored-token", "body": "long enough", "website": ""},
+                                 timeout=25, allow_redirects=False)
+    monkeypatch.setenv("COMFYUI_MOBILE_FEEDBACK_ENDPOINT", "https://feedback.example/custom/")
+    result = route_call(mobile_routes_system.api_feedback_follows_reply, body={"body": "x" * 8000})
+    assert result.status == 200
+    assert post.call_args.args == ("https://feedback.example/custom/reply",)
+    assert "website" not in post.call_args.kwargs["json"]
+
+
+@pytest.mark.parametrize("body", [None, 7, "  too short  ", "x" * 8001, "😀" * 4001])
+def test_reply_body_limits(follows_file, route_call, service, body):
+    follows.add_follow("default", 7, "t", "stored-token", True)
+    result = route_call(mobile_routes_system.api_feedback_follows_reply, body={"body": body})
+    assert result.status == 400
+    assert result.data == {"error": "invalid_fields"}
+    service[0].assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["reply", "delete"])
+@pytest.mark.parametrize("status,code", [
+    (400, "invalid_json"), (400, "invalid_fields"), (403, "not_following"), (403, "reply_on_github"),
+    (404, "not_found"), (409, "issue_locked"), (429, "rate_limited"),
+    (502, "github_unavailable"), (502, "github_create_failed"),
+])
+def test_service_errors(follows_file, route_call, service, action, status, code):
+    _, response = service
+    follows.add_follow("default", 7, "t", "stored-token", True)
+    response.status = status
+    response.json.return_value = {"error": code, "details": "stored-token"}
+    handler = getattr(mobile_routes_system, "api_feedback_follows_" + action)
+    result = route_call(handler, body={"body": "a useful reply"})
+    if action == "delete" and code == "not_following":
+        assert result.status == 200
+        assert result.data == {"follows": []}
+        assert follows.get_reply_token("default", 7) is None
+    else:
+        assert result.status == status
+        assert result.data == {"error": code}
+        assert follows.get_reply_token("default", 7) == "stored-token"
+
+
+@pytest.mark.parametrize("action", ["reply", "delete"])
+@pytest.mark.parametrize("failure,status,code", [
+    ("redirect", 502, "invalid_response"), ("timeout", 504, "timeout"),
+    ("network", 502, "network_error"), ("http", 502, "network_error"),
+    ("unknown", 502, "unknown_error"), ("echo", 502, "invalid_response"),
+])
+def test_service_failure_never_discloses_or_drops_token(
+        follows_file, service, route_call, monkeypatch, caplog, capsys, action, failure, status, code):
+    import asyncio
+
+    post, response = service
+    follows.add_follow("default", 7, "t", "stored-token", True)
+    if failure == "redirect":
+        response.status = 307
+    elif failure == "timeout":
+        post.side_effect = asyncio.TimeoutError("stored-token")
+    elif failure == "network":
+        post.side_effect = OSError("stored-token")
+    elif failure == "http":
+        monkeypatch.setenv("COMFYUI_MOBILE_FEEDBACK_ENDPOINT", "http://feedback.example/feedback")
+    elif failure == "unknown":
+        response.status = 502
+        response.json.return_value = {"error": "stored-token"}
+    elif failure == "echo":
+        response.json.return_value = {"url": "https://github.com/stored-token"}
+    handler = getattr(mobile_routes_system, "api_feedback_follows_" + action)
+    result = route_call(handler, body={"body": "a useful reply"})
+    assert result.status == status
+    assert result.data == {"error": code}
+    assert "stored-token" not in caplog.text + str(capsys.readouterr())
+    assert follows.get_reply_token("default", 7) == "stored-token"
+    if failure == "http":
+        post.assert_not_called()
+    else:
+        assert post.call_count == 1
+        assert post.call_args.kwargs["allow_redirects"] is False
+
+
+def test_forget_does_not_remove_a_replacement_follow(follows_file, route_call, service):
+    _, response = service
+    follows.add_follow("default", 7, "t", "stored-token", True)
+
+    async def replace():
+        follows.add_follow("default", 7, "replacement", "new-token", True)
+        return {"ok": True}
+
+    response.json.side_effect = replace
+    result = route_call(mobile_routes_system.api_feedback_follows_delete)
+    assert result.status == 200
+    assert result.data["follows"][0]["title"] == "replacement"
+    assert "token" not in json.dumps(result.data)
+    assert follows.get_reply_token("default", 7) == "new-token"

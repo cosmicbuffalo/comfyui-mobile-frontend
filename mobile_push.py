@@ -214,8 +214,14 @@ async def _handle_completion(prompt_id, entry):
     # now, and the person who queued the job is the one the push targets.
     # Unowned prompts and gate-off servers read the legacy global store,
     # which is the pre-multiuser behavior unchanged.
-    prefs = (_mobile_push_prefs.prefs_for_owner(owner)
-             if _mobile_push_prefs is not None else {})
+    try:
+        prefs = (_mobile_push_prefs.prefs_for_owner(owner)
+                 if _mobile_push_prefs is not None else {})
+    except OSError as exc:
+        # They may have turned this off, so don't guess.
+        print(f"{_LOG_PREFIX} skipping notification: preferences unreadable "
+              f"({type(exc).__name__})", flush=True)
+        return
     is_error = status == "error"
     # Respect the user's notify-on toggles before doing any work.
     if is_error and not prefs.get("notifyOnError", True):

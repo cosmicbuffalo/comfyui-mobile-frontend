@@ -45,6 +45,9 @@ NODE_DISPLAY_NAME_MAPPINGS = {}
 def _bootstrap():
     global mobile_app
 
+    import mobile_private_store
+    mobile_private_store.initialize()
+
     import mobile_account_hooks
     import mobile_bootstrap
     import mobile_latent_shape

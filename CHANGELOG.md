@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.5.5 - 2026-12-27
+
+### Changed
+
+- **Push and feedback data now live in a private folder on your server.**
+  Existing data moves there automatically.
+- **Your server now sends your feedback replies.**
+
 ## 3.5.4 - 2026-12-24
 
 ### Changed

@@ -643,26 +643,39 @@ def _feedback_user_key():
         return None
     return str(_mobile_auth.current_user()["id"])
 
+async def _feedback_list(user_key):
+    follows = await asyncio.to_thread(_mobile_feedback_follows.list_follows, user_key)
+    return web.json_response({"follows": follows})
+
 async def api_feedback_follows_get(request):
     user_key = _feedback_user_key()
     if user_key is None:
         return web.json_response({"error": "Access denied"}, status=403)
     try:
-        return web.json_response({"follows": _mobile_feedback_follows.list_follows(user_key)})
+        return await _feedback_list(user_key)
     except Exception as e:
         return web.json_response({"error": error_text(e)}, status=500)
 
-async def api_feedback_follows_reply_token(request):
-    # Issued by the feedback service for one issue, only ever sent back there
-    # to post an anonymous reply to or unfollow that issue.
+async def api_feedback_follows_reply(request):
     user_key = _feedback_user_key()
     if user_key is None:
         return web.json_response({"error": "Access denied"}, status=403)
     try:
-        reply_token = _mobile_feedback_follows.get_reply_token(user_key, int(request.match_info['number']))
-        if reply_token is None:
+        data = await request.json()
+        body = data.get("body") if isinstance(data, dict) else None
+        if not isinstance(body, str) or not isinstance(data.get("website", ""), str):
+            return web.json_response({"error": "invalid_fields"}, status=400)
+        body = body.strip()
+        # The worker and the textarea count UTF-16 code units.
+        if not 10 <= len(body.encode("utf-16-le", "surrogatepass")) // 2 <= 8000:
+            return web.json_response({"error": "invalid_fields"}, status=400)
+        number = int(request.match_info["number"])
+        token = await asyncio.to_thread(_mobile_feedback_follows.get_reply_token, user_key, number)
+        if not token:
             return web.json_response({"error": "not_found"}, status=404)
-        return web.json_response({"replyToken": reply_token})
+        status, result = await _mobile_feedback_follows.post_to_service(
+            number, token, body=body, website=data.get("website"))
+        return web.json_response(result, status=status)
     except Exception as e:
         return web.json_response({"error": error_text(e)}, status=500)
 
@@ -672,10 +685,10 @@ async def api_feedback_follows_add(request):
         return web.json_response({"error": "Access denied"}, status=403)
     try:
         data = await request.json()
-        if not isinstance(data, dict) or not _mobile_feedback_follows.add_follow(
-                user_key, data.get('number'), data.get('title'), data.get('replyToken'), data.get('canReply')):
+        if not isinstance(data, dict) or not await asyncio.to_thread(
+                _mobile_feedback_follows.add_follow, user_key, data.get('number'), data.get('title'), data.get('replyToken'), data.get('canReply')):
             return web.json_response({"error": "invalid_follow"}, status=400)
-        return web.json_response({"follows": _mobile_feedback_follows.list_follows(user_key)})
+        return await _feedback_list(user_key)
     except Exception as e:
         return web.json_response({"error": error_text(e)}, status=500)
 
@@ -687,9 +700,9 @@ async def api_feedback_follows_seen(request):
         data = await request.json()
         number = int(request.match_info['number'])
         seen_at = data.get('seenAt') if isinstance(data, dict) else None
-        if not _mobile_feedback_follows.mark_seen(user_key, number, seen_at):
+        if not await asyncio.to_thread(_mobile_feedback_follows.mark_seen, user_key, number, seen_at):
             return web.json_response({"error": "not_found"}, status=404)
-        return web.json_response({"follows": _mobile_feedback_follows.list_follows(user_key)})
+        return await _feedback_list(user_key)
     except Exception as e:
         return web.json_response({"error": error_text(e)}, status=500)
 
@@ -698,8 +711,17 @@ async def api_feedback_follows_delete(request):
     if user_key is None:
         return web.json_response({"error": "Access denied"}, status=403)
     try:
-        _mobile_feedback_follows.remove_follow(user_key, int(request.match_info['number']))
-        return web.json_response({"follows": _mobile_feedback_follows.list_follows(user_key)})
+        number = int(request.match_info["number"])
+        token = await asyncio.to_thread(_mobile_feedback_follows.get_reply_token, user_key, number)
+        if not token:
+            # Already removed on another device, or damaged: nothing to revoke.
+            await asyncio.to_thread(_mobile_feedback_follows.remove_follow, user_key, number)
+            return await _feedback_list(user_key)
+        status, result = await _mobile_feedback_follows.post_to_service(number, token)
+        if status != 200 and (status, result.get("error")) != (403, "not_following"):
+            return web.json_response(result, status=status)
+        await asyncio.to_thread(_mobile_feedback_follows.remove_follow, user_key, number, expected_token=token)
+        return await _feedback_list(user_key)
     except Exception as e:
         return web.json_response({"error": error_text(e)}, status=500)
 
@@ -715,7 +737,7 @@ def register_routes(mobile_app):
     mobile_app.router.add_post('/api/queue-metadata/remap', api_queue_metadata_remap)
     mobile_app.router.add_post('/api/restart', api_restart_server)
     mobile_app.router.add_get('/api/feedback/follows', api_feedback_follows_get)
-    mobile_app.router.add_get(r'/api/feedback/follows/{number:\d+}/reply-token', api_feedback_follows_reply_token)
+    mobile_app.router.add_post(r'/api/feedback/follows/{number:\d+}/reply', api_feedback_follows_reply)
     mobile_app.router.add_post('/api/feedback/follows', api_feedback_follows_add)
     mobile_app.router.add_post(r'/api/feedback/follows/{number:\d+}/seen', api_feedback_follows_seen)
     mobile_app.router.add_delete(r'/api/feedback/follows/{number:\d+}', api_feedback_follows_delete)

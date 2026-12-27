@@ -11,32 +11,37 @@ vi.mock('@/components/modals/Dialog', () => ({
 
 afterEach(() => vi.unstubAllGlobals());
 
-it('fetches the issue token only when sending and fetches it again on retry', async () => {
-  const fetchMock = vi.fn(async (url: string) => ({
-    ok: !url.endsWith('/reply'), status: url.endsWith('/reply') ? 503 : 200,
-    json: async () => url.endsWith('/reply-token') ? { replyToken: 'one-issue-token' } : { error: 'unavailable' },
-  }));
+it('sends replies through the server, shows a service error and retries without reading a token', async () => {
+  const onSent = vi.fn();
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce({ ok: false, status: 409, json: async () => ({ error: 'issue_locked' }) })
+    .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ url: 'https://github.com/a/b/issues/7#comment' }) });
   vi.stubGlobal('fetch', fetchMock);
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
   try {
-    await act(async () => root.render(<FeedbackReplyDialog follow={{ number: 7, title: 't', canReply: true, followedAt: 1, seenAt: 1 }} onSent={vi.fn()} onClose={vi.fn()} />));
+    await act(async () => root.render(<FeedbackReplyDialog follow={{ number: 7, title: 't', canReply: true, followedAt: 1, seenAt: 1 }} onSent={onSent} onClose={vi.fn()} />));
     expect(fetchMock).not.toHaveBeenCalled();
     const textarea = container.querySelector('textarea')!;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, 'A useful reply for this issue');
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const send = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Send')!;
-      await act(async () => send.click());
+    const send = () => Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Send')!.click();
+    await act(async () => send());
+    expect(fetchMock.mock.calls[0][0]).toBe('/mobile/api/feedback/follows/7/reply');
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('issue is locked');
+    expect(onSent).not.toHaveBeenCalled();
+    await act(async () => send());
+    expect(onSent).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain('https://github.com/a/b/issues/7#comment');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const [url, init] of fetchMock.mock.calls) {
+      expect(url).toBe('/mobile/api/feedback/follows/7/reply');
+      expect(init.method).toBe('POST');
+      expect(JSON.parse(init.body)).toEqual({ body: 'A useful reply for this issue' });
     }
-    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-      '/mobile/api/feedback/follows/7/reply-token', expect.stringMatching(/\/reply$/),
-      '/mobile/api/feedback/follows/7/reply-token', expect.stringMatching(/\/reply$/),
-    ]);
-    expect(JSON.parse((fetchMock.mock.calls[1] as unknown as [string, RequestInit])[1].body as string)).toMatchObject({ number: 7, secret: 'one-issue-token' });
   } finally {
     await act(async () => root.unmount());
     container.remove();

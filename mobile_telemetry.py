@@ -33,7 +33,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-import folder_paths
+import mobile_private_store
 
 from json_cache_io import atomic_write_json
 from mobile_capabilities import NODE_VERSION
@@ -247,7 +247,7 @@ def status():
 
 
 def _identity_path():
-    return os.path.join(folder_paths.get_user_directory(), "default", "mobile", "telemetry.json")
+    return mobile_private_store.store_path("telemetry.json")
 
 
 def _load_identity_locked():
@@ -256,12 +256,11 @@ def _load_identity_locked():
         return _identity
     path = _identity_path()
     loaded = None
-    if os.path.isfile(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-        except Exception:
-            loaded = None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+    except (FileNotFoundError, ValueError, RecursionError):
+        pass
     if not (isinstance(loaded, dict) and _is_uuid4(loaded.get("install_id"))):
         now = time.time()
         loaded = {"install_id": str(uuid.uuid4()), "installed_at": now, "last_summary_at": now}

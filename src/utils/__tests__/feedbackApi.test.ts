@@ -115,18 +115,20 @@ describe('following', () => {
 
   it('posts replies and surfaces worker errors', async () => {
     const fetchMock = mockFetch({ jsonBody: { url: 'comment-url' } });
-    const reply = { number: 3, replyToken: 's', body: 'a reply long enough' };
-    expect(await submitFeedbackReply(ENDPOINT, reply)).toEqual({ ok: true, url: 'comment-url' });
-    expect(fetchMock.mock.calls[0][0]).toBe(`${ENDPOINT}/reply`);
+    const reply = { body: 'a reply long enough', website: 'trap' };
+    expect(await submitFeedbackReply(3, reply)).toEqual({ ok: true, url: 'comment-url' });
+    expect(fetchMock.mock.calls[0][0]).toBe('/mobile/api/feedback/follows/3/reply');
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual(reply);
 
     mockFetch({ ok: false, status: 409, jsonBody: { error: 'issue_locked' } });
-    expect(await submitFeedbackReply(ENDPOINT, reply)).toEqual({ ok: false, error: 'issue_locked', status: 409 });
+    expect(await submitFeedbackReply(3, reply)).toEqual({ ok: false, error: 'issue_locked', status: 409 });
   });
 
   it('sends only the issue number and secret to forget', async () => {
     const fetchMock = mockFetch({ jsonBody: { ok: true } });
     const stored = { number: 3, replyToken: 's', title: 'private title', canReply: true, followedAt: 1, seenAt: 2 };
     await forgetFeedback(ENDPOINT, stored);
+    expect(fetchMock.mock.calls[0][1].redirect).toBe('error');
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ number: 3, secret: 's' });
   });
 

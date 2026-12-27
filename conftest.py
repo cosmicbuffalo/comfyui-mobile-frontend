@@ -1,5 +1,6 @@
 import importlib
 import sys
+import tempfile
 from types import ModuleType
 from unittest.mock import MagicMock
 
@@ -22,6 +23,12 @@ class _Stub(MagicMock):
 for mod_name in ('server', 'aiohttp', 'aiohttp.web', 'folder_paths', 'requests'):
     if mod_name not in sys.modules:
         sys.modules[mod_name] = _Stub()
+
+# Startup prepares private storage before any per-test fixtures run.
+if isinstance(sys.modules["folder_paths"], _Stub):
+    _user_dir = tempfile.TemporaryDirectory()
+    sys.modules["folder_paths"].get_user_directory = lambda: _user_dir.name
+    importlib.import_module("mobile_common").CACHE_DIR = _user_dir.name
 
 # PIL is a real dependency for the dimension reader, which parses actual image
 # headers, so prefer the installed Pillow and stub only when it is missing.

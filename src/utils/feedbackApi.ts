@@ -35,6 +35,9 @@ export type FeedbackResult = FeedbackSuccess | FeedbackFailure;
 // Production worker URL is the default so every build ships with a working
 // endpoint baked in; no env file required. Forks can override with
 // VITE_FEEDBACK_ENDPOINT at build time. Set to an empty string to disable.
+// Only a fork running its own feedback service also needs to set
+// COMFYUI_MOBILE_FEEDBACK_ENDPOINT on its server, which sends the replies and
+// unfollows (see mobile_feedback_follows.py). Everyone else sets nothing.
 const DEFAULT_FEEDBACK_ENDPOINT = 'https://feedback.comfyui-mobile-frontend.com/feedback';
 
 export const FEEDBACK_ENDPOINT = ((): string => {
@@ -86,6 +89,7 @@ async function requestJson(url: string, init: RequestInit = {}): Promise<JsonRes
 function postJson(url: string, body: unknown): Promise<JsonResult> {
   return requestJson(url, {
     method: 'POST',
+    redirect: 'error',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
@@ -136,11 +140,10 @@ export async function fetchFeedbackStatus(
 export type FeedbackReplyResult = { ok: true; url: string } | FeedbackFailure;
 
 export async function submitFeedbackReply(
-  endpoint: string,
-  reply: { number: number; replyToken: string; body: string; website?: string },
+  number: number,
+  reply: { body: string; website?: string },
 ): Promise<FeedbackReplyResult> {
-  const { replyToken, ...payload } = reply;
-  const result = await postJson(`${endpoint}/reply`, { ...payload, secret: replyToken });
+  const result = await postJson(`/mobile/api/feedback/follows/${number}/reply`, reply);
   if (!result.ok) return result;
   const { url } = result.data;
   if (typeof url !== 'string') {
@@ -149,7 +152,7 @@ export async function submitFeedbackReply(
   return { ok: true, url };
 }
 
-/** Tell the service to drop the follow, so the reply token stops working. */
+/** Revoke a newly issued token if the server could not save the follow. */
 export async function forgetFeedback(
   endpoint: string,
   follow: { number: number; replyToken: string },

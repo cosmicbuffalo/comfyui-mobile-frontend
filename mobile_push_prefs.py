@@ -7,7 +7,7 @@ now stored per account, keyed like the per-viewer file-state stores
 (mobile_viewer_scope.viewer_file_state_path):
 
 - No accounts (auth off), no resolvable viewer, or an admin: the legacy
-  global file, user/default/mobile/push/preferences.json — single-user
+  global file, user/__mobile/push/preferences.json — single-user
   installs keep their existing settings and admins keep the pre-auth back
   catalogue. It doubles as the server's baseline for accounts that never
   personalized.
@@ -18,14 +18,12 @@ wrote preferences behaves exactly as the server always has, and a personal
 write only diverges that one account.
 """
 import json
-
-from json_cache_io import atomic_write_json
 import os
 import threading
 
-import folder_paths
-
 import mobile_auth as _mobile_auth
+import mobile_private_store
+from json_cache_io import atomic_write_json
 from mobile_viewer_scope import is_admin as _is_admin
 
 _LOG_PREFIX = "[\033[34mMobile Push\033[0m]"
@@ -45,17 +43,21 @@ _stores = {}
 
 
 def _push_dir():
-    return os.path.join(folder_paths.get_user_directory(), "default", "mobile", "push")
+    return os.path.join(mobile_private_store.initialize(), "push")
+
+
+def _push_path(name):
+    return mobile_private_store.store_path(name, _push_dir())
 
 
 def _prefs_path():
     """The legacy/global store (also the no-accounts and admin store)."""
-    return os.path.join(_push_dir(), "preferences.json")
+    return _push_path("preferences.json")
 
 
 def _owner_prefs_path(owner):
     """One account's personal store. `owner` is a user id, never a dict."""
-    return os.path.join(_push_dir(), f"preferences.u_{owner}.json")
+    return _push_path(f"preferences.u_{owner}.json")
 
 
 def _viewer_prefs_path(viewer=None):
@@ -73,7 +75,7 @@ def _viewer_prefs_path(viewer=None):
         # Auth is on but the viewer cannot be resolved: a broken gate. Like
         # mobile_common's quarantine store, writes must dead-end somewhere
         # nothing else reads -- never the server-wide legacy file.
-        return os.path.join(_push_dir(), "preferences.__unresolved__.json")
+        return _push_path("preferences.__unresolved__.json")
     if _is_admin(user):
         return _prefs_path()
     return _owner_prefs_path(user["id"])
@@ -86,12 +88,13 @@ def _load_store_locked(path) -> dict:
     event loop."""
     if path not in _stores:
         loaded = {}
-        if os.path.isfile(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-            except Exception as exc:
-                print(f"{_LOG_PREFIX} failed to read preferences, using defaults: {exc}", flush=True)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+        except FileNotFoundError:
+            pass
+        except (ValueError, RecursionError) as exc:
+            print(f"{_LOG_PREFIX} failed to read preferences, using defaults: {exc}", flush=True)
         _stores[path] = loaded if isinstance(loaded, dict) else {}
     return _stores[path]
 

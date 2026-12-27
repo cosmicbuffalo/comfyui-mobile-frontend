@@ -102,7 +102,10 @@ MOBILE_ROUTES = [
     ("POST", "/api/node-packs", ("/api/node-packs", {"types": ["KSampler", "SaveImage"]}, dict)),
     ("POST", "/api/self-validated-inputs", ("/api/self-validated-inputs", {"types": ["LoadImage", "KSampler"]}, dict)),
     ("GET", "/api/feedback/follows", ("/api/feedback/follows", None, dict)),
-    ("POST", "/api/feedback/follows", "registers with the feedback relay; a network call"),
+    ("POST", "/api/feedback/follows", "stores a feedback follow"),
+    ("POST", r"/api/feedback/follows/{number:\d+}/reply", "posts a public reply"),
+    ("POST", r"/api/feedback/follows/{number:\d+}/seen", "needs a followed issue"),
+    ("DELETE", r"/api/feedback/follows/{number:\d+}", "forgets a followed issue"),
     ("GET", "/api/push/config", ("/api/push/config", None, dict)),
     ("GET", "/api/push/preferences", ("/api/push/preferences", None, dict)),
     ("POST", "/api/push/preferences", ("/api/push/preferences", {}, dict)),
@@ -127,7 +130,7 @@ MOBILE_ROUTES = [
 def registered_mobile_routes(repo=REPO):
     """(METHOD, path) for every route the backend adds to the /mobile sub-app."""
     found = set()
-    pattern = re.compile(r"router\.add_(get|post|delete|put|patch)\(\s*['\"]([^'\"]+)['\"]")
+    pattern = re.compile(r"router\.add_(get|post|delete|put|patch)\(\s*r?['\"]([^'\"]+)['\"]")
     for name in os.listdir(repo):
         if name.endswith(".py") and (name.startswith("mobile_") or name == "__init__.py"):
             with open(os.path.join(repo, name), encoding="utf-8") as handle:

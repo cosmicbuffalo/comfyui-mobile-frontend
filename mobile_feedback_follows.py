@@ -3,24 +3,31 @@
 The feedback service issues a reply token for one issue, good only for posting
 an anonymous reply to or unfollowing that issue, and only ever sent back to that
 service. The browser stores it here per user so every device on the server sees
-the activity banner. This module never contacts the feedback service; the browser
-does, fetching the token only when replying or stopping following.
+the activity banner. The server uses it to reply or stop following.
 
-Stored in user/default/mobile/feedback_follows.json as
+Stored in user/__mobile/feedback_follows.json as
 {user_key: [{number, title, reply_token, canReply, followedAt, seenAt}, ...]}.
 canReply is false when the submitter's GitHub handle was mentioned on the
 issue, so they answer there instead of through the app.
 """
+import asyncio
 import json
 import os
 import threading
+from urllib.parse import urlsplit
 
-import folder_paths
+import aiohttp
 
+import mobile_private_store
 from json_cache_io import atomic_write_json, now_ms
 
 _LOG_PREFIX = "[\033[34mMobile\033[0m]"
 
+_FEEDBACK_ENDPOINT = "https://feedback.comfyui-mobile-frontend.com/feedback"
+_SERVICE_ERRORS = {
+    "invalid_json", "invalid_fields", "not_found", "not_following", "reply_on_github",
+    "issue_locked", "rate_limited", "github_unavailable", "github_create_failed",
+}
 _MAX_TITLE_LEN = 200
 _MAX_REPLY_TOKEN_LEN = 100
 #: Follows kept per user; following one more forgets the oldest, so the file
@@ -32,21 +39,21 @@ _follows = None
 
 
 def _follows_path():
-    return os.path.join(folder_paths.get_user_directory(), "default", "mobile", "feedback_follows.json")
+    return mobile_private_store.store_path("feedback_follows.json")
 
 
 def _load_locked() -> dict:
     """Caller MUST already hold _lock."""
     global _follows
     if _follows is None:
-        path = _follows_path()
         loaded = {}
-        if os.path.isfile(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-            except Exception as exc:
-                print(f"{_LOG_PREFIX} failed to read feedback follows, starting empty: {exc}", flush=True)
+        try:
+            with open(_follows_path(), "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+        except FileNotFoundError:
+            pass
+        except (ValueError, RecursionError) as exc:
+            print(f"{_LOG_PREFIX} failed to read feedback follows, starting empty: {type(exc).__name__}", flush=True)
         _follows = loaded if isinstance(loaded, dict) else {}
         for entries in _follows.values():
             for entry in entries:
@@ -116,13 +123,15 @@ def mark_seen(user_key: str, number, seen_at) -> bool:
         return False
 
 
-def remove_follow(user_key: str, number) -> bool:
+def remove_follow(user_key: str, number, *, expected_token=None) -> bool:
     if not _valid_number(number):
         return False
     with _lock:
         follows = dict(_load_locked())
         entries = follows.get(user_key, [])
-        kept = [e for e in entries if e.get("number") != number]
+        # A new follow may have replaced this one while /forget was in flight.
+        kept = [e for e in entries if e.get("number") != number
+                or (expected_token is not None and e.get("reply_token") != expected_token)]
         if len(kept) == len(entries):
             return False
         if kept:
@@ -150,3 +159,47 @@ def remove_user(user_id) -> bool:
         follows.pop(key)
         _save_locked(follows)
         return True
+
+
+async def post_to_service(number, token, *, body=None, website=None):
+    """Return only the comment URL or a known error. Never relay raw service data."""
+    endpoint = os.environ.get("COMFYUI_MOBILE_FEEDBACK_ENDPOINT", _FEEDBACK_ENDPOINT).rstrip("/")
+    payload = {"number": number, "secret": token}
+    action = "forget" if body is None else "reply"
+    if body is not None:
+        payload["body"] = body
+        if website is not None:
+            payload["website"] = website
+    try:
+        parsed = urlsplit(endpoint)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                or parsed.query or parsed.fragment):
+            return 502, {"error": "network_error"}
+        # Shorter than the browser's own 30 seconds, so it hears the outcome.
+        async with aiohttp.ClientSession() as session:
+            async with session.post(f"{endpoint}/{action}", json=payload,
+                                    allow_redirects=False,
+                                    timeout=aiohttp.ClientTimeout(total=25)) as response:
+                status = response.status
+                if 300 <= status < 400:
+                    return 502, {"error": "invalid_response"}
+                data = await response.json()
+    except asyncio.TimeoutError:
+        return 504, {"error": "timeout"}
+    except Exception:
+        return 502, {"error": "network_error"}
+
+    if not isinstance(data, dict):
+        return 502, {"error": "invalid_response"}
+    if 400 <= status < 600:
+        error = data.get("error")
+        if isinstance(error, str) and error in _SERVICE_ERRORS:
+            return status, {"error": error}
+        return status, {"error": "unknown_error"}
+    if status == 200:
+        if action == "forget" and data.get("ok") is True:
+            return 200, {}
+        url = data.get("url")
+        if action == "reply" and isinstance(url, str) and url.startswith("https://") and token not in url:
+            return 200, {"url": url}
+    return 502, {"error": "invalid_response"}
