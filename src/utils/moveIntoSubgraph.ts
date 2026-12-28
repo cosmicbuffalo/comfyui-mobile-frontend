@@ -1,3 +1,4 @@
+import { createLinkIdAllocator } from '@/utils/idAllocation';
 import type {
   Workflow,
   WorkflowGroup,
@@ -16,7 +17,6 @@ import {
   getLinkTargetSlot,
   getLinkType,
   makeScopeLink,
-  maxLinkIdAcrossScopes,
   maxNodeIdAcrossScopes,
 } from '@/utils/canonicalWorkflowOps';
 import { newBoundarySlotId, uniqueBoundaryName } from '@/utils/subgraphBoundaryNames';
@@ -97,7 +97,7 @@ export function moveNodesIntoSubgraph(
   for (const node of moving) innerIdByOuter.set(node.id, nextInnerNodeId++);
 
   const innerLinks: WorkflowSubgraphLink[] = (target.links ?? []).map((link) => ({ ...link }));
-  let nextInnerLinkId = maxLinkIdAcrossScopes(workflow) + 1;
+  const linkIds = createLinkIdAllocator(workflow);
 
   /** Inner endpoints a boundary input slot feeds. */
   const inputTargets = new Map<number, Array<{ nodeId: number; slot: number; type: string }>>();
@@ -132,7 +132,7 @@ export function moveNodesIntoSubgraph(
       // Travels in unchanged, on the definition's own id space.
       consumedParentLinks.add(getLinkId(link));
       addedInner.push({
-        id: nextInnerLinkId++,
+        id: linkIds.mint(),
         origin_id: innerIdByOuter.get(originId)!,
         origin_slot: getLinkOriginSlot(link),
         target_id: innerIdByOuter.get(targetId)!,
@@ -150,7 +150,7 @@ export function moveNodesIntoSubgraph(
       droppedInputSlots.add(slotIndex);
       for (const inner of inputTargets.get(slotIndex) ?? []) {
         addedInner.push({
-          id: nextInnerLinkId++,
+          id: linkIds.mint(),
           origin_id: innerIdByOuter.get(originId)!,
           origin_slot: getLinkOriginSlot(link),
           target_id: inner.nodeId,
@@ -168,7 +168,7 @@ export function moveNodesIntoSubgraph(
       const source = outputSources.get(slotIndex);
       if (source) {
         addedInner.push({
-          id: nextInnerLinkId++,
+          id: linkIds.mint(),
           origin_id: source.nodeId,
           origin_slot: source.slot,
           target_id: innerIdByOuter.get(targetId)!,
@@ -244,7 +244,7 @@ export function moveNodesIntoSubgraph(
         );
       }
       addedInner.push({
-        id: nextInnerLinkId++,
+        id: linkIds.mint(),
         origin_id: SUBGRAPH_INPUT_NODE_ID,
         origin_slot: slotIndex,
         target_id: innerIdByOuter.get(targetId)!,
@@ -271,7 +271,7 @@ export function moveNodesIntoSubgraph(
         linkIds: [],
       });
       addedInner.push({
-        id: nextInnerLinkId++,
+        id: linkIds.mint(),
         origin_id: innerIdByOuter.get(originId)!,
         origin_slot: getLinkOriginSlot(link),
         target_id: SUBGRAPH_OUTPUT_NODE_ID,
@@ -377,7 +377,7 @@ export function moveNodesIntoSubgraph(
   // parent links first and then normalizing used to double-remap shared
   // instances, while a remove+add at the same index made the edited instance's
   // new input look like a link to the removed old slot and dropped it.
-  next = normalizeSubgraphPlaceholders({ ...next, last_link_id: nextInnerLinkId - 1 });
+  next = normalizeSubgraphPlaceholders({ ...next, last_link_id: linkIds.last });
 
   // Instance widgets_values are NOT touched here: a placeholder carrying a
   // proxyWidgets list does not index its values by boundary-widget position,

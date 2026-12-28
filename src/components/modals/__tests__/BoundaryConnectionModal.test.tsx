@@ -142,4 +142,19 @@ describe('BoundaryConnectionModal', () => {
     expect(onClose).not.toHaveBeenCalled();
     expect(handled).toBe(false);
   });
+
+  it('does not offer an Autogrow group controller to a wildcard boundary input', async () => {
+    const workflow = makeWorkflow();
+    const definition = workflow.definitions!.subgraphs![0]!;
+    definition.inputs![0]!.type = '*';
+    definition.nodes[0]!.inputs.push({ name: 'images', type: 'COMFY_AUTOGROW_V3', link: null });
+    mocks.state.workflow = workflow;
+
+    await act(async () => {
+      root.render(<BoundaryConnectionModal isOpen onClose={onClose} direction="input" slotIndex={0} slotName="text" slotType="*" />);
+    });
+
+    expect(document.body.textContent).toContain('Encoder');
+    expect(document.body.textContent).not.toContain('images');
+  });
 });

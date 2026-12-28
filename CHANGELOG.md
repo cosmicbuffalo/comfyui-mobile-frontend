@@ -1,5 +1,72 @@
 # Changelog
 
+## 3.5.6 - 2026-12-27
+
+### Changed
+
+- **A value held by a subgraph node is sent exactly as written**, as stock
+  ComfyUI does. Choices such as `{a|b}`, comments and filename tokens in it are
+  no longer expanded before the run; those in the node inside still are.
+
+### Fixed
+
+- **Save GLB, Preview 3D and Load 3D send every value stock ComfyUI sends**,
+  including the ones it adds beside the node's inputs.
+- **3D nodes send their viewport's camera and model when a run is queued**, and
+  Load 3D also sends its rendered image, mask and normal map, as stock ComfyUI
+  does. Load 3D needs WebGL in the browser for this.
+- **Load 3D (Advanced) also sends its lights**, as ComfyUI frontend 1.62 does.
+- **3D nodes keep the model from the last run** for the next one, and picking
+  another model resets the saved model settings, as in stock ComfyUI.
+- **Nodes inside a bypassed or muted subgraph that sits in another subgraph are
+  sent**, as in stock ComfyUI. The bypassed subgraph still passes its inputs
+  through.
+- **Node IDs shared by two subgraphs are renumbered the way stock ComfyUI
+  renumbers them**, so progress and results name the same nodes in both.
+- A primitive connected to a node that isn't installed no longer adds an input
+  to that node.
+- A core node saved without the setting after its seed is read by position, as
+  in stock ComfyUI, and so is a subgraph node saved with fewer values than it
+  has inputs.
+- A custom widget registered by an extension keeps its saved value even when
+  an installed node also outputs that type. Later values stay in their slots.
+- Cached node definitions wait for the saved float precision before rounding
+  values on startup.
+- New connections reserve the IDs of unfinished links in every subgraph and
+  at the root. At the safe integer limit, link and reroute IDs wrap to a free
+  number so pasting or forking a subgraph can finish.
+- **A workflow loads each widget value by the widget's name** when the file
+  records names, as current stock ComfyUI does, so inputs that moved or were
+  added since it was saved keep their values. If you turned "Restore widget
+  values by name" off in ComfyUI's settings, that is followed. Saving writes the
+  names back wherever mobile can tell which widget each value belongs to.
+- **Numbers and toggles saved as text are read as numbers and toggles**, by
+  stock ComfyUI's rules.
+- **A dynamic input group promoted to a subgraph node** keeps its inputs,
+  connections and values when loaded, saved and queued, and its values can be
+  edited on the subgraph node. Its option menu cannot be changed there yet.
+- **Subgraph links follow stock ComfyUI.** An output wired straight to an input
+  passes the connection or value on, an input with two saved links uses the one
+  stock keeps, and links that can never resolve are removed on load.
+- **A subgraph output link saved with a wrong slot number is corrected on load**
+  when one output lists it. Current stock ComfyUI removes such a link; a copy
+  saved on mobile keeps its connection there.
+- **Subgraph inputs without a widget are listed before those with one**, as in
+  stock ComfyUI. Connections and values follow.
+- An input of a subgraph that feeds several places sends its value to all of
+  them, even when the subgraph node holds no value of its own.
+- Autogrow inputs behave as in stock ComfyUI: the group has its own socket, a
+  loaded node gets its missing sockets back, and disconnecting one moves the
+  later connections forward.
+- A seed's "control after generate" inside a dynamic option keeps its setting
+  when a workflow is loaded.
+- Removing a promoted input that was switched to a socket no longer blanks
+  another value on the subgraph node.
+- Stepping a decimal value after a run no longer leaves a long tail, such as
+  0.7999999999999999 for 0.8.
+- Variations are queued for every row that offers them; some rows queued the
+  same value each time.
+
 ## 3.5.5 - 2026-12-27
 
 ### Changed
@@ -935,7 +1002,6 @@ Also new: `npm run smoke:workflow-video`, a targeted real-server check that gene
 - **Over-max seeds rejected at validation:** randomized/queued seeds are now clamped to each node's declared seed maximum (with a universal 2^32-1 ceiling), so nodes that cap the seed below 2^64 (e.g. Qwen-VL) no longer get silently dropped from the run
 - **405 on Custom Nodes Manager install:** the queue reset/start calls now try `POST` and fall back to `GET`, so install/update works across ComfyUI-Manager versions that register those endpoints with either method
 - **Prompt-preview overflow:** long unbroken values (file paths, seeds, hex tokens) in the prompt-preview diff now wrap instead of overflowing the container
-
 
 ## 3.0.0 - 2026-06-11
 

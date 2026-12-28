@@ -672,6 +672,10 @@ export function ConnectionModal(props: ConnectionModalProps) {
     if (mode !== 'input') return;
     if (!currentNodeHierarchicalKey) return;
     runUndoTransaction(() => {
+      // Disconnecting can reorder the boundary, so the chosen slot is followed by id.
+      const boundaryInputs = () => useWorkflowStore.getState().workflow?.definitions?.subgraphs
+        ?.find((subgraph) => subgraph.id === currentSubgraphId)?.inputs ?? [];
+      const selectedId = selectedInputBoundarySlot == null ? undefined : boundaryInputs()[selectedInputBoundarySlot]?.id;
       if (
         initialInputBoundarySlot != null
         && initialInputBoundarySlot !== selectedInputBoundarySlot
@@ -686,8 +690,10 @@ export function ConnectionModal(props: ConnectionModalProps) {
         selectedInputBoundarySlot != null
         && selectedInputBoundarySlot !== initialInputBoundarySlot
       ) {
-        connectBoundaryInput(selectedInputBoundarySlot, [
-          ...getBoundaryInputTargets(selectedInputBoundarySlot, true),
+        const moved = selectedId == null ? -1 : boundaryInputs().findIndex((input) => input.id === selectedId);
+        const slot = moved < 0 ? selectedInputBoundarySlot : moved;
+        connectBoundaryInput(slot, [
+          ...getBoundaryInputTargets(slot, true),
           { nodeKey: currentNodeHierarchicalKey, inputSlot: props.inputIndex },
         ]);
         return;

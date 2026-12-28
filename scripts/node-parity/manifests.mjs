@@ -374,7 +374,7 @@ export const MANIFESTS = [
       {
         id: 'link-id-allocation',
         why: 'New link ids (outside the agent-document mode checked next) still come from advancing state.lastLinkId, one counter for the whole file (a subgraph has none of its own), but since 1.57.0 the mint skips any id already live anywhere under the root — its links and floating links and every subgraph\'s — so a definition numbered past a stale root counter no longer gets an id reissued over it. Older stock has no such check and hands out lastLinkId + 1 blind, which is why reconcileIdAllocators still raises the counter past every interior link: the files we write are opened by whatever frontend the user\'s ComfyUI pins, and on 1.57.0+ a correct counter simply means the skip never fires. If upstream ever drops the reservation check, the hazard is back on current stock too; if it stops advancing lastLinkId, the counter we write stops mattering.',
-        ours: 'src/utils/subgraphDefinitionShape.ts',
+        ours: 'src/utils/idAllocation.ts',
         file: 'src/lib/litegraph/src/idAllocation.ts',
         contains: [
           /export function mintLinkId\(\s*state: LGraphState,\s*reservedIds: ReservedIds,\s*mode: NodeIdMintMode = 'sequential',?\s*\): LinkId \{\s*if \(mode === 'crdt-disjoint'\) return toLinkId\(mintCrdtDisjointId\(reservedIds\)\)\s*const lastLinkId = Number\(state\.lastLinkId\)\s*const id = mintSequentialId\(lastLinkId, reservedIds\)\s*state\.lastLinkId = toLinkId\(id\)/,
@@ -384,9 +384,21 @@ export const MANIFESTS = [
         ],
       },
       {
+        id: 'link-id-reservations-and-wrap',
+        why: 'An unfinished link reserves its ID too. At the safe integer limit stock searches from one again.',
+        ours: 'src/utils/idAllocation.ts',
+        file: 'src/lib/litegraph/src/idAllocation.ts',
+        since: '1.63.0',
+        contains: [
+          /owner\.links\.has\(linkId\)\s*\|\|\s*owner\.floatingLinks\.has\(linkId\)/,
+          /Number\.isSafeInteger\(startAt\) && startAt > 0 \? startAt : 1/,
+          /candidate === Number\.MAX_SAFE_INTEGER \? 1 : candidate \+ 1/,
+        ],
+      },
+      {
         id: 'link-id-disjoint-mode-agent-only',
         why: 'Since 1.63.0 a graph bound to the in-app agent\'s shared document mints link ids from a random range above 2^41 and leaves lastLinkId behind. Mobile has no such document, so it mints sequentially, and it loads those files by raising the counter past the large ids, as an unbound stock graph does. If another kind of graph ever takes the disjoint range, revisit that.',
-        ours: 'src/utils/canonicalWorkflowOps.ts',
+        ours: 'src/utils/idAllocation.ts',
         file: 'src/lib/litegraph/src/docBoundGraphs.ts',
         since: '1.63.0',
         contains: [/return isRootGraphDocBound\(graph\.rootGraph\.id\)\s*\?\s*'crdt-disjoint'\s*:\s*'sequential'/],
@@ -394,7 +406,7 @@ export const MANIFESTS = [
       {
         id: 'link-id-reservations-root-wide',
         why: 'The other half of the check above: drawing a connection reserves against the ROOT graph, which is what makes a subgraph\'s interior ids visible to a mint made inside another subgraph. A reservation scoped to the graph being edited would bring the reissue back for ids that live in a sibling definition. Mobile mints above every id in the file for the same reason.',
-        ours: 'src/utils/canonicalWorkflowOps.ts',
+        ours: 'src/utils/idAllocation.ts',
         // connectSlots moved out of LGraphNode into connectivitySystem in 1.61.
         file: 'src/lib/litegraph/src/connectivitySystem.ts',
         // The reservation is taken into a local first since 1.61.11 (a caller may now ask for an id).

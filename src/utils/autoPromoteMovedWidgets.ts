@@ -1,3 +1,4 @@
+import { createLinkIdAllocator } from '@/utils/idAllocation';
 import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
 import { SUBGRAPH_INPUT_NODE_ID } from '@/utils/canonicalWorkflowOps';
 import { newBoundarySlotId, uniqueBoundaryName } from '@/utils/subgraphBoundaryNames';
@@ -77,16 +78,6 @@ function isWorthPromoting(
   return false;
 }
 
-/** Every link id in the file — interior ids share the root's allocator. */
-function nextLinkId(workflow: Workflow): number {
-  let max = workflow.last_link_id ?? 0;
-  for (const link of workflow.links ?? []) max = Math.max(max, link[0]);
-  for (const definition of workflow.definitions?.subgraphs ?? []) {
-    for (const link of definition.links ?? []) max = Math.max(max, link.id);
-  }
-  return max + 1;
-}
-
 export function autoPromoteMovedWidgets(
   workflow: Workflow,
   subgraphId: string,
@@ -102,7 +93,7 @@ export function autoPromoteMovedWidgets(
   const next = structuredClone(workflow) as Workflow;
   const definition = next.definitions!.subgraphs!.find((sg) => sg.id === subgraphId)!;
   const moved = new Set(movedInnerNodeIds);
-  let linkId = nextLinkId(next);
+  const linkIds = createLinkIdAllocator(next);
   const promoted: string[] = [];
 
   for (const node of definition.nodes ?? []) {
@@ -125,6 +116,7 @@ export function autoPromoteMovedWidgets(
         inputSlot >= 0 ? (node.inputs[inputSlot].type ?? widget.type) : widget.type,
       );
 
+      const linkId = linkIds.mint();
       const materialized = {
         ...(inputSlot >= 0 ? node.inputs[inputSlot] : {}),
         name: inputName,
@@ -160,7 +152,6 @@ export function autoPromoteMovedWidgets(
         },
       ];
       promoted.push(boundaryName);
-      linkId += 1;
     }
   }
 
@@ -172,6 +163,6 @@ export function autoPromoteMovedWidgets(
   // out here as well would mean guessing which order the instance's existing
   // entries are in — and this move may have dropped a slot too, so that guess is
   // wrong by one. One place owns that ordering; this is not it.
-  next.last_link_id = Math.max(next.last_link_id ?? 0, linkId - 1);
+  next.last_link_id = linkIds.last;
   return { workflow: next, promoted };
 }

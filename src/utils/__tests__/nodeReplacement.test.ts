@@ -96,8 +96,9 @@ describe('replaceNodesOfType', () => {
     } as unknown as Workflow;
     const result = replaceNodesOfType(workflow, 'ImageBatch', replacement, stockTypes);
     expect(result.failed).toBe(0);
-    expect(result.workflow.links).toEqual(workflow.links);
-    expect(result.workflow.nodes[1].inputs.slice(0, 2)).toMatchObject([
+    // The group controller takes the first slot.
+    expect(result.workflow.links).toEqual([[1, 1, 0, 2, 1, 'IMAGE'], [2, 1, 0, 2, 2, 'IMAGE'], [3, 2, 0, 3, 0, 'IMAGE']]);
+    expect(result.workflow.nodes[1].inputs.slice(1, 3)).toMatchObject([
       { name: 'images.image0', link: 1 }, { name: 'images.image1', link: 2 },
     ]);
   });

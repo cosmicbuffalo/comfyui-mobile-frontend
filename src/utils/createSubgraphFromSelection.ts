@@ -1,3 +1,4 @@
+import { createLinkIdAllocator } from '@/utils/idAllocation';
 import type {
   Workflow,
   WorkflowGroup,
@@ -17,7 +18,6 @@ import {
   getLinkType,
   MOBILE_INSTANCE_NUMBER_PROPERTY,
   makeScopeLink,
-  maxLinkIdAcrossScopes,
   maxNodeIdAcrossScopes,
   withMobileDefMeta,
 } from '@/utils/canonicalWorkflowOps';
@@ -146,9 +146,9 @@ export function createSubgraphFromSelection(
   const newSubgraphId = generateUniqueSubgraphId(defs);
   const placeholderNodeId = maxNodeIdAcrossScopes(workflow) + 1;
 
-  let nextInnerLinkId = maxLinkIdAcrossScopes(workflow);
+  const allocator = createLinkIdAllocator(workflow);
   const innerLinks: WorkflowSubgraphLink[] = internal.map((link) => ({
-    id: (nextInnerLinkId += 1),
+    id: allocator.mint(),
     origin_id: getLinkOriginId(link),
     origin_slot: getLinkOriginSlot(link),
     target_id: getLinkTargetId(link),
@@ -168,7 +168,7 @@ export function createSubgraphFromSelection(
     );
     const linkIds: number[] = [];
     for (const entry of entries) {
-      const id = (nextInnerLinkId += 1);
+      const id = allocator.mint();
       linkIds.push(id);
       innerLinks.push({
         id,
@@ -197,7 +197,7 @@ export function createSubgraphFromSelection(
       takenOutputNames,
       inner?.outputs?.[first.innerSlot]?.name || first.type.toLowerCase() || 'output',
     );
-    const id = (nextInnerLinkId += 1);
+    const id = allocator.mint();
     innerLinks.push({
       id,
       origin_id: first.innerNodeId,
@@ -346,7 +346,7 @@ export function createSubgraphFromSelection(
     // slots on the definition and marks them, the same pass a loaded workflow
     // goes through — without it every widget-backed input renders as a blank,
     // editable field instead of the connection that feeds it.
-    workflow: normalizeSubgraphPlaceholders({ ...nextWorkflow, last_link_id: nextInnerLinkId }),
+    workflow: normalizeSubgraphPlaceholders({ ...nextWorkflow, last_link_id: allocator.last }),
     subgraphId: newSubgraphId,
     placeholderNodeId,
     inputCount: boundaryInputs.length,

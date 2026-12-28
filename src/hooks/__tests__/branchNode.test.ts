@@ -30,12 +30,12 @@ function fixture(subgraph: boolean, desktop = false): Workflow {
   const nodes = [image, node(2, 'Mask'), branch, node(4, 'Image'), node(5, 'Text'), node(6, 'ImageSink')];
   const links: Workflow['links'] = [];
   if (desktop) {
-    branch.inputs[0] = { name: 'autogrow.branch0', label: 'Photo', link: 1, type: '*' };
-    branch.inputs[1] = { name: 'autogrow.branch1', link: null, type: 'IMAGE' };
+    branch.inputs[1] = { name: 'autogrow.branch0', label: 'Photo', link: 1, type: '*' };
+    branch.inputs[2] = { name: 'autogrow.branch1', link: null, type: 'IMAGE' };
     branch.outputs[0].type = 'IMAGE';
     branch.widgets_values = ['Photo', ['Photo']];
     image.outputs[0].links = [1];
-    links.push([1, 1, 0, 3, 0, 'IMAGE']);
+    links.push([1, 1, 0, 3, 1, 'IMAGE']);
   }
   const workflow: Workflow = { nodes, links, groups: [], config: {}, version: 1, last_node_id: 6, last_link_id: links.length };
   if (!subgraph) return workflow;
@@ -53,7 +53,9 @@ for (const subgraph of [false, true]) {
     const prompt = () => buildPromptFromWorkflow(current(), types) as Record<string, { inputs: Record<string, unknown> }>;
     const queued = () => prompt()[subgraph ? '10:3' : '3'].inputs;
     const choices = () => getInputWidgetDefinitions(types, branch())[0].options;
-    const connect = (source: number, slot: number) => state().connectNodes(key(source), 0, key(3), slot, 'IMAGE');
+    // Slot 0 is the group controller; members follow it.
+    const slot = (member: number) => member + 1;
+    const connect = (source: number, member: number) => state().connectNodes(key(source), 0, key(3), slot(member), 'IMAGE');
     const start = (desktop = false) => useWorkflowStore.setState({ workflow: fixture(subgraph, desktop), nodeTypes: types,
       scopeStack: subgraph ? [{ type: 'root' }, { type: 'subgraph', id: SG, placeholderNodeId: 10 }] : [{ type: 'root' }],
       itemKeyByPointer: {}, pointerByHierarchicalKey: {} });
@@ -63,7 +65,7 @@ for (const subgraph of [false, true]) {
       const added = state().addNode('BranchNode', subgraph ? { inSubgraphId: SG } : undefined)!;
       const fresh = nodes().find(node => node.id === added)!;
       expect(fresh.widgets_values).toEqual(['', []]);
-      expect(fresh.inputs[0].type).toBe('*');
+      expect(fresh.inputs[slot(0)].type).toBe('*');
       expect(fresh.outputs[0].type).toBe('*');
       expect(getWidgetDefinitions(types, fresh)).toEqual([]);
       expect(getInputWidgetDefinitions(types, fresh)[0]).toMatchObject({ name: 'branch', type: 'COMBO', options: { options: [] } });
@@ -86,11 +88,11 @@ for (const subgraph of [false, true]) {
       connect(4, 1);
       state().setWidgetLabel(key(3), 'autogrow.branch1', 'Second');
       state().updateNodeWidget(key(3), 0, 'Second', 'branch');
-      state().disconnectInput(key(3), 0);
+      state().disconnectInput(key(3), slot(0));
       expect(branch().inputs.filter(input => input.name.startsWith('autogrow.'))).toHaveLength(2);
       expect(branch().widgets_values).toEqual(['Second', ['Photo']]);
       expect(queued()).toMatchObject({ branch: 'Second', branch_names: { __value__: ['Photo'] }, 'autogrow.branch0': [subgraph ? '10:4' : '4', 0] });
-      state().disconnectInput(key(3), 0);
+      state().disconnectInput(key(3), slot(0));
       expect(branch().outputs[0].type).toBe('*');
       expect(branch().widgets_values).toEqual(['Second', []]);
     });
@@ -108,7 +110,7 @@ for (const subgraph of [false, true]) {
 
     it('preserves stale imported snapshots at save, derives at queue, and updates on edit', () => {
       start(true);
-      branch().inputs[0].label = 'Renamed';
+      branch().inputs[slot(0)].label = 'Renamed';
       expect(queued()).toMatchObject({ branch: 'Photo', branch_names: { __value__: ['Renamed'] } });
       const saved = getWorkflowForPersistence(current())!;
       const savedBranch = (subgraph ? saved.definitions!.subgraphs![0].nodes : saved.nodes).find(node => node.id === 3)!;
@@ -123,12 +125,12 @@ for (const subgraph of [false, true]) {
       expect(branch().outputs[0].type).toBe('IMAGE');
       expect(branch().inputs.filter(input => input.name.startsWith('autogrow.')).map(input => input.type)).toEqual(['IMAGE', 'IMAGE', 'IMAGE']);
       const scope = { ...current(), nodes: nodes(), links: [] };
-      expect(findCompatibleSourceNodes(scope, 3, 2).map(match => match.node.id)).toEqual([1, 4]);
-      state().disconnectInput(key(3), 1);
-      state().disconnectInput(key(3), 0);
+      expect(findCompatibleSourceNodes(scope, 3, slot(2)).map(match => match.node.id)).toEqual([1, 4]);
+      state().disconnectInput(key(3), slot(1));
+      state().disconnectInput(key(3), slot(0));
       connect(2, 0);
       expect(branch().outputs[0].type).toBe('MASK');
-      expect(branch().inputs[1].type).toBe('MASK');
+      expect(branch().inputs[slot(1)].type).toBe('MASK');
     });
 
     it('removes a connected autogrow row with the same compaction as disconnect', () => {
@@ -143,7 +145,7 @@ for (const subgraph of [false, true]) {
 
     it('keeps a linked selector while deriving branch names', () => {
       start(true);
-      state().connectNodes(key(5), 0, key(3), 2, 'STRING');
+      state().connectNodes(key(5), 0, key(3), slot(2), 'STRING');
       state().setWidgetLabel(key(3), 'autogrow.branch0', 'Renamed');
       expect(queued()).toMatchObject({ branch: [subgraph ? '10:5' : '5', 0], branch_names: { __value__: ['Renamed'] } });
     });
@@ -152,7 +154,7 @@ for (const subgraph of [false, true]) {
       const added = state().addNode('BranchNode', subgraph ? { inSubgraphId: SG } : undefined)!;
       const fresh = () => nodes().find(node => node.id === added)!;
       state().connectNodes(fresh().itemKey!, 0, key(6), 0, '*');
-      state().connectNodes(key(2), 0, fresh().itemKey!, 0, 'MASK');
+      state().connectNodes(key(2), 0, fresh().itemKey!, slot(0), 'MASK');
       expect(fresh().outputs[0].type).toBe('MASK');
       expect(nodes().find(node => node.id === 6)!.inputs[0].link).toBeNull();
       expect(fresh().outputs[0].links ?? []).toEqual([]);
@@ -160,10 +162,10 @@ for (const subgraph of [false, true]) {
 
     it('compacts a Branch when an upstream MatchType change disconnects its first input', () => {
       start(true);
-      state().disconnectInput(key(3), 0);
+      state().disconnectInput(key(3), slot(0));
       const added = state().addNode('ComfySwitchNode', subgraph ? { inSubgraphId: SG } : undefined)!;
       const upstream = () => nodes().find(node => node.id === added)!;
-      state().connectNodes(upstream().itemKey!, 0, key(3), 0, '*');
+      state().connectNodes(upstream().itemKey!, 0, key(3), slot(0), '*');
       connect(4, 1);
       state().setWidgetLabel(key(3), 'autogrow.branch1', 'Second');
       state().connectNodes(key(2), 0, upstream().itemKey!, 1, 'MASK');

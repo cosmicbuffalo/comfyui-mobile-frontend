@@ -1,3 +1,4 @@
+import { createLinkIdAllocator } from '@/utils/idAllocation';
 import type { NodeTypes, Workflow, WorkflowInput, WorkflowLink, WorkflowNode } from '@/api/types';
 import { getScopedWorkflowView, findSubgraph } from '@/utils/canonicalWorkflowOps';
 import { computeNodeGroupsFor } from '@/utils/nodeGroups';
@@ -654,7 +655,7 @@ export function getScopedUeLinkMap(
  * this has to run before expansion.
  */
 export function addUseEverywhereLinks(workflow: Workflow, nodeTypes: NodeTypes | null): Workflow {
-  let lastLinkId = workflow.last_link_id;
+  const linkIds = createLinkIdAllocator(workflow);
   // Stock gives every widget an input slot, so a widget a node opts into UE
   // receives broadcasts even when the file never listed it among the inputs.
   // Resolution sees those slots; only the ones a broadcast feeds are kept.
@@ -677,7 +678,7 @@ export function addUseEverywhereLinks(workflow: Workflow, nodeTypes: NodeTypes |
       withWidgetSlots(node).inputs.forEach((input, slot) => {
         const resolution = resolved.get(ueSlotKey(node.id, slot));
         if (!resolution) return;
-        const id = ++lastLinkId;
+        const id = linkIds.mint();
         if (inputs === node.inputs) inputs = [...saved];
         const targetSlot = slot < saved.length ? slot : inputs.length;
         added.push({ ...resolution, id, targetId: node.id, targetSlot });
@@ -709,7 +710,7 @@ export function addUseEverywhereLinks(workflow: Workflow, nodeTypes: NodeTypes |
     const toOutputs: Array<UeResolution & { id: number; targetId: number; targetSlot: number }> = [];
     (sg.outputs ?? []).forEach((_slot, targetSlot) => {
       const resolution = resolved.get(ueSlotKey(SUBGRAPH_OUTPUT_ID, targetSlot));
-      if (resolution) toOutputs.push({ ...resolution, id: ++lastLinkId, targetId: SUBGRAPH_OUTPUT_ID, targetSlot });
+      if (resolution) toOutputs.push({ ...resolution, id: linkIds.mint(), targetId: SUBGRAPH_OUTPUT_ID, targetSlot });
     });
     const { nodes, added } = wire(sg.nodes ?? [], resolved, toOutputs);
     if (added.length === 0) return sg;
@@ -740,7 +741,7 @@ export function addUseEverywhereLinks(workflow: Workflow, nodeTypes: NodeTypes |
 
   return {
     ...workflow,
-    last_link_id: lastLinkId,
+    last_link_id: linkIds.last,
     ...(root?.added.length
       ? {
         nodes: root.nodes,

@@ -1349,6 +1349,35 @@ describe('orphaned closed-tab run routing', () => {
     expect(useWorkflowStore.getState().promptOutputs['desktop-prompt']).toBeDefined();
   });
 
+  it('records a model output on the tab that queued it, without marking it edited', async () => {
+    const viewer = (): Workflow => ({
+      ...emptyWorkflow,
+      nodes: [{ id: 9, itemKey: 'root/node:9', type: 'Preview3DAdvanced', pos: [0, 0], size: [1, 1], flags: {}, order: 0, mode: 0, inputs: [], outputs: [], properties: {}, widgets_values: [] }],
+    });
+    useWorkflowStore.setState((state) => ({
+      workflow: viewer(),
+      originalWorkflow: viewer(),
+      activeSessionId: 'active',
+      parkedSessions: { parked: { ...state, workflow: viewer(), originalWorkflow: viewer(), expandedNodeIdMap: {}, expandedNodePathMap: {} } as never },
+      promptToSession: { mine: 'active', theirs: 'parked' },
+    }));
+    await mount();
+    const output = { '3d': [{ filename: 'm.glb', subfolder: '', type: 'temp' }] };
+    const file = (held: { workflow: Workflow | null }) => held.workflow!.nodes[0].properties['Last Time Model File'];
+
+    await fire({ type: 'executed', data: { node: '9', prompt_id: 'desktop', output } });
+    expect(file(useWorkflowStore.getState())).toBeUndefined();
+
+    await fire({ type: 'executed', data: { node: '9', prompt_id: 'theirs', output } });
+    expect(file(useWorkflowStore.getState().parkedSessions.parked)).toBe('m.glb');
+    expect(file(useWorkflowStore.getState())).toBeUndefined();
+
+    await fire({ type: 'executed', data: { node: '9', prompt_id: 'mine', output } });
+    const { workflow, originalWorkflow } = useWorkflowStore.getState();
+    expect(file({ workflow })).toBe('m.glb');
+    expect(originalWorkflow).toEqual(workflow);
+  });
+
   it('routes Video Oasis side-channel results by the node widget io_id', async () => {
     const oasisNode: Workflow['nodes'][number] = {
       id: 9,

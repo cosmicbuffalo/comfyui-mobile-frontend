@@ -23,6 +23,7 @@
  * same sentinels the boundary links already use as their endpoints.
  */
 
+import { createLinkIdAllocator } from '@/utils/idAllocation';
 import type { Workflow, WorkflowSubgraphDefinition } from '@/api/types';
 import {
   SUBGRAPH_INPUT_NODE_ID,
@@ -95,7 +96,7 @@ export function ensureSubgraphDefinitionEnvelope(
   }
 
   const maxNodeId = Math.max(0, ...(def.nodes ?? []).map((node) => node.id));
-  const maxLinkId = Math.max(0, ...(def.links ?? []).map((link) => link.id));
+  const maxLinkId = Math.max(0, ...(def.links ?? []).map((link) => link.id), ...(def.floatingLinks ?? []).map((link) => link.id));
   const maxGroupId = Math.max(0, ...(def.groups ?? []).map((group) => group.id ?? 0));
 
   return {
@@ -172,20 +173,14 @@ export function ensureSubgraphDefinitionEnvelopes(workflow: Workflow): Workflow 
  * that needs no repair keeps its identity through the validator.
  */
 export function reconcileIdAllocators(workflow: Workflow): Workflow {
-  let maxLinkId = 0;
+  const maxLinkId = createLinkIdAllocator(workflow).last;
   let maxNodeId = 0;
-  for (const link of workflow.links ?? []) {
-    if (typeof link?.[0] === 'number') maxLinkId = Math.max(maxLinkId, link[0]);
-  }
   for (const node of workflow.nodes ?? []) {
     if (typeof node?.id === 'number') maxNodeId = Math.max(maxNodeId, node.id);
   }
 
   const walk = (defs: WorkflowSubgraphDefinition[] | undefined): void => {
     for (const def of defs ?? []) {
-      for (const link of def.links ?? []) {
-        if (typeof link.id === 'number') maxLinkId = Math.max(maxLinkId, link.id);
-      }
       for (const node of def.nodes ?? []) {
         if (typeof node?.id === 'number') maxNodeId = Math.max(maxNodeId, node.id);
       }

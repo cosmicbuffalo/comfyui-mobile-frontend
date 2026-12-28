@@ -1,3 +1,4 @@
+import { snapStockFloatStep, stockNumberWidgetOptions } from '@/utils/workflowInputs/numberWidgetOptions';
 import type { NodeInputEntry, NodeTypes, Workflow, WorkflowNode, WorkflowSubgraphDefinition } from '@/api/types';
 import { mapScopeNodes } from '@/utils/workflowNodes';
 import type { SeedMode } from '@/utils/seedUtils';
@@ -86,19 +87,20 @@ function finiteOption(
  * either representation.
  */
 export function nextPromotedNumericValue(
-  control: Pick<PromotedSeedControl, 'mode' | 'numericOptions'>,
+  control: Pick<PromotedSeedControl, 'mode' | 'numericType' | 'numericOptions'>,
   current: number,
   random: () => number = Math.random,
 ): number | undefined {
   if (!Number.isFinite(current) || control.mode === 'fixed') return undefined;
-  const rawMin = finiteOption(control.numericOptions, 'min', 0);
-  const rawMax = finiteOption(control.numericOptions, 'max', 1);
+  const options = stockNumberWidgetOptions(control.numericType, control.numericOptions) as Record<string, unknown>;
+  const rawMin = finiteOption(options, 'min', 0);
+  const rawMax = finiteOption(options, 'max', 1);
   const min = Math.max(SAFE_NUMERIC_MIN, Math.min(rawMin, rawMax));
   const max = Math.min(SAFE_NUMERIC_MAX, Math.max(rawMin, rawMax));
   const rawStep = finiteOption(
-    control.numericOptions,
+    options,
     'step2',
-    finiteOption(control.numericOptions, 'step', 1),
+    finiteOption(options, 'step', 1),
   );
   const step = rawStep > 0 ? rawStep : 1;
   let next = current;
@@ -117,6 +119,7 @@ export function nextPromotedNumericValue(
     default:
       return undefined;
   }
+  if (control.numericType === 'FLOAT') next = snapStockFloatStep(next, control.numericOptions);
   return Math.min(Math.max(next, min), max);
 }
 

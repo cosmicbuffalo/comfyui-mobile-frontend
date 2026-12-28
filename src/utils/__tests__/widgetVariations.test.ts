@@ -134,4 +134,34 @@ describe('applyWidgetVariation', () => {
       applyWidgetVariation(workflow([node(1)]), { nodeId: 1, subgraphId: null, widgetIndex: 99 }, 'x'),
     ).toBeNull();
   });
+
+  it('writes a boundary slot the saved array stops short of', () => {
+    const wf = workflow(
+      [node(1, { type: 'sg-1', widgets_values: [] })],
+      [{
+        id: 'sg-1', inputs: [{ name: 'sampler', type: 'COMBO', linkIds: [1] }],
+        nodes: [node(2, { inputs: [{ name: 'sampler', type: 'COMBO', link: 1, widget: { name: 'sampler' } }] })],
+        links: [{ id: 1, origin_id: -10, origin_slot: 0, target_id: 2, target_slot: 0, type: 'COMBO' }],
+      }],
+    );
+    expect(applyWidgetVariation(wf, { nodeId: 1, subgraphId: null, widgetIndex: 0 }, 'ddim')?.nodes[0].widgets_values).toEqual(['ddim']);
+  });
+
+  it('writes a value the node keeps by name', () => {
+    const wf = workflow([node(1, { widgets_values: { format: 'a' } as never })]);
+    const varied = applyWidgetVariation(wf, { nodeId: 1, subgraphId: null, widgetIndex: 0, widgetName: 'format' }, 'b');
+    expect(varied?.nodes[0].widgets_values).toEqual({ format: 'b' });
+  });
+
+  it('writes where the value of a proxy row lives', () => {
+    const wf = workflow([node(1, { widgets_values: [] })], [{ id: 'sg-1', nodes: [node(2, { widgets_values: ['a'] })] }]);
+    const varied = applyWidgetVariation(wf, {
+      nodeId: 1, subgraphId: null, widgetIndex: 10000, proxy: { subgraphId: 'sg-1', innerNodeId: 2, innerWidgetIndex: 0 },
+    }, 'b');
+    expect(varied?.definitions?.subgraphs?.[0].nodes[0].widgets_values).toEqual(['b']);
+  });
+
+  it('offers nothing for a menu that only types into another box', () => {
+    expect(variationOptionsFor('COMBO', ['Select the LoRA to add to the text', 'a', 'b'])).toEqual([]);
+  });
 });

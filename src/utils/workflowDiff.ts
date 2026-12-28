@@ -8,7 +8,8 @@ import { getInstanceNumber } from '@/utils/canonicalWorkflowOps';
 import { expandWorkflowSubgraphs, isInertMode } from '@/utils/expandWorkflowSubgraphs';
 import { buildPromptFromWorkflow } from '@/utils/buildPromptFromWorkflow';
 import { restoreSchemaWidgetInputs } from '@/utils/restoreSchemaWidgetInputs';
-import { validateAndNormalizeWorkflow } from '@/utils/workflowValidator';
+import { validateForUse } from '@/utils/workflowValidator';
+import { restoreWidgetValues } from '@/utils/restoreWidgetValues';
 import { BOUNDARY_VALUE_NODE } from '@/utils/boundaryLinkTypes';
 import { interpolateInstanceLabel } from '@/utils/subgraphInstanceLabels';
 import { getNodeWidgetIndexMap } from '@/utils/workflowInputs';
@@ -344,7 +345,7 @@ function previewNodes(workflow: Workflow | null | undefined, nodeTypes: NodeType
   let expanded: Workflow;
   let promptKeyMap: Map<number, string>;
   try {
-    const prepared = nodeTypes ? validateAndNormalizeWorkflow(restoreSchemaWidgetInputs(workflow, nodeTypes), nodeTypes) : workflow;
+    const prepared = nodeTypes ? validateForUse(restoreSchemaWidgetInputs(restoreWidgetValues(workflow, nodeTypes), nodeTypes), nodeTypes) : workflow;
     ({ workflow: expanded, promptKeyMap } = expandWorkflowSubgraphs(prepared, nodeTypes));
   } catch {
     // A queue card also previews workflows this client never loaded; one that

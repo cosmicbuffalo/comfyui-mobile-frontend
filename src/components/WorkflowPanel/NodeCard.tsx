@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lockOwnedGroups } from '@/utils/lockOwnedGroups';
 import { AutogrowControls } from '@/components/InputControls/AutogrowControls';
 import { useNodeWorkflow } from '@/hooks/useNodeWorkflow';
 import type { HistoryOutputImage, WorkflowInput, WorkflowNode, WorkflowOutput } from '@/api/types';
@@ -657,11 +658,11 @@ export const NodeCard = memo(function NodeCard({
       const slotPromoted = resolveSubgraphPlaceholderWidgetDefs(node, workflow, nodeTypes, instanceHint);
       const proxyPromoted = resolveSubgraphProxyWidgetDefs(node, workflow, nodeTypes);
       const boundaryPromoted = resolveSubgraphBoundaryWidgetDefs(node, workflow, nodeTypes);
-      return sortPlaceholderWidgetsByBoundaryOrder([
+      return lockOwnedGroups(sortPlaceholderWidgetsByBoundaryOrder([
         ...slotPromoted,
         ...proxyPromoted,
         ...boundaryPromoted,
-      ]);
+      ]), node, workflow, nodeTypes);
     }
     return getWidgetDefinitions(nodeTypes, node, workflow);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- read through the saved widget order
@@ -686,11 +687,11 @@ export const NodeCard = memo(function NodeCard({
       const slotPromoted = resolveSubgraphPlaceholderInputWidgetDefs(node, workflow, nodeTypes, instanceHint);
       const proxyPromoted = resolveSubgraphProxyInputWidgetDefs(node, workflow, nodeTypes);
       const boundaryPromoted = resolveSubgraphBoundaryInputWidgetDefs(node, workflow, nodeTypes);
-      return sortPlaceholderWidgetsByBoundaryOrder([
+      return lockOwnedGroups(sortPlaceholderWidgetsByBoundaryOrder([
         ...slotPromoted,
         ...proxyPromoted,
         ...boundaryPromoted,
-      ]);
+      ]), node, workflow, nodeTypes);
     }
     return getInputWidgetDefinitions(nodeTypes, node);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- read through the saved widget order
@@ -1020,6 +1021,8 @@ export const NodeCard = memo(function NodeCard({
       if (isWidgetInput(input)) return false;
       const isOptConnection = String(input.type).toUpperCase() === 'OPT_CONNECTION';
       if (isOptConnection && input.link == null) return false;
+      // An Autogrow group's controller takes only a subgraph input.
+      if (input.type === 'COMFY_AUTOGROW_V3' && input.link == null) return false;
       return true;
     });
     // A GetNode reads its value wirelessly (by name) and has no real input slot —

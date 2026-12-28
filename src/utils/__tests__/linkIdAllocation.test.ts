@@ -32,30 +32,47 @@ const subgraphScope = (workflow: Workflow, id: string) =>
   resolveCurrentScope([{ type: 'root' }, { type: 'subgraph', id, placeholderNodeId: 1 }], workflow);
 
 describe('link id allocation across scopes', () => {
+  it.each(['root', 'nested'])('reserves %s floating links even with a stale counter', (where) => {
+    const workflow = makeWorkflow({ root: 2, first: 3, second: 4, counter: 8 });
+    const owner = where === 'root' ? workflow : workflow.definitions!.subgraphs![0];
+    Object.assign(owner, { floatingLinks: [
+      { id: 9, origin_id: 1, origin_slot: 0, target_id: -1, target_slot: -1, type: 'INT' },
+    ] });
+    expect(rootScope(workflow).linkIds.mint()).toBe(10);
+    expect(subgraphScope(workflow, 'b').linkIds.mint()).toBe(10);
+    expect(validateAndNormalizeWorkflow(workflow).last_link_id).toBe(9);
+  });
+
+  it('wraps in the middle of a batch and skips occupied ids in other scopes', () => {
+    const workflow = makeWorkflow({ root: 1, first: 2, second: 4, counter: Number.MAX_SAFE_INTEGER - 1 });
+    const { linkIds } = subgraphScope(workflow, 'a');
+    expect([linkIds.mint(), linkIds.mint(), linkIds.mint()]).toEqual([Number.MAX_SAFE_INTEGER, 3, 5]);
+  });
+
   it('mints above the ids of the root and of every other definition', () => {
     const workflow = makeWorkflow({ root: 9, first: 3, second: 14, counter: 9 });
 
-    expect(rootScope(workflow).linkIdBase).toBe(14);
-    expect(subgraphScope(workflow, 'a').linkIdBase).toBe(14);
+    expect(rootScope(workflow).linkIds.last).toBe(14);
+    expect(subgraphScope(workflow, 'a').linkIds.last).toBe(14);
   });
 
   it('mints above the root counter inside a definition', () => {
     const workflow = makeWorkflow({ root: 2, first: 3, second: 4, counter: 20 });
 
-    expect(subgraphScope(workflow, 'a').linkIdBase).toBe(20);
+    expect(subgraphScope(workflow, 'a').linkIds.last).toBe(20);
   });
 
   it('advances the root counter for a link added inside a definition, so its id is not reissued', () => {
     const workflow = makeWorkflow({ root: 9, first: 3, second: 4, counter: 9 });
     const scope = subgraphScope(workflow, 'a');
-    const added = { id: scope.linkIdBase + 1, origin_id: 1, origin_slot: 0, target_id: 3, target_slot: 0, type: 'INT' };
+    const added = { id: scope.linkIds.mint(), origin_id: 1, origin_slot: 0, target_id: 3, target_slot: 0, type: 'INT' };
 
     const patched = scope.applyPatch(workflow, { links: [...(scope.links as typeof added[]), added] });
     expect(patched.last_link_id).toBe(10);
 
     const removed = subgraphScope(patched, 'a').applyPatch(patched, { links: [] });
     expect(removed.last_link_id).toBe(10);
-    expect(rootScope(removed).linkIdBase).toBe(10);
+    expect(rootScope(removed).linkIds.last).toBe(10);
   });
 
   // Stock 1.63.0 mints links of an agent-document graph from a random range
@@ -65,8 +82,8 @@ describe('link id allocation across scopes', () => {
     const loaded = validateAndNormalizeWorkflow(makeWorkflow({ root: 2, first: big, second: 4, counter: 4 }));
 
     expect(loaded.last_link_id).toBe(big);
-    expect(rootScope(loaded).linkIdBase).toBe(big);
-    expect(subgraphScope(loaded, 'b').linkIdBase).toBe(big);
+    expect(rootScope(loaded).linkIds.last).toBe(big);
+    expect(subgraphScope(loaded, 'b').linkIds.last).toBe(big);
     expect(Number.isSafeInteger(big + 1)).toBe(true);
   });
 });

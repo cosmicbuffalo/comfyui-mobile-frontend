@@ -224,6 +224,7 @@ function collectDefaultConnectionInputs(
   const [typeOrOptions, inputOptions] = inputDef;
   const widgetBacked = isWidgetBackedInput(typeOrOptions, inputOptions);
   if (isAutogrow(typeOrOptions)) {
+    result.push({ name: qualifiedName, type: 'COMFY_AUTOGROW_V3' });
     for (const child of autogrowInputs(inputOptions, qualifiedName)) {
       collectDefaultConnectionInputs(child.qualifiedName, child.inputDef, result);
     }

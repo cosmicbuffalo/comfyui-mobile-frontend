@@ -28,7 +28,8 @@ import {isNetworkFetchError} from "@/utils/networkFetchError";
 import { isSubgraphPlaceholder, findSubgraph } from "@/utils/canonicalWorkflowOps";
 import {materializePromotedValues, nextPromotedNumericValue, promotedSeedValueBelowHost, promotedSeedValueSource, resolvePromotedSeedControls, type PromotedSeedControl} from "@/utils/promotedSeedControls";
 import {resolveNodeIdentityFromHierarchicalKey} from "@/utils/workflowHierarchy";
-import {validateAndNormalizeWorkflow} from "@/utils/workflowValidator";
+import {validateAndNormalizeWorkflow, validateForUse} from "@/utils/workflowValidator";
+import {writeNamedWidgetValues} from "@/utils/restoreWidgetValues";
 import {applyWidgetVariation, formatVariationValue} from "@/utils/widgetVariations";
 import {HIDDEN_WORKFLOW_EXTRA_DATA_KEY, isWorkflowHidden} from "@/utils/workflowHidden";
 import {promptLoadsHiddenFile} from "@/utils/hiddenInputReferences";
@@ -44,6 +45,8 @@ import {createApplyNodeErrors} from "./nodeErrors";
 import {applyBoundingBoxResult, readBoundingBoxOutput} from '@/utils/boundingBoxes';
 import {captureQueuedWebcams} from '@/utils/webcamCapture';
 import {runSeedBump} from '@/utils/seedBump';
+import {applyViewportValues, writeCameraConfigs} from '@/utils/load3dPrompt';
+import {recordOnTab} from './runRecords';
 import {collectAllWorkflowNodes} from '@/utils/workflowNodes';
 
 let queueLatentSeq = 0;
@@ -1044,8 +1047,10 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
       // varied widget. Never written back to the store — see above.
       const variationValue = variations ? variations.values[i] : undefined;
       const iterationWorkflow = variations
-        ? applyWidgetVariation(currentWorkflow, variations, variationValue) ?? currentWorkflow
+        ? applyWidgetVariation(currentWorkflow, variations, variationValue, nodeTypes)
         : currentWorkflow;
+      // Never queue an unchanged workflow under a variation's label.
+      if (!iterationWorkflow) continue;
       // Immutable snapshot of the values/modes this request is about to use.
       // Post-queue advancement compares against it so a conflicting live edit
       // made during the network round trip is never overwritten.
@@ -1059,7 +1064,7 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
       // saved workflow looks correct — but the prompt is built from
       // inputs[].link, so without this it would silently drop that
       // connection and the downstream branch never executes.
-      const validatedForQueue = validateAndNormalizeWorkflow(iterationWorkflow, nodeTypes);
+      const validatedForQueue = validateForUse(iterationWorkflow, nodeTypes);
 
       // A placeholder seed slot still holding a sentinel (-1 from a load
       // this session hasn't touched) keeps its value in widgets_values —
@@ -1164,6 +1169,12 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
       }
 
       const prompt = await buildQueuePrompt(expandedForQueue, promptKeyMap, nodeTypes, expandedSeedOverrides);
+      const cameraWrites = await applyViewportValues(prompt, iterationWorkflow, nodeTypes);
+      if (cameraWrites.size) {
+        // Stock writes the sent camera into the node while queueing.
+        if (liveTarget() !== 'gone') recordOnTab(set, sid, (workflow) => writeCameraConfigs(workflow, cameraWrites));
+        currentWorkflow = writeCameraConfigs(currentWorkflow, cameraWrites);
+      }
       if (liveTarget() === 'active') await serializeDomHostPrompt(prompt, iterationWorkflow, { seedOverrides });
 
       // The seeds this iteration actually runs with, read off the built prompt
@@ -1197,9 +1208,11 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
       let queuedWorkflow = validateAndNormalizeWorkflow(stripWorkflowClientMetadata(iterationWorkflow), nodeTypes);
       let queuedPrompt: Record<string, unknown> = prompt;
       if (useGenerationSettingsStore.getState().obfuscateSharedInputPaths) {
-        const obfuscated = await obfuscateQueuedInputPaths(prompt, queuedWorkflow, nodeTypes);
+        // It reads host values by slot, so from the unwritten layout.
+        const obfuscated = await obfuscateQueuedInputPaths(prompt, validateForUse(queuedWorkflow, nodeTypes), nodeTypes);
         queuedPrompt = obfuscated.prompt;
-        queuedWorkflow = obfuscated.workflow;
+        // The paths it replaced are in the named copy of each value too.
+        queuedWorkflow = writeNamedWidgetValues(obfuscated.workflow, nodeTypes);
       }
       // Embed a hidden credit note above the top-left-most node (opt-out).
       // Only ever added to this embedded copy — never the in-app workflow —
@@ -1323,7 +1336,7 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
               const base = { ...promptRequest };
               delete base.front;
               delete base.number;
-              const extraData: Record<string, unknown> = { ...promptRequest.extra_data, extra_pnginfo: { ...(promptRequest.extra_data?.extra_pnginfo as Record<string, unknown> | undefined), workflow: data.workflow } };
+              const extraData: Record<string, unknown> = { ...promptRequest.extra_data, extra_pnginfo: { ...(promptRequest.extra_data?.extra_pnginfo as Record<string, unknown> | undefined), workflow: writeNamedWidgetValues(data.workflow as Workflow, nodeTypes) } };
               if (options?.previewMethod && options.previewMethod !== 'default') extraData.preview_method = options.previewMethod;
               return send({
                 ...base,

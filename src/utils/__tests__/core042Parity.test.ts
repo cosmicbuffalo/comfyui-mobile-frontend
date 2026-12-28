@@ -21,9 +21,10 @@ const prompt = (n: WorkflowNode) => buildWorkflowPromptInputs(workflow([n]), typ
 afterEach(() => vi.unstubAllGlobals());
 
 describe('real 0.42 input schemas', () => {
-  it('creates min + 1 typed reference sockets without allocating 100 or saving a controller', () => {
+  it('creates min + 1 typed reference sockets beside the group controller, without allocating 100', () => {
     const n = node('ReferenceMultiLatent');
     expect(n.inputs.filter(i => i.name.startsWith('images'))).toEqual([
+      { name: 'images', type: 'COMFY_AUTOGROW_V3', link: null },
       { name: 'images.image0', type: 'IMAGE', link: null },
       { name: 'images.image1', type: 'IMAGE', link: null },
     ]);
@@ -57,7 +58,10 @@ describe('real 0.42 input schemas', () => {
     expect(wf.links).toHaveLength(1);
     expect(wf.links[0][4]).toBe(wf.nodes[0].inputs.findIndex(input => input.link === 2));
     expect(wf.nodes[1].outputs[0].links).toEqual([2]);
-    expect(wf.nodes[0].inputs.some(input => input.name === 'images.image0')).toBe(false);
+    // Removing a member disconnects it, so the later link packs into its name.
+    expect(wf.nodes[0].inputs.filter(input => input.name.startsWith('images.')).map(input => [input.name, input.link])).toEqual([
+      ['images.image0', 2], ['images.image1', null],
+    ]);
   });
   it('preserves saved reference links when changing resolution', () => {
     const n = node('ReferenceMultiLatent'); n.inputs.find(i => i.name === 'images.image0')!.link = 8;

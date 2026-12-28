@@ -242,7 +242,10 @@ export function findIntegrityProblems(workflow: Workflow): IntegrityProblem[] {
       if (!definition) continue;
       const boundaryInputs = definition.inputs ?? [];
       const boundaryOutputs = definition.outputs ?? [];
-      if ((node.inputs?.length ?? 0) !== boundaryInputs.length) {
+      // A promoted dynamic group's `owner.child` inputs are the host's own.
+      const groupChildren = (node.inputs ?? []).slice(boundaryInputs.length)
+        .filter((input) => boundaryInputs.some((boundary) => input.name.startsWith(`${boundary.name}.`))).length;
+      if ((node.inputs?.length ?? 0) - groupChildren !== boundaryInputs.length) {
         push(
           'placeholder-slot-count',
           `${describeNode(node, node.id)} has ${node.inputs?.length ?? 0} inputs, boundary "${definition.name}" has ${boundaryInputs.length}`,

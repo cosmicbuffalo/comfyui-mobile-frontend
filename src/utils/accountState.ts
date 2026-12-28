@@ -32,6 +32,7 @@ export const ACCOUNT_SCOPED_LOCAL_STORAGE_KEYS = [
   'connection-section-folds-storage',
   'generation-settings-storage',
   'cueforge-model-favorites',
+  'cueforge-named-values-restore',
   'navigation-storage',
   'outputs-folders-collapsed',
   'outputs-storage',

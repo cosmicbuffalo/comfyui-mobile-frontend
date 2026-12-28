@@ -168,6 +168,33 @@ describe('ConnectionModal subgraph boundary slots', () => {
     ]);
   });
 
+  it('follows the chosen subgraph input when disconnecting the old one reorders them', async () => {
+    const workflow = makeWorkflow();
+    const inputs = workflow.definitions!.subgraphs![0]!.inputs!;
+    inputs.push({ name: 'extra', label: 'Extra', type: 'STRING', linkIds: [] });
+    inputs.forEach((input) => { input.id = input.name; });
+    mocks.state.workflow = workflow;
+    // As the store does when the disconnect moves a slot.
+    mocks.connectBoundaryInput.mockImplementationOnce(() => {
+      const [prompt, mask, extra] = inputs;
+      workflow.definitions!.subgraphs![0]!.inputs = [extra!, prompt!, mask!];
+      for (const link of workflow.definitions!.subgraphs![0]!.links) if (link.origin_id === -10) link.origin_slot = 1;
+    });
+
+    await act(async () => {
+      root.render(
+        <ConnectionModal isOpen onClose={() => {}} nodeId={1} mode="input" inputIndex={0} inputType="STRING"
+          inputName="text" currentlyConnectedNodeId={-10} originHadConnection />,
+      );
+    });
+    await act(async () => boundaryCandidate('Extra').click());
+    await act(async () => button('Apply').click());
+
+    expect(mocks.connectBoundaryInput).toHaveBeenLastCalledWith(0, [
+      { nodeKey: `${SUBGRAPH_ID}/node:1`, inputSlot: 0 },
+    ]);
+  });
+
   it('lists compatible subgraph outputs and confirms before replacing an occupied slot', async () => {
     await act(async () => {
       root.render(

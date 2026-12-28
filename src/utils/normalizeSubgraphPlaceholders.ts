@@ -11,6 +11,8 @@ import type {
 import { buildOutputSlotMap, buildSlotMap } from '@/utils/expandWorkflowSubgraphs';
 import { getSubgraphBoundaryWidgetIndexForSlot } from '@/utils/widgetDefinitions';
 import { migrateProxyWidgets } from '@/utils/migrateProxyWidgets';
+import { splitHostGroupValues, type HostGroupNode } from '@/utils/hostGroups';
+import { hostGroupLayout } from '@/utils/hostGroupLayout';
 
 /**
  * Rebuild every subgraph placeholder's `inputs[]`/`outputs[]` from its
@@ -58,7 +60,7 @@ export function normalizeSubgraphPlaceholders(input: Workflow, nodeTypes: NodeTy
   let subgraphsChanged = false;
   const normalized = new Map<string, WorkflowSubgraphDefinition>();
   for (const definition of orderInnermostFirst(definitions)) {
-    const scope = normalizeScope(definition.nodes ?? [], definition.links ?? [], byId);
+    const scope = normalizeScope(definition.nodes ?? [], definition.links ?? [], byId, nodeTypes);
     if (!scope.changed) continue;
     subgraphsChanged = true;
     const next = {
@@ -71,7 +73,7 @@ export function normalizeSubgraphPlaceholders(input: Workflow, nodeTypes: NodeTy
   }
   const subgraphs = definitions.map((definition) => normalized.get(definition.id) ?? definition);
 
-  const root = normalizeScope(workflow.nodes, workflow.links ?? [], byId);
+  const root = normalizeScope(workflow.nodes, workflow.links ?? [], byId, nodeTypes);
 
   if (!root.changed && !subgraphsChanged) return workflow;
 
@@ -185,6 +187,7 @@ function normalizeScope(
   nodes: WorkflowNode[],
   links: AnyLink[],
   byId: Map<string, WorkflowSubgraphDefinition>,
+  nodeTypes: NodeTypes | null,
 ): ScopeResult {
   const placeholders = nodes.filter((node) => byId.has(node.type));
   if (placeholders.length === 0) return { nodes, links, changed: false };
@@ -220,9 +223,21 @@ function normalizeScope(
       ? buildOutputSlotMap(oldOutputs, definition.outputs)
       : identityMap(oldOutputs.length);
 
-    const newInputs = definition.inputs
+    let newInputs = definition.inputs
       ? buildBoundaryInputs(definition, oldInputs, inputMap)
       : oldInputs;
+    // A promoted dynamic group's children are the host's own, after the boundary.
+    const layout = definition.inputs && nodeTypes && !(placeholder as HostGroupNode).host_group_values
+      ? hostGroupLayout(placeholder, definition, nodeTypes, byId)
+      : null;
+    const { node: split, children } = definition.inputs
+      ? splitHostGroupValues(placeholder, oldInputs, definition, layout)
+      : { node: placeholder, children: [] };
+    children.forEach((child, index) => {
+      const oldSlot = oldInputs.indexOf(child);
+      if (oldSlot >= 0) inputMap.set(oldSlot, newInputs.length + index);
+    });
+    if (children.length) newInputs = [...newInputs, ...children];
     const newOutputs = definition.outputs
       ? buildBoundaryOutputs(definition, oldOutputs, outputMap)
       : oldOutputs;
@@ -236,10 +251,10 @@ function normalizeScope(
       oldOutputCount: oldOutputs.length,
     });
 
-    if (slotsEqual(oldInputs, newInputs) && slotsEqual(oldOutputs, newOutputs)) continue;
+    if (split === placeholder && slotsEqual(oldInputs, newInputs) && slotsEqual(oldOutputs, newOutputs)) continue;
     changed = true;
     rebuilt.set(placeholder.id, {
-      ...placeholder,
+      ...split,
       inputs: newInputs,
       outputs: newOutputs,
     });

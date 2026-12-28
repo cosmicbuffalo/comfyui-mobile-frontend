@@ -1,5 +1,5 @@
 import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { loadFloatRoundingSettings } from '@/utils/workflowInputs/numberWidgetOptions';
+import { loadStockSettings } from '@/utils/stockSettings';
 import { TopBar } from './components/TopBar';
 import { LoadingSpinner } from './components/LoadingSpinner';
 import { WorkflowPanel } from './components/WorkflowPanel';
@@ -266,17 +266,21 @@ function App() {
   useEffect(() => {
     let cancelled = false;
 
+    // The number widgets built from these definitions follow the user's stock
+    // float rounding settings, and restoring saved values its named-values
+    // setting; unreadable settings leave the ones in force.
+    const settingsRead = loadStockSettings();
+
+    // Definitions restore the open workflows' saved values, so even cached ones
+    // wait for the settings.
     getCachedNodeTypes()
-      .then((cached) => {
+      .then(async (cached) => {
+        await settingsRead;
         // Don't clobber fresh data if the network already won the race.
         if (cancelled || !cached) return;
         if (!useWorkflowStore.getState().nodeTypes) setNodeTypes(cached);
       })
       .catch(() => {});
-
-    // The number widgets built from these definitions follow the user's stock
-    // float rounding settings; unreadable settings leave stock's defaults.
-    const settingsRead = loadFloatRoundingSettings();
 
     api.getNodeTypes()
       .then(async (types) => {

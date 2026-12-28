@@ -1,3 +1,5 @@
+import type { HostFedNode } from '@/utils/workflowInputs/promptInputs';
+import type { FedGroupNode } from '@/utils/fedGroupSlots';
 import { migrateProxyWidgets } from '@/utils/migrateProxyWidgets';
 import { normalizeSubgraphPlaceholders } from '@/utils/normalizeSubgraphPlaceholders';
 import type {
@@ -15,7 +17,10 @@ import {
   getDynamicGroupFieldDefinitions,
   getInputWidgetDefinitions,
   getPlaceholderValueIndexForBoundarySlot,
+  resolveInnerBoundaryValue,
 } from '@/utils/widgetDefinitions';
+import { groupOwnerName, type HostGroupNode, type SuppressedGroupNode } from '@/utils/hostGroups';
+import { getActiveNodeInputDefinitions, rebuildDynamicComboNode } from '@/utils/workflowInputs/dynamicComboRebuild';
 
 type RawLink = Omit<WorkflowSubgraphLink, 'id'> & { boundaryType?: string };
 const MOBILE_SUBGRAPH_GROUP_MAP_KEY = '__mobile_subgraph_group_map';
@@ -81,6 +86,37 @@ export function resolvePromotedInlineValue(
  */
 function findWidgetDefinition<T extends { name: string; inputName?: string }>(definitions: T[], widgetName: string): T | undefined {
   return definitions.find((def) => def.inputName === widgetName) ?? definitions.find((def) => def.name === widgetName);
+}
+
+/**
+ * Lay a cloned node's DynamicCombo out for the branch its host selects, so the
+ * branch's widgets exist to take the host's child values. Links into the node
+ * follow their inputs by name.
+ */
+function selectHostBranch(
+  inner: WorkflowNode,
+  targetSlot: number,
+  value: unknown,
+  links: RawLink[],
+  nodeTypes: NodeTypes | null,
+): WorkflowNode | undefined {
+  const typeDef = nodeTypes?.[inner.type];
+  const name = inner.inputs?.[targetSlot]?.widget?.name;
+  if (!typeDef || !name) return;
+  const definition = getActiveNodeInputDefinitions(typeDef, inner).find((entry) => entry.qualifiedName === name);
+  if (definition?.inputDef[0] !== 'COMFY_DYNAMICCOMBO_V3') return;
+  const index = getInputWidgetDefinitions(nodeTypes, inner).find((widget) => (widget.inputName ?? widget.name) === name)?.widgetIndex;
+  if (index === undefined || !Array.isArray(inner.widgets_values) || inner.widgets_values[index] === value) return;
+  const rebuilt = rebuildDynamicComboNode(inner, typeDef, name, definition.inputDef, index, value);
+  if (!rebuilt) return;
+  const names = inner.inputs.map((input) => input.name);
+  for (const link of links) {
+    if (link.target_id !== inner.id) continue;
+    // A link into an input the branch does not have points at no slot.
+    link.target_slot = rebuilt.node.inputs.findIndex((input) => input.name === names[link.target_slot]);
+  }
+  // A new object: widget definitions are cached per node.
+  return rebuilt.node;
 }
 
 /**
@@ -282,27 +318,44 @@ function rebuildNodeLinks(nodes: WorkflowNode[], links: WorkflowLink[]): Workflo
   return nodes;
 }
 
+/** A bypassed or muted subgraph node whose interior is already in the expansion. */
+interface OpenedNode extends WorkflowNode {
+  interior_expanded?: true;
+}
+
+/** Record that the widget behind an input is sent the subgraph node's value. */
+function markHostFed(inner: WorkflowNode | undefined, widgetName: string | undefined) {
+  if (!inner || !widgetName) return;
+  const fed = inner as HostFedNode;
+  fed.host_fed_widgets = [...(fed.host_fed_widgets ?? []), widgetName];
+}
+
 function expandWorkflowSubgraphsOnce(
   workflow: Workflow,
   subgraphMap: Map<string, WorkflowSubgraphDefinition>,
   previousPromptKeyMap: Map<number, string>,
   nodeTypes: NodeTypes | null
 ): { workflow: Workflow; changed: boolean; promptKeyMap: Map<number, string> } {
-  // A bypassed or muted subgraph placeholder is never expanded. ComfyUI skips it
-  // in graphToPrompt before `getInnerNodes()` runs, so none of its inner nodes
-  // reach the prompt; a bypassed one instead passes values through at its OWN
+  // A bypassed or muted subgraph placeholder at the root is never expanded. ComfyUI
+  // skips it in graphToPrompt before `getInnerNodes()` runs, so none of its inner
+  // nodes reach the prompt; a bypassed one instead passes values through at its OWN
   // boundary, matching an output slot to an input slot on the placeholder card
   // (ExecutableNodeDTO._getBypassSlotIndex). Leaving the placeholder in place as
   // an unexpanded mode-4/mode-2 node gives exactly that: resolveSource applies
-  // the same slot matching to it, and the prompt builder drops it.
+  // the same slot matching to it, and the prompt builder drops it. One inside
+  // another subgraph passes values through the same way, but `getInnerNodes()`
+  // reads no modes on its way down, so its inner nodes are sent as well.
+  const isNested = (node: WorkflowNode) => previousPromptKeyMap.get(node.id)?.includes(':') ?? false;
   const placeholderNodes = workflow.nodes.filter(
-    (node) => subgraphMap.has(node.type) && !isInertMode(node.mode),
+    (node) => subgraphMap.has(node.type)
+      && (!isInertMode(node.mode) || (isNested(node) && !(node as OpenedNode).interior_expanded)),
   );
   if (placeholderNodes.length === 0) {
     return { workflow, changed: false, promptKeyMap: previousPromptKeyMap };
   }
 
   const placeholderIds = new Set(placeholderNodes.map((node) => node.id));
+  const keptIds = new Set(placeholderNodes.filter((node) => isInertMode(node.mode)).map((node) => node.id));
   let nextNodeId = Math.max(0, ...workflow.nodes.map((node) => node.id)) + 1;
   const newNodes: WorkflowNode[] = [];
   const promptKeyMap = new Map<number, string>();
@@ -327,9 +380,24 @@ function expandWorkflowSubgraphsOnce(
       outputSlotMap: Map<number, number>;
       inputTargets: Map<number, Array<RawLink>>;
       outputSources: Map<number, Array<RawLink>>;
+      /** Output slot -> the boundary input slot wired straight to it. */
+      passThroughs: Map<number, number>;
       internalLinks: RawLink[];
     }
   >();
+
+  const addValueSource = (
+    boundaryInput: NonNullable<WorkflowSubgraphDefinition['inputs']>[number],
+    value: unknown,
+  ): WorkflowNode => {
+    const source: WorkflowNode = {
+      id: nextNodeId++, type: BOUNDARY_VALUE_NODE, pos: [0, 0], size: [0, 0], flags: {}, order: 0, mode: 0,
+      inputs: [], outputs: [{ name: boundaryInput.name ?? '', type: String(boundaryInput.type ?? ''), links: [] }],
+      properties: {}, widgets_values: [value],
+    };
+    newNodes.push(source);
+    return source;
+  };
 
   for (const node of workflow.nodes) {
     if (!placeholderIds.has(node.id)) {
@@ -345,6 +413,11 @@ function expandWorkflowSubgraphsOnce(
       promptKeyMap.set(node.id, previousPromptKeyMap.get(node.id) ?? String(node.id));
       continue;
     }
+    if (keptIds.has(node.id)) {
+      const kept: OpenedNode = { ...cloneNode(node, node.id), interior_expanded: true };
+      newNodes.push(kept);
+      promptKeyMap.set(node.id, previousPromptKeyMap.get(node.id)!);
+    }
     const groupId = getGroupIdForNode(node, groups);
     subgraphGroupMap[subgraph.id] = groupId ?? null;
 
@@ -353,6 +426,7 @@ function expandWorkflowSubgraphsOnce(
     const nodeIdMap = new Map<number, number>();
     const inputTargets = new Map<number, Array<RawLink>>();
     const outputSources = new Map<number, Array<RawLink>>();
+    const passThroughs = new Map<number, number>();
     const internalLinks: RawLink[] = [];
 
     // The placeholder's prompt key prefix for its children
@@ -363,6 +437,8 @@ function expandWorkflowSubgraphsOnce(
       const mappedId = nextNodeId++;
       nodeIdMap.set(subNode.id, mappedId);
       const expandedNode = cloneNode(subNode, mappedId);
+      // Here the subgraph node's values arrive in the slots stock leaves out.
+      delete (expandedNode as FedGroupNode).absent_group_slots;
       newNodes.push(expandedNode);
       clonedById.set(mappedId, expandedNode);
       // Hierarchical key: placeholderKey:innerNodeId
@@ -374,6 +450,7 @@ function expandWorkflowSubgraphsOnce(
       const targetId = subLink.target_id;
 
       if (originId === -10) {
+        if (targetId === -20) passThroughs.set(subLink.target_slot, subLink.origin_slot);
         const mappedTarget = nodeIdMap.get(targetId);
         if (mappedTarget !== undefined) {
           const targets = inputTargets.get(subLink.origin_slot) ?? [];
@@ -423,9 +500,30 @@ function expandWorkflowSubgraphsOnce(
     // which some saved files carry as -1.
     (subgraph.outputs ?? []).forEach((output, slot) => {
       const link = (subgraph.links ?? []).find((entry) => entry.id === output.linkIds?.[0]);
+      if (link?.origin_id === -10) {
+        passThroughs.set(slot, link.origin_slot);
+        return;
+      }
+      if (link) passThroughs.delete(slot);
       const mappedOrigin = link ? nodeIdMap.get(link.origin_id) : undefined;
       if (!link || mappedOrigin === undefined) return;
       outputSources.set(slot, [{ origin_id: mappedOrigin, origin_slot: link.origin_slot, target_id: -20, target_slot: slot, type: link.type }]);
+    });
+
+    const valueSlots = (subgraph.inputs ?? []).map((_input, boundarySlot) =>
+      getPlaceholderValueIndexForBoundarySlot(node, subgraph, boundarySlot, nodeTypes, subgraphMap));
+    valueSlots.forEach((widgetIndex, boundarySlot) => {
+      const value = widgetIndex === null || !Array.isArray(node.widgets_values) ? undefined : node.widgets_values[widgetIndex];
+      // A null on a host is the pad under a later value, not a selection.
+      if (value === undefined || value === null) return;
+      for (const target of inputTargets.get(boundarySlot) ?? []) {
+        const inner = clonedById.get(target.target_id);
+        if (!inner) continue;
+        const rebuilt = selectHostBranch(inner, target.target_slot, value, [...internalLinks, ...[...inputTargets.values()].flat()], nodeTypes);
+        if (!rebuilt) continue;
+        clonedById.set(rebuilt.id, rebuilt);
+        newNodes[newNodes.indexOf(inner)] = rebuilt;
+      }
     });
 
     // The placeholder's widgets_values are authoritative for every widget-typed
@@ -450,38 +548,37 @@ function expandWorkflowSubgraphsOnce(
         label: boundaryInput.label,
         localized_name: boundaryInput.localized_name,
       };
-      const value = resolvePromotedInlineValue(node, valueInput, widgetIndex);
+      const held = resolvePromotedInlineValue(node, valueInput, widgetIndex);
+      // With no value of its own the host widget shows the interior widget it
+      // was made from, and every input the boundary feeds is sent that.
+      const value = held ?? resolveInnerBoundaryValue(node, boundaryInput.name, workflow, nodeTypes);
       if (value === undefined) return;
+      const shared = held !== undefined || (inputTargets.get(boundarySlot)?.length ?? 0) > 1;
       let valueSource: WorkflowNode | undefined;
       for (const target of inputTargets.get(boundarySlot) ?? []) {
         // The widget write below covers an active widget target, and a nested
         // placeholder passes the value on when it is expanded; a socket, or a
         // bypassed node passing the value through, reads it from a link.
         const innerNode = clonedById.get(target.target_id);
-        const linked = innerNode && !subgraphMap.has(innerNode.type)
-          && (!innerNode.inputs?.[target.target_slot]?.widget || innerNode.mode === MODE_BYPASS);
+        const nested = innerNode && subgraphMap.get(innerNode.type);
+        const linked = innerNode && (nested
+          // A nested input no widget backs has nowhere to hold the value.
+          ? getPlaceholderValueIndexForBoundarySlot(innerNode, nested,
+            buildSlotMap(innerNode.inputs ?? [], nested.inputs ?? []).get(target.target_slot) ?? -1,
+            nodeTypes, subgraphMap) === null
+          : !innerNode.inputs?.[target.target_slot]?.widget || innerNode.mode === MODE_BYPASS);
         if (linked) {
-          if (!valueSource) {
-            valueSource = {
-              id: nextNodeId++, type: BOUNDARY_VALUE_NODE, pos: [0, 0], size: [0, 0], flags: {}, order: 0, mode: 0,
-              inputs: [], outputs: [{ name: boundaryInput.name, type: String(boundaryInput.type ?? ''), links: [] }],
-              properties: {}, widgets_values: [value],
-            };
-            newNodes.push(valueSource);
-          }
+          valueSource ??= addValueSource(boundaryInput, value);
           internalLinks.push({
             origin_id: valueSource.id, origin_slot: 0,
             target_id: target.target_id, target_slot: target.target_slot, type: target.type,
           });
         }
-        // An intentional, owner-approved difference from stock. Stock sends a
-        // promoted widget's raw host value: the link resolves to `widgetInfo`
-        // and executionUtil writes it over the inner widget's serialized value,
-        // so dynamic prompts, comments and filename tokens reach the server
-        // unprocessed. Here the value is written into the inner widget, so it
-        // goes through that widget's own serialization, as an unpromoted one
-        // does. Pinned by promotedWidgetValuePipeline.test.ts.
-        applyPromotedValueToTarget(
+        // Stock sends the host's value as it is, over what the inner widget
+        // serialized: dynamic prompts, comments and filename tokens reach the
+        // server unprocessed.
+        else if (!nested) markHostFed(innerNode, innerNode?.inputs?.[target.target_slot]?.widget?.name);
+        if (shared) applyPromotedValueToTarget(
           clonedById.get(target.target_id),
           target.target_slot,
           parentInput?.widget?.name ?? boundaryInput.name,
@@ -492,11 +589,76 @@ function expandWorkflowSubgraphsOnce(
       }
     });
 
+    // A promoted group's children belong to the host. Each one feeds the input
+    // of the same suffix on the interior node, over whatever that node holds
+    // (ExecutableNodeDTO._ownedInputs).
+    (node.inputs ?? []).forEach((child, parentSlot) => {
+      const owner = groupOwnerName(child.name, subgraph);
+      if (owner === undefined) return;
+      const boundarySlot = subgraph.inputs!.findIndex((input) => input.name === owner);
+      const relayed: RawLink[] = [];
+      for (const target of inputTargets.get(boundarySlot) ?? []) {
+        const inner = clonedById.get(target.target_id);
+        const interiorName = inner?.inputs?.[target.target_slot]?.name;
+        // Stock hands children down one level only, to a node that runs.
+        if (!inner || !interiorName || subgraphMap.has(inner.type)) continue;
+        const name = interiorName + child.name.slice(owner.length);
+        const value = (node as HostGroupNode).host_group_values?.[child.name] ?? undefined;
+        if (child.link == null && value === undefined) continue;
+        let slot = inner.inputs.findIndex((input) => input.name === name);
+        if (slot < 0 && child.link != null) {
+          slot = inner.inputs.length;
+          inner.inputs = [...inner.inputs, { name, type: child.type, link: null, ...(child.widget ? { widget: { name } } : {}) }];
+        }
+        if (child.link != null) {
+          relayed.push({ ...target, target_slot: slot, type: child.type });
+        } else {
+          applyPromotedValueToTarget(inner, -1, name, value, subgraphMap, nodeTypes);
+          markHostFed(inner, name);
+        }
+        // Whatever the host holds replaces a link made inside the subgraph.
+        for (let i = internalLinks.length - 1; i >= 0; i--) {
+          if (internalLinks[i].target_id === inner.id && internalLinks[i].target_slot === slot) internalLinks.splice(i, 1);
+        }
+      }
+      if (relayed.length) {
+        const key = (subgraph.inputs?.length ?? 0) + parentSlot;
+        inputSlotMap.set(parentSlot, key);
+        inputTargets.set(key, relayed);
+      }
+    });
+
+    // A group whose selector is fed from outside, with no child linked here, is
+    // one this host does not own: stock removes the children of a node whose
+    // selector is connected (dynamicWidgets ownsChildren), so none are sent.
+    // A subgraph node inside remembers which of its inputs this level feeds,
+    // since no link remains to show it when that node is expanded in turn.
+    for (const targets of inputTargets.values()) {
+      for (const target of targets) {
+        const inner = clonedById.get(target.target_id) as SuppressedGroupNode | undefined;
+        const name = inner?.inputs?.[target.target_slot]?.name;
+        if (inner && name && subgraphMap.has(inner.type)) inner.fed_inputs = [...(inner.fed_inputs ?? []), name];
+      }
+    }
+    const fed = (node as SuppressedGroupNode).fed_inputs ?? [];
+    (node.inputs ?? []).forEach((input) => {
+      if ((input.link == null && !fed.includes(input.name)) || (node.inputs ?? []).some((child) => child.link != null && child.name.startsWith(`${input.name}.`))) return;
+      const boundarySlot = subgraph.inputs?.findIndex((entry) => entry.name === input.name) ?? -1;
+      for (const target of inputTargets.get(boundarySlot) ?? []) {
+        const inner = clonedById.get(target.target_id) as SuppressedGroupNode | undefined;
+        const name = inner?.inputs?.[target.target_slot]?.name;
+        if (!inner || !name || subgraphMap.has(inner.type)) continue;
+        if (inner.inputs.some((child) => child.link != null && child.name.startsWith(`${name}.`))) continue;
+        inner.unowned_groups = [...(inner.unowned_groups ?? []), name];
+      }
+    });
+
     placeholderData.set(node.id, {
       inputSlotMap,
       outputSlotMap,
       inputTargets,
       outputSources,
+      passThroughs,
       internalLinks
     });
   }
@@ -509,78 +671,77 @@ function expandWorkflowSubgraphsOnce(
   const placeholderInputType = (placeholderId: number, slot: number) =>
     String(placeholderNodes.find((node) => node.id === placeholderId)?.inputs?.[slot]?.type ?? '');
 
+  type Source = { origin_id: number; origin_slot: number; type: string };
+
+  /**
+   * The nodes of this level that feed a link leaving `originId`. An output
+   * wired straight to an input resolves through the host's own input: whatever
+   * is connected to it, else the value of its widget
+   * (ExecutableNodeDTO.resolvePassThroughOutput).
+   */
+  const resolveSources = (originId: number, originSlot: number, type: string, seen = new Set<string>()): Source[] => {
+    if (!placeholderIds.has(originId) || keptIds.has(originId)) return [{ origin_id: originId, origin_slot: originSlot, type }];
+    const data = placeholderData.get(originId);
+    const outputSlot = data?.outputSlotMap.get(originSlot);
+    if (!data || outputSlot === undefined) return [];
+    const inputSlot = data.passThroughs.get(outputSlot);
+    if (inputSlot === undefined) return data.outputSources.get(outputSlot) ?? [];
+
+    const key = `${originId}:${outputSlot}`;
+    if (seen.has(key)) return [];
+    seen.add(key);
+    const node = placeholderNodes.find((entry) => entry.id === originId)!;
+    const subgraph = subgraphMap.get(node.type)!;
+    const boundaryInput = subgraph.inputs?.[inputSlot];
+    if (!boundaryInput) return [];
+    const hostSlot = [...data.inputSlotMap].find(([, boundarySlot]) => boundarySlot === inputSlot)?.[0];
+    const hostInput = hostSlot === undefined ? undefined : node.inputs?.[hostSlot];
+    if (hostInput?.link != null) {
+      const link = baseLinks.find((entry) => entry[0] === hostInput.link);
+      return link ? resolveSources(link[1], link[2], link[5], seen) : [];
+    }
+    const widgetIndex = getPlaceholderValueIndexForBoundarySlot(node, subgraph, inputSlot, nodeTypes, subgraphMap);
+    if (widgetIndex === null || !boundaryInput.name) return [];
+    // The host input has a widget, and so a value, only when the boundary input
+    // also reaches a widget inside; a bare wire through sends nothing, whatever
+    // the file holds for it.
+    const interior = resolveInnerBoundaryValue(node, boundaryInput.name, workflow, nodeTypes);
+    if (interior === undefined) return [];
+    const value = resolvePromotedInlineValue(node, hostInput ?? {
+      name: boundaryInput.name, type: String(boundaryInput.type ?? ''), link: null,
+      localized_name: boundaryInput.localized_name,
+    }, widgetIndex) ?? interior;
+    return [{ origin_id: addValueSource(boundaryInput, value).id, origin_slot: 0, type: String(boundaryInput.type ?? '') }];
+  };
+
   for (const link of baseLinks) {
     const [, originId, originSlot, targetId, targetSlot, type] = link;
     const originIsPlaceholder = placeholderIds.has(originId);
     const targetIsPlaceholder = placeholderIds.has(targetId);
     const carriedType = getBoundaryLinkType(link);
 
-    if (!originIsPlaceholder && !targetIsPlaceholder) {
-      rawLinks.push({
-        origin_id: originId,
-        origin_slot: originSlot,
-        target_id: targetId,
-        target_slot: targetSlot,
-        type,
-        boundaryType: carriedType
-      });
-      continue;
-    }
-
-    if (originIsPlaceholder && targetIsPlaceholder) {
-      const originData = placeholderData.get(originId);
-      const targetData = placeholderData.get(targetId);
-      const mappedOriginSlot = originData?.outputSlotMap.get(originSlot);
-      const mappedTargetSlot = targetData?.inputSlotMap.get(targetSlot);
-      if (mappedOriginSlot === undefined || mappedTargetSlot === undefined) continue;
-      const sources = originData?.outputSources.get(mappedOriginSlot) ?? [];
-      const targets = targetData?.inputTargets.get(mappedTargetSlot) ?? [];
-      for (const source of sources) {
-        for (const target of targets) {
-          rawLinks.push({
-            origin_id: source.origin_id,
-            origin_slot: source.origin_slot,
-            target_id: target.target_id,
-            target_slot: target.target_slot,
-            type: source.type,
-            boundaryType: carriedType ?? placeholderInputType(targetId, targetSlot)
-          });
-        }
-      }
-      continue;
-    }
-
-    if (originIsPlaceholder) {
-      const originData = placeholderData.get(originId);
-      const mappedSlot = originData?.outputSlotMap.get(originSlot);
-      if (mappedSlot === undefined) continue;
-      const sources = originData?.outputSources.get(mappedSlot) ?? [];
-      for (const source of sources) {
-        rawLinks.push({
-          origin_id: source.origin_id,
-          origin_slot: source.origin_slot,
-          target_id: targetId,
-          target_slot: targetSlot,
-          type: source.type,
-          boundaryType: carriedType
-        });
-      }
-      continue;
-    }
-
+    let targets: Array<{ target_id: number; target_slot: number; type?: string }> = [
+      { target_id: targetId, target_slot: targetSlot },
+    ];
     if (targetIsPlaceholder) {
       const targetData = placeholderData.get(targetId);
       const mappedSlot = targetData?.inputSlotMap.get(targetSlot);
-      if (mappedSlot === undefined) continue;
-      const targets = targetData?.inputTargets.get(mappedSlot) ?? [];
+      targets = [
+        ...(keptIds.has(targetId) ? targets : []),
+        ...(mappedSlot === undefined ? [] : targetData?.inputTargets.get(mappedSlot) ?? []),
+      ];
+    }
+    if (targets.length === 0) continue;
+
+    for (const source of resolveSources(originId, originSlot, type)) {
       for (const target of targets) {
         rawLinks.push({
-          origin_id: originId,
-          origin_slot: originSlot,
+          origin_id: source.origin_id,
+          origin_slot: source.origin_slot,
           target_id: target.target_id,
           target_slot: target.target_slot,
-          type: target.type,
-          boundaryType: carriedType ?? placeholderInputType(targetId, targetSlot)
+          type: originIsPlaceholder ? source.type : target.type ?? type,
+          boundaryType: carriedType ?? (targetIsPlaceholder ? placeholderInputType(targetId, targetSlot) : undefined),
         });
       }
     }

@@ -1,6 +1,7 @@
 import type { AssetSource } from '@/api/client';
 import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
 import { getWidgetIndexForInput } from '@/utils/seedUtils';
+import { restoreWidgetValues } from '@/utils/restoreWidgetValues';
 
 // A LoadImage node together with the scope it lives in (null = root, otherwise
 // the owning subgraph definition id), so we can locate it again inside a clone.
@@ -35,7 +36,8 @@ export function cloneWithImage(
   target: LoadImageTarget,
   imageValue: string,
 ): Workflow | null {
-  const clone = structuredClone(workflow);
+  // A file's saved values are restored before the image goes into one.
+  const clone = structuredClone(restoreWidgetValues(workflow, nodeTypes));
   const node =
     target.subgraphId == null
       ? clone.nodes.find((n) => n.id === target.node.id)

@@ -12,5 +12,5 @@ export function getWorkflowForPersistence(
   const nodeTypes = useWorkflowStore.getState().nodeTypes;
   const synced = nodeTypes ? syncWiredNumberValues(canonicalWorkflow, nodeTypes) : canonicalWorkflow;
   const stripped = stripWorkflowClientMetadata(synced);
-  return validateAndNormalizeWorkflow(stripped);
+  return validateAndNormalizeWorkflow(stripped, nodeTypes);
 }

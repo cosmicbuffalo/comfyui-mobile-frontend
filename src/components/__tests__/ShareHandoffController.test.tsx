@@ -6,10 +6,10 @@ import { makeLocationPointer } from '@/utils/mobileLayout';
 import { useWorkflowStore } from '@/hooks/useWorkflow';
 import { useWorkflowErrorsStore } from '@/hooks/useWorkflowErrors';
 import { ShareHandoffController } from '@/components/ShareHandoffController';
-import { NATIVE_APP_UA_MARKER } from '@/utils/nativeApp';
+import { IOS_APP_UA_MARKER } from '@/utils/nativeApp';
 
 const WEB_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Safari/605.1.15';
-const APP_UA = `${WEB_UA} ${NATIVE_APP_UA_MARKER}/1.0`;
+const APP_UA = `${WEB_UA} ${IOS_APP_UA_MARKER}/1.0`;
 
 function setUserAgent(value: string) {
   Object.defineProperty(navigator, 'userAgent', { configurable: true, value });

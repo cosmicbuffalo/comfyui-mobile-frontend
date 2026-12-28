@@ -6,7 +6,7 @@ import { applyPrimitiveToGraph } from '@/utils/primitiveWriteThrough';
 import { DEFAULT_SPECIAL_SEED_RANGE, findSeedWidgetIndex } from '@/utils/seedUtils';
 import { getComboOptions, isMultiSelectCombo } from '@/utils/workflowInputs/comboValues';
 import { getActiveNodeInputDefinitions } from '@/utils/workflowInputs/dynamicComboRebuild';
-import { roundStockFloat, snapStockInt, stockNumberWidgetOptions } from '@/utils/workflowInputs/numberWidgetOptions';
+import { snapStockFloatStep, snapStockInt, stockNumberWidgetOptions } from '@/utils/workflowInputs/numberWidgetOptions';
 import { primitiveWidgetSpec } from './wiredNumbers';
 import { getNodeWidgetIndexMap, valueControlSlotCount } from '@/utils/workflowInputs/widgetSlots';
 
@@ -22,7 +22,7 @@ const MODES = new Set<string>(['fixed', 'increment', 'increment-wrap', 'decremen
 const SAFE_INTEGER_MAX = 1125899906842624;
 const SAFE_INTEGER_MIN = -1125899906842624;
 
-/** computeNextNumberValue, then the widget callback useIntWidget / useFloatWidget give it. */
+/** Stock's next number for a control, as its widget then holds it: a FLOAT snapped before the clamp, an INT after. */
 export function nextStockNumber(
   type: 'INT' | 'FLOAT',
   inputOptions: Record<string, unknown> | undefined,
@@ -45,8 +45,9 @@ export function nextStockNumber(
     case 'decrement': next -= step2; break;
     case 'randomize': next = Math.floor(random() * ((max - min) / step2)) * step2 + min; break;
   }
+  if (type === 'FLOAT') next = snapStockFloatStep(next, inputOptions);
   next = Math.min(Math.max(next, min), max);
-  if (type === 'FLOAT') return roundStockFloat(next, options);
+  if (type === 'FLOAT') return next;
   return snapStockInt(next, step2, rawMin);
 }
 

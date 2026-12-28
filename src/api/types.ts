@@ -57,6 +57,7 @@ export interface WorkflowGroup {
 
 export interface WorkflowSubgraphLink {
   id: number;
+  parentId?: number;
   origin_id: number;
   origin_slot: number;
   target_id: number;
@@ -99,6 +100,7 @@ export interface WorkflowSubgraphDefinition {
   nodes: WorkflowNode[];
   groups?: WorkflowGroup[];
   links: WorkflowSubgraphLink[];
+  floatingLinks?: WorkflowSubgraphLink[];
   extra?: Record<string, unknown>;
 }
 
@@ -123,6 +125,7 @@ export interface Workflow {
   state?: WorkflowGraphState;
   nodes: WorkflowNode[];
   links: WorkflowLink[];
+  floatingLinks?: WorkflowSubgraphLink[];
   groups: WorkflowGroup[];
   config: Record<string, unknown>;
   definitions?: {

@@ -50,7 +50,8 @@ function digestNode(type: string, typeDef: NodeTypeDefinition) {
     const workflow: Workflow = { nodes: [node], links: [], groups: [], last_node_id: 1, last_link_id: 0, config: {}, extra: {}, version: 0.4 };
     return {
       widgets: node.widgets_values,
-      sockets: node.inputs.map(input => [input.name, input.type]),
+      // The Autogrow controller socket is a deliberate addition (stock saves it).
+      sockets: node.inputs.filter(input => input.type !== 'COMFY_AUTOGROW_V3').map(input => [input.name, input.type]),
       active: getActiveNodeInputDefinitions(typeDef, node).map(input => [input.qualifiedName, input.widgetIndex, input.connected]),
       widgetDefinitions: getWidgetDefinitions(nodeTypes, node).map(widget => [widget.name, widget.type, widget.widgetIndex]),
       prompt: buildWorkflowPromptInputs(workflow, nodeTypes, node, type, new Set([1]), null),
@@ -86,6 +87,8 @@ describe.each(VERSIONS)('ComfyUI core %s', version => {
     // CURVE goes out in stock's typed wrapper, as stock 1.58.5 does. A
     // DynamicCombo child named seed gets no control slot: stock knows it as
     // `parent.seed`, which its seed/noise_seed convention does not match.
+    // Save GLB and Preview 3D send the `image` widget stock adds beside their
+    // schema, and Load3D its buttons' values.
     const correctionDir = process.env.LEGACY_CORE_CORRECTIONS_DIR;
     if (correctionDir) {
       const corrections = Object.fromEntries(Object.keys(original).filter(type => JSON.stringify(digest[type]) !== JSON.stringify(original[type])).map(type => [type, digest[type]]));
@@ -101,7 +104,7 @@ describe.each(VERSIONS)('ComfyUI core %s', version => {
     };
     for (const type of Object.keys(corrections)) {
       const spec = JSON.stringify(objectInfo[type].input);
-      expect(type === 'WebcamCapture' || /COMFY_AUTOGROW_V3|RESOLUTION_PREVIEW|COMFY_MATCHTYPE_V3|"LOAD_3D"|"CURVE"|COMFY_DYNAMICCOMBO_V3/.test(spec) || /"control_after_generate":(true|")/.test(spec) || onlyDropsLoras(type)).toBe(true);
+      expect(type === 'WebcamCapture' || type === 'SaveGLB' || type === 'Preview3D' || /COMFY_AUTOGROW_V3|RESOLUTION_PREVIEW|COMFY_MATCHTYPE_V3|"LOAD_3D"|"CURVE"|COMFY_DYNAMICCOMBO_V3/.test(spec) || /"control_after_generate":(true|")/.test(spec) || onlyDropsLoras(type)).toBe(true);
     }
     const baseline = { ...original, ...corrections };
     expect(Object.keys(digest)).toEqual(Object.keys(baseline));

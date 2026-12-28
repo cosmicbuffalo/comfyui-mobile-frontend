@@ -1,3 +1,5 @@
+import { dedupeSubgraphNodeIds } from '@/utils/dedupeSubgraphNodeIds';
+import { normalizeConfiguredTopology } from '@/utils/normalizeConfiguredTopology';
 import { restoreSchemaWidgetInputs } from '@/utils/restoreSchemaWidgetInputs';
 import { buildPromptMetadata } from '@/utils/promptMetadata';
 import type { NodeTypes, Workflow } from '@/api/types';
@@ -6,7 +8,8 @@ import { buildMissingNodePromptInputs, buildWorkflowPromptInputs, getNodeWidgetI
 import { isHostedVirtualNode, isUninstalledNodeType } from '@/utils/missingNodes';
 import { isRelayNode } from '@/utils/setGetNodes';
 import { addUseEverywhereLinks, isUseEverywhereNode } from '@/utils/useEverywhere';
-import { validateAndNormalizeWorkflow } from '@/utils/workflowValidator';
+import { validateForUse } from '@/utils/workflowValidator';
+import { restoreWidgetValues } from '@/utils/restoreWidgetValues';
 import { getComfySettings } from '@/api/comfySettingsClient';
 import { syncWiredNumberValues } from '@/utils/wiredNumbers';
 import { afterPackWidgetsQueued } from '@/utils/packAfterQueued';
@@ -153,9 +156,9 @@ export function buildPromptFromWorkflow(
 ): Record<string, unknown> {
   // Repair link/slot consistency before building the prompt — the prompt is
   // built from inputs[].link, so a stale link would silently drop a branch.
-  const restored = restoreSchemaWidgetInputs(workflow, nodeTypes);
+  const restored = restoreSchemaWidgetInputs(restoreWidgetValues(normalizeConfiguredTopology(dedupeSubgraphNodeIds(workflow)), nodeTypes), nodeTypes);
   const synced = syncWiredNumberValues(restored, nodeTypes, node => node.type === 'PrimitiveNode');
-  const validated = validateAndNormalizeWorkflow(synced, nodeTypes);
+  const validated = validateForUse(synced, nodeTypes);
 
   // Expand subgraph placeholders to flat prompt keys (e.g. "50:7"), once Use
   // Everywhere's broadcasts are links like UE makes them at queue time.

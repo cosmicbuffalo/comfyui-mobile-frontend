@@ -1,3 +1,4 @@
+import { createLinkIdAllocator } from '@/utils/idAllocation';
 import type {
   NodeTypes,
   Workflow,
@@ -89,16 +90,6 @@ function proxyTuples(node: WorkflowNode): ProxyTuple[] {
 function readQuarantine(node: WorkflowNode): QuarantineEntry[] {
   const raw = (node.properties as Record<string, unknown> | undefined)?.[QUARANTINE_PROPERTY];
   return Array.isArray(raw) ? (raw as QuarantineEntry[]) : [];
-}
-
-/** Every link id in the file — interior ids share the root's allocator. */
-function nextLinkId(workflow: Workflow): number {
-  let max = workflow.last_link_id ?? 0;
-  for (const link of workflow.links ?? []) max = Math.max(max, link[0]);
-  for (const definition of workflow.definitions?.subgraphs ?? []) {
-    for (const link of definition.links ?? []) max = Math.max(max, link.id);
-  }
-  return max + 1;
 }
 
 /** LiteGraph's nextUniqueName. */
@@ -339,16 +330,16 @@ function planPrimitiveBypass(
 function bypassPrimitive(
   definition: WorkflowSubgraphDefinition,
   plan: PrimitiveBypassPlan,
-  firstLinkId: number,
-): { slot: number; linkCount: number } {
+  mintLinkId: () => number,
+): number {
   const { primitive, targets, type } = plan;
   const title = primitive.title || PRIMITIVE_CLASS_TITLE;
   const baseName = title !== PRIMITIVE_NODE_TYPE ? title : plan.widgetName;
   const inputs = definition.inputs ?? [];
   const name = uniqueBoundaryName(new Set(inputs.map((slot) => slot.name ?? '')), baseName);
   const slotIndex = inputs.length;
-  const newLinks = targets.map((target, index) => ({
-    id: firstLinkId + index,
+  const newLinks = targets.map((target) => ({
+    id: mintLinkId(),
     origin_id: SUBGRAPH_INPUT_NODE_ID,
     origin_slot: slotIndex,
     target_id: target.nodeId,
@@ -374,7 +365,7 @@ function bypassPrimitive(
       return linkId === undefined ? input : { ...input, link: linkId };
     });
   }
-  return { slot: slotIndex, linkCount: newLinks.length };
+  return slotIndex;
 }
 
 /**
@@ -386,7 +377,7 @@ function promoteToBoundary(
   definition: WorkflowSubgraphDefinition,
   innerNodeId: number,
   widgetName: string,
-  linkId: number,
+  mintLinkId: () => number,
   nodeTypes: NodeTypes | null,
 ): number | null {
   const inner = (definition.nodes ?? []).find((node) => node.id === innerNodeId);
@@ -401,6 +392,7 @@ function promoteToBoundary(
   // A widget with no input slot behind it (a value control) cannot be wired.
   if (inputIndex < 0) return null;
 
+  const linkId = mintLinkId();
   const inputs = definition.inputs ?? [];
   const taken = new Set(inputs.map((slot) => slot.name ?? ''));
   const slotIndex = inputs.length;
@@ -486,7 +478,7 @@ export function migrateProxyWidgets(
   const nextDefinitions = next.definitions!.subgraphs!;
   const byId = new Map(nextDefinitions.map((definition) => [definition.id, definition]));
   const subgraphIds = new Set(byId.keys());
-  let linkId = nextLinkId(next);
+  const linkIds = createLinkIdAllocator(next);
 
   // Every instance applies its widgets_values positionally at configure time,
   // before any flush has changed a definition.
@@ -575,12 +567,11 @@ export function migrateProxyWidgets(
           break;
         }
         case 'createSubgraphInput': {
-          const slot = promoteToBoundary(definition, plan.innerNodeId, plan.widgetName, linkId, nodeTypes);
+          const slot = promoteToBoundary(definition, plan.innerNodeId, plan.widgetName, linkIds.mint, nodeTypes);
           if (slot === null) {
             quarantineFor(entry, 'missingSubgraphInput');
             break;
           }
-          linkId += 1;
           applyValue(slot, entry);
           report.created += 1;
           break;
@@ -603,8 +594,7 @@ export function migrateProxyWidgets(
         for (const entry of cohort) quarantineFor(entry, 'primitiveBypassFailed');
         continue;
       }
-      const { slot, linkCount } = bypassPrimitive(definition, plan, linkId);
-      linkId += linkCount;
+      const slot = bypassPrimitive(definition, plan, linkIds.mint);
       report.created += 1;
       const withValue = cohort.find((entry) => !entry.isHole);
       if (withValue) applyValue(slot, withValue);
@@ -649,6 +639,6 @@ export function migrateProxyWidgets(
     node.widgets_values = values.map((value) => (value === undefined ? null : value));
   }
 
-  next.last_link_id = Math.max(next.last_link_id ?? 0, linkId - 1);
+  next.last_link_id = linkIds.last;
   return { workflow: next, report };
 }

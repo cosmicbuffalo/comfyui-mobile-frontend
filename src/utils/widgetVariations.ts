@@ -1,4 +1,16 @@
-import type { Workflow } from '@/api/types';
+import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
+import { findSubgraph } from '@/utils/canonicalWorkflowOps';
+import { HOST_CHILD_INDEX } from '@/utils/hostGroups';
+import {
+  getInputWidgetDefinitions,
+  getSubgraphBoundaryWidgetSlots,
+  getSubgraphDefinitionsMap,
+  getWidgetDefinitions,
+} from '@/utils/widgetDefinitions';
+import { updateNodeWidgetValues } from '@/hooks/useWorkflow/layoutOps';
+import { applyPrimitiveToGraph } from '@/utils/primitiveWriteThrough';
+import { insertPickerFor } from '@/utils/wildcardWidgets';
+import type { ProxyWidgetRoute } from '@/utils/widgetDefinitions';
 import { DYNAMIC_COMBO_V3, getComboOptions, isComboType, isMultiSelectCombo } from '@/utils/workflowInputs';
 
 /**
@@ -11,6 +23,10 @@ export interface WidgetVariationTarget {
   nodeId: number;
   subgraphId: string | null;
   widgetIndex: number;
+  /** Names the value on a node that keeps its values by name. */
+  widgetName?: string;
+  /** Set for a placeholder row whose value lives on an inner node. */
+  proxy?: ProxyWidgetRoute;
 }
 
 /** A target plus the chosen values, one enqueued run each. */
@@ -36,6 +52,8 @@ export function variationOptionsFor(
   if (String(type).toUpperCase() === DYNAMIC_COMBO_V3) return [];
   const inputOptions = options && !Array.isArray(options) ? options : undefined;
   if (isMultiSelectCombo(inputOptions)) return [];
+  // Nothing to sweep where the value is not sent, or the list only types into another box.
+  if (inputOptions?.__hostGroupChildUnsent || insertPickerFor(options)) return [];
   const typeOrOptions = Array.isArray(options) ? options : type;
   if (!isComboType(typeOrOptions)) return [];
   // Duplicates would silently queue the same run twice; ComfyUI itself does not
@@ -62,29 +80,45 @@ export function formatVariationValue(value: unknown): string {
 }
 
 /**
+ * Whether the node has a widget at this index. A saved array can stop short of
+ * one (a subgraph node often ships none at all), so its length does not say.
+ */
+function hasWidgetAt(workflow: Workflow, node: WorkflowNode, index: number, nodeTypes: NodeTypes | null): boolean {
+  if (index < 0) return false;
+  if (index >= HOST_CHILD_INDEX) return Boolean(node.inputs[index - HOST_CHILD_INDEX]);
+  if (node.widgets_values && !Array.isArray(node.widgets_values)) return true;
+  if (index < (node.widgets_values?.length ?? 0)) return true;
+  const definition = findSubgraph(workflow, node.type);
+  if (definition) return index < getSubgraphBoundaryWidgetSlots(definition, nodeTypes, getSubgraphDefinitionsMap(workflow)).length;
+  return [...getWidgetDefinitions(nodeTypes, node), ...getInputWidgetDefinitions(nodeTypes, node)]
+    .some((widget) => widget.widgetIndex === index);
+}
+
+/**
  * Clone `workflow` with the target widget set to `value` and everything else —
- * seeds included — left exactly as it is. Returns null when the node or its
- * widget list can't be resolved, so the caller can skip that run rather than
- * queue a workflow that silently kept the old value.
+ * seeds included — left exactly as it is. The write is the card's own, so it
+ * lands wherever an edit would. Returns null when the node can't be resolved,
+ * so the caller can skip that run rather than queue a workflow that silently
+ * kept the old value.
  */
 export function applyWidgetVariation(
   workflow: Workflow,
   target: WidgetVariationTarget,
   value: unknown,
+  nodeTypes: NodeTypes | null = null,
 ): Workflow | null {
   const clone = structuredClone(workflow);
-  const node =
-    target.subgraphId == null
-      ? clone.nodes.find((n) => n.id === target.nodeId)
-      : clone.definitions?.subgraphs
-          ?.find((sg) => sg.id === target.subgraphId)
-          ?.nodes.find((n) => n.id === target.nodeId);
-  if (!node) return null;
-  if (!Array.isArray(node.widgets_values)) return null;
-  if (target.widgetIndex < 0 || target.widgetIndex >= node.widgets_values.length) return null;
+  const { subgraphId, nodeId, widgetIndex, widgetName } = target.proxy
+    ? { subgraphId: target.proxy.subgraphId, nodeId: target.proxy.innerNodeId,
+        widgetIndex: target.proxy.innerWidgetIndex, widgetName: target.proxy.innerWidgetName }
+    : target;
+  const nodes = subgraphId == null
+    ? clone.nodes
+    : clone.definitions?.subgraphs?.find((sg) => sg.id === subgraphId)?.nodes;
+  const at = nodes?.findIndex((n) => n.id === nodeId) ?? -1;
+  if (!nodes || at < 0 || !hasWidgetAt(clone, nodes[at]!, widgetIndex, nodeTypes)) return null;
 
-  const values = [...node.widgets_values];
-  values[target.widgetIndex] = value;
-  node.widgets_values = values;
-  return clone;
+  nodes[at] = updateNodeWidgetValues(nodes[at]!, widgetIndex, value, widgetName, { workflow, nodeTypes });
+  // As an edit does: a primitive's value is its targets' value.
+  return widgetIndex === 0 ? applyPrimitiveToGraph(clone, subgraphId, nodeId, nodeTypes) : clone;
 }

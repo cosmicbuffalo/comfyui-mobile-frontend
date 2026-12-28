@@ -150,7 +150,7 @@ describe('the new 3D nodes', () => {
     expect(getWidgetDefinitions({ Load3D: load3d }, n).map(w => [w.name, w.widgetIndex, w.value]))
       .toEqual([['width', 5, 800], ['height', 6, 600]]);
     const inputs = buildWorkflowPromptInputs(workflow(n), { Load3D: load3d }, n, n.type, new Set([1]), null);
-    expect(inputs).toEqual({ model_file: '3d/a.glb', image: '', width: 800, height: 600 });
+    expect(inputs).toEqual({ model_file: '3d/a.glb', 'upload 3d model': 'upload3dmodel', 'upload extra resources': 'uploadExtraResources', clear: 'clear', image: '', width: 800, height: 600 });
   });
 
   it('still reads a Load3D saved without the buttons in schema order', () => {

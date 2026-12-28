@@ -1,3 +1,5 @@
+import { fedGroups } from '@/utils/fedGroupSlots';
+import type { SuppressedGroupNode } from '@/utils/hostGroups';
 import { isHostedVirtualNode } from '@/utils/missingNodes';
 import type { Workflow, WorkflowNode, NodeTypes } from '@/api/types';
 import { BOUNDARY_VALUE_NODE, getBoundaryLinkType } from '@/utils/boundaryLinkTypes';
@@ -5,8 +7,10 @@ import { branchInputNames } from '../branchNode';
 import { extractLoraList, findLoraListIndex, isLoraList, isLoraManagerNodeType, isPowerLoraLoaderNodeType } from '@/utils/loraManager';
 import { isPowerPuterNodeType, readPowerPuterWidgets, toPowerPuterOutputsValue, POWER_PUTER_CODE_WIDGET, POWER_PUTER_OUTPUTS_WIDGET } from '@/utils/powerPuter';
 import { extractTriggerWordList, extractTriggerWordListLoose, isTriggerWordList, extractTriggerWordMessage, findTriggerWordListIndex, findTriggerWordMessageIndex, isTriggerWordToggleNodeType } from '@/utils/triggerWordToggle';
-import { getComboOptions, isComboType, isMultiSelectCombo, normalizeWidgetValue, sentComboValue } from './comboValues';
+import { getComboOptions, isComboType, isMultiSelectCombo, sentComboValue } from './comboValues';
+import { coerceRestoredWidgetValue } from './coerceRestoredWidgetValue';
 import { getActiveNodeInputDefinitions } from './dynamicComboRebuild';
+import { walkWidgetSlots } from './widgetSlotWalk';
 import { getDefaultWidgetValue, isOmittedFromPrompt, isUnsavedWidgetType, unsavedWidgetInitialValue } from './defaultInputs';
 import { applyTextReplacements, finalizeInputValue } from './textReplacements';
 import { processDynamicPrompt } from '@/utils/dynamicPrompts';
@@ -71,6 +75,11 @@ function findBypassInputSlot(
       typesConnect(String(input.type), targetType),
   );
   return compatible === -1 ? null : compatible;
+}
+
+/** An expanded node, with the names of its widgets a subgraph node's own value reaches. */
+export interface HostFedNode extends WorkflowNode {
+  host_fed_widgets?: string[];
 }
 
 /** A node output, or (`widgetInfo`) the value of a subgraph's host widget. */
@@ -333,7 +342,8 @@ export function buildWorkflowPromptInputs(
   };
   const typeDef = nodeTypes[classType];
   if (!typeDef?.input) {
-    withPrimitiveValues();
+    // Stock's stand-in for an uninstalled node has no widget to write into.
+    if (typeDef) withPrimitiveValues();
     // Power Puter's widgets are invisible to the schema walk below, so they are
     // appended unconditionally rather than being lost to this early return.
     appendPowerPuterInputs(node, classType, inputs);
@@ -376,6 +386,8 @@ export function buildWorkflowPromptInputs(
         : inputOptions?.widgetType === 'COMFY_BRANCH_INPUT_NAMES' ? branchInputNames(node) : value;
       // A widget with no saved slot (the node is older than the input) still
       // serializes the value stock creates it with.
+      // A null is the default too, unlike stock: released versions of this app
+      // padded skipped slots with it, and those files have to keep running.
       if (promptValue === undefined) {
         promptValue = getDefaultWidgetValue(typeOrOptions, inputOptions);
       }
@@ -384,7 +396,14 @@ export function buildWorkflowPromptInputs(
       if (isComboType(typeOrOptions)) {
         promptValue = sentComboValue(promptValue, getComboOptions(typeOrOptions, inputOptions), isMultiSelectCombo(inputOptions));
       } else {
-        promptValue = normalizeWidgetValue(promptValue, typeOrOptions);
+        // A load has converted these already; a value no load saw gets the same rules.
+        promptValue = coerceRestoredWidgetValue(typeOrOptions, inputOptions, promptValue);
+      }
+      // Stock sends the value a subgraph node holds as it is: the link from the
+      // boundary replaces what the widget inside serialized.
+      if ((node as HostFedNode).host_fed_widgets?.includes(qualifiedName)) {
+        inputs[qualifiedName] = promptValue;
+        continue;
       }
       if (inputOptions?.dynamicPrompts === true && typeof promptValue === 'string') {
         promptValue = processDynamicPrompt(promptValue);
@@ -466,9 +485,26 @@ export function buildWorkflowPromptInputs(
   appendVhsBatchManagerInputs(workflow, nodeTypes, node, classType, inputs);
   appendMxSliderInputs(node, classType, inputs);
   appendCustomComboInputs(node, classType, inputs);
+  append3dWidgetInputs(node, typeDef, classType, inputs);
   wrapArrayWidgetValues(inputs, linkKeys);
+  for (const group of [...((node as SuppressedGroupNode).unowned_groups ?? []), ...fedGroups(node)]) {
+    for (const name of Object.keys(inputs)) if (name.startsWith(`${group}.`)) delete inputs[name];
+  }
 
   return inputs;
+}
+
+/**
+ * Widgets stock's 3D extension adds beside the schema: Load 3D's buttons, sent
+ * with their fixed values, and the viewer of Save GLB and Preview 3D, which
+ * always reads as empty, whatever was saved.
+ */
+function append3dWidgetInputs(node: WorkflowNode, typeDef: NodeTypes[string], classType: string, inputs: Record<string, unknown>) {
+  if (classType === 'SaveGLB' || classType === 'Preview3D') inputs.image ??= '';
+  if (classType !== 'Load3D') return;
+  for (const slot of walkWidgetSlots(typeDef, node, (entry) => ({ value: entry.fallback }))) {
+    if (slot.kind === 'button') inputs[slot.name] = slot.fallback;
+  }
 }
 
 /**

@@ -28,6 +28,7 @@ import { buildNodeErrorsByItemKey } from './useWorkflow/nodeErrors';
 import { appendOasisPreviewResults } from '@/utils/nodeFrontendPreviews';
 import { kjPreviewNodeKey, updateKjPreview } from '@/utils/kjPreview';
 import { patchParkedSession } from './useWorkflow/writeTarget';
+import { recordModelOutput } from './useWorkflow/runRecords';
 import { resolvePreviewExposureHostKeys } from '@/utils/subgraphPreviewExposures';
 import type { WSMessage, WSStatusMessage, WSProgressMessage, WSExecutingMessage, WSExecutedMessage, HistoryOutputImage } from '@/api/types';
 import {
@@ -824,6 +825,10 @@ export function useWebSocket() {
           // the backend and appear in the Outputs panel via the history fetch.
           if (ctx.orphaned) break;
           const itemKeysForOutput = resolveNodeHierarchicalKeysForOutput(node, ctx);
+          // Stock writes a result only into the workflow that queued it.
+          if (output && useWorkflowStore.getState().promptToSession[prompt_id]) {
+            recordModelOutput(useWorkflowStore.setState, ctx.sessionId, itemKeysForOutput, output);
+          }
           if (Array.isArray(output?.dims)) {
             itemKeysForOutput.forEach(key => useWorkflowStore.getState().setNodeBoundingBoxResult(key, output, ctx.sessionId));
           }
