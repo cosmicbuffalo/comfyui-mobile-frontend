@@ -1,3 +1,4 @@
+import { createIdAllocator, createLinkIdAllocator } from '@/utils/idAllocation';
 import type {
   NodeTypes,
   Workflow,
@@ -22,7 +23,6 @@ import {
   getLinkTargetSlot,
   getLinkType,
   makeScopeLink,
-  maxLinkIdAcrossScopes,
   maxNodeIdAcrossScopes,
 } from '@/utils/canonicalWorkflowOps';
 
@@ -217,7 +217,7 @@ export function dissolveSubgraph(
   );
 
   let nextNodeId = maxNodeIdAcrossScopes(workflow) + 1;
-  let nextLinkId = maxLinkIdAcrossScopes(workflow) + 1;
+  const linkIds = createLinkIdAllocator(workflow);
   let nextGroupId = Math.max(0, ...parentGroups.map((g) => g.id)) + 1;
 
   const promotedNodes: WorkflowNode[] = [];
@@ -250,8 +250,9 @@ export function dissolveSubgraph(
       : (link as WorkflowSubgraphLink & { parentId?: number }).parentId;
   const innerReroutes = new Map<number, RerouteRecord>(defReroutes(target).map((r) => [r.id, r]));
   // Reroute ids are unique across the root and every subgraph, like node ids.
-  let nextRerouteId =
-    Math.max(0, ...rootReroutes.map((r) => r.id), ...defs.flatMap((sg) => defReroutes(sg).map((r) => r.id))) + 1;
+  const rerouteIds = createIdAllocator(workflow.state?.lastRerouteId);
+  for (const reroute of rootReroutes) rerouteIds.reserve(reroute.id);
+  for (const def of defs) for (const reroute of defReroutes(def)) rerouteIds.reserve(reroute.id);
   const promotedReroutes: RerouteRecord[] = [];
 
   interface InstanceData {
@@ -282,7 +283,7 @@ export function dissolveSubgraph(
 
     const rerouteIdMap = new Map<number, number>();
     for (const reroute of innerReroutes.values()) {
-      const mintedId = nextRerouteId++;
+      const mintedId = rerouteIds.mint();
       rerouteIdMap.set(reroute.id, mintedId);
       promotedReroutes.push({
         ...reroute,
@@ -500,7 +501,7 @@ export function dissolveSubgraph(
   const finalLinks: ScopeLink[] = [
     ...retainedLinks,
     ...rawNewLinks.map((raw) => {
-      const id = nextLinkId++;
+      const id = linkIds.mint();
       if (raw.chain.length > 0) newLinkChains.set(id, raw.chain);
       return makeScopeLink(
         id,
@@ -618,7 +619,7 @@ export function dissolveSubgraph(
     },
   };
 
-  nextWorkflow.last_link_id = Math.max(workflow.last_link_id ?? 0, nextLinkId - 1);
+  nextWorkflow.last_link_id = linkIds.last;
 
   return { workflow: nextWorkflow, groupIdMap };
 }

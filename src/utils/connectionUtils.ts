@@ -86,6 +86,12 @@ function collectNodesThatCanReach(
 }
 
 /**
+ * An Autogrow group's controller socket takes only a subgraph input, never a
+ * node's output (dynamicWidgets.ts onConnectInput).
+ */
+export const isGroupControllerType = (type: unknown) => type === 'COMFY_AUTOGROW_V3';
+
+/**
  * Check if two types are compatible.
  * Normalizes to uppercase, splits on commas, checks intersection.
  * "*" matches anything.
@@ -144,7 +150,7 @@ export function findCompatibleSourceNodes(
   if (!targetNode) return [];
 
   const input = targetNode.inputs[inputSlotIndex];
-  if (!input) return [];
+  if (!input || isGroupControllerType(input.type)) return [];
 
   const results: Array<{ node: WorkflowNode; outputIndex: number }> = [];
   const adjacency = buildAdjacency(workflow);
@@ -177,6 +183,8 @@ export function findCompatibleNodeTypesForInput(
 ): Array<{ typeName: string; def: NodeTypeDefinition; outputIndex: number }> {
   const results: Array<{ typeName: string; def: NodeTypeDefinition; outputIndex: number }> = [];
 
+  if (isGroupControllerType(inputType)) return results;
+
   for (const [typeName, def] of Object.entries(nodeTypes)) {
     if (!isNodeTypeShownInSearch(def)) continue;
     const outputs = def.output ?? [];
@@ -201,7 +209,7 @@ function getConnectableInputSlots(
     inputIndex,
     inputName: input.name,
     inputType: input.type,
-  }));
+  })).filter((input) => !isGroupControllerType(input.inputType));
 }
 
 /**
@@ -275,7 +283,7 @@ export function findCompatibleTargetNodesForOutput(
     for (let i = 0; i < (node.inputs?.length ?? 0); i += 1) {
       const input = node.inputs[i];
       materializedNames.add(input.name);
-      if (areTypesCompatible(output.type, input.type)) {
+      if (!isGroupControllerType(input.type) && areTypesCompatible(output.type, input.type)) {
         results.push({ node, inputIndex: i });
       }
     }

@@ -4,7 +4,7 @@ import { DYNAMIC_COMBO_V3, getDynamicComboSubInputs, hasFormatWidgets, orderedIn
 import { buildDefaultWidgetValues, getDefaultWidgetValue, getDynamicComboConnectionInputs, isUnsavedWidgetType, isViewportWidgetType, isWidgetBackedInput, isConnectionSocketInput } from './defaultInputs';
 import { getNodePropertyWidgetIndexMap, getWidgetValue, isRecord, valueControlSlotCount } from './widgetSlots';
 import { isDynamicGroup, groupRowCount, groupLimits, groupFields, getDynamicGroupSubInputs, type GroupRow, type DynamicGroupEdit } from './dynamicGroups';
-import { isAutogrow, autogrowInputs, editAutogrow, type AutogrowEdit } from './autogrow';
+import { isAutogrow, autogrowInputs, editAutogrow, reconcileAutogrowGroup, type AutogrowEdit } from './autogrow';
 import { isDataSocketType } from './socketTypes';
 
 export function occupiesWidgetSlot(
@@ -280,14 +280,14 @@ type NodeWithRemovedValues = WorkflowNode & { [REMOVED_VALUES]?: RemovedValues }
 
 const removedValuesKey = (inputName: string, option: unknown) => `${inputName}\u0000${String(option)}`;
 
-/** Keep one unconnected socket ready, without allocating the whole template. */
+/** A connection leaves one free member past the last linked one. */
 export function growAutogrowNode(node: WorkflowNode, typeDef: NodeTypeDefinition | undefined): WorkflowNode {
   if (!typeDef) return node;
   let next = node;
   for (const group of getActiveNodeInputDefinitions(typeDef, node).filter(d => isAutogrow(d.inputDef[0]))) {
-    const children = autogrowInputs(group.inputDef[1], group.qualifiedName, next);
-    if (children.some(child => next.inputs.find(input => input.name === child.qualifiedName)?.link == null)) continue;
-    next = editAutogrow(next, group.qualifiedName, group.inputDef[1], { add: true })?.node ?? next;
+    // A connected group has no members (addAutogrowGroup refuses).
+    if (next.inputs.find(input => input.name === group.qualifiedName)?.link != null) continue;
+    next = reconcileAutogrowGroup(next, group.qualifiedName, group.inputDef[1]);
   }
   return next;
 }

@@ -250,7 +250,8 @@ describe('what the demotion must NOT touch', () => {
     useWorkflowStore.getState().deleteNode(innerKey(100), false);
 
     const def = defById(SG);
-    expect((def.inputs ?? []).map((slot) => slot.name)).toEqual(['width', 'cfg', 'legacy_seed']);
+    // Kept, and sorted with the other input that has no widget, as stock does.
+    expect((def.inputs ?? []).map((slot) => slot.name)).toEqual(['width', 'legacy_seed', 'cfg']);
   });
 });
 

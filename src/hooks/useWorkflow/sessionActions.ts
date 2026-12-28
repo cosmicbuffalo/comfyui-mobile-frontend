@@ -21,11 +21,18 @@ import {addInputFileOptionToNodeTypes} from "@/utils/nodeTypeOptions";
 import {computeTidyWorkflowGeometry} from "@/utils/tidyLayout";
 import {isMarketingNote} from "@/utils/marketingNote";
 import {collectOasisPreviewIoIds, ensureOasisPreviewIoIds} from "@/utils/nodeFrontendPreviews";
-import {maxNodeIdAcrossScopes, maxRootLinkId} from "@/utils/canonicalWorkflowOps";
+import {createLinkIdAllocator} from "@/utils/idAllocation";
+import {maxNodeIdAcrossScopes} from "@/utils/canonicalWorkflowOps";
 import {normalizeSubgraphPlaceholders} from "@/utils/normalizeSubgraphPlaceholders";
+import {restoreWidgetValues, stripNamedWidgetValues} from "@/utils/restoreWidgetValues";
 import {isWorkflowModified} from "./signature";
 import {registerNodeOutputTypes} from "@/utils/workflowInputs/socketTypes";
 import {migrateProxyWidgets} from "@/utils/migrateProxyWidgets";
+import { restoreAutogrowInputs } from "@/utils/restoreAutogrowInputs";
+import { normalizeConfiguredTopology } from "@/utils/normalizeConfiguredTopology";
+import { dedupeSubgraphNodeIds } from "@/utils/dedupeSubgraphNodeIds";
+import { pruneDanglingSubgraphLinks } from "@/utils/pruneDanglingSubgraphLinks";
+import { orderSubgraphInputs } from "@/utils/orderSubgraphInputs";
 import {runRecord} from "@/utils/seedBump";
 import {materializeSubgraphTitles} from "@/utils/materializeSubgraphTitles";
 import {annotateWorkflowWithHierarchicalKeys, canonicalizeWorkflowHierarchicalKeys, collectGroupHierarchicalKeys, findSubgraphHierarchicalKey, hasLayoutGroupKeyMismatch, hasMissingHierarchicalKeys, layoutRecordFromPointerRecord, normalizeManuallyHiddenNodeKeys, normalizeMobileLayoutGroupKeys, normalizePointerBooleanRecord, normalizePointerCollapsedRecord, pointerCollapsedRecordFromLayoutRecord, pointerRecordFromLayoutRecord, reconcilePointerRegistry} from "@/utils/workflowHierarchy";
@@ -473,6 +480,9 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
     }
   }
   dropLinkJumpTrail();
+  // The file's saved values as stock would restore them, before anything
+  // below reads or writes a node's positional array.
+  workflow = restoreWidgetValues(workflow, get().nodeTypes);
   // Output metadata stores the authored workflow and the concrete API prompt
   // separately. Restore random (-1) seed widgets from the latter before any
   // cache keys, dirty baselines, seed modes, or layouts are derived.
@@ -626,12 +636,15 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
   // Always reset workflow error/popover state when switching workflows.
   useWorkflowErrorsStore.getState().clearNodeErrors();
 
+  // Stock settles shared node ids and competing links before it configures a graph.
+  const topology = normalizeConfiguredTopology(dedupeSubgraphNodeIds({ ...workflow, links: workflow.links ?? [] }));
+
   // Phase 2: Store canonical form directly — no expansion step.
   // Normalize workflow to ensure required fields exist. Strip any embedded
   // credit note so it never enters the in-app workflow (it's re-injected
   // into the embedded copy at execution time, and must stay invisible /
   // unselectable / undeletable in the mobile UI).
-  const normalizedNodes = normalizeWorkflowNodes(workflow.nodes).filter(
+  const normalizedNodes = normalizeWorkflowNodes(topology.nodes).filter(
     (node) => !isMarketingNote(node),
   );
 
@@ -639,13 +652,15 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
   // derives cache keys, layouts or the dirty baseline from them — ComfyUI does
   // the same in SubgraphNode.configure, and a serialized placeholder is
   // routinely a stale subset of its boundary.
-  const placeholderNormalized = materializeSubgraphTitles(
-    normalizeSubgraphPlaceholders(restoreSchemaWidgetInputs({
-      ...workflow,
+  const settled = materializeSubgraphTitles(
+    normalizeSubgraphPlaceholders(restoreAutogrowInputs(restoreSchemaWidgetInputs({
+      ...topology,
       nodes: normalizedNodes,
-      links: workflow.links ?? [],
-    } as Workflow, nodeTypes), nodeTypes),
+    } as Workflow, nodeTypes), nodeTypes), nodeTypes),
   );
+  // Once the slots have settled, and before the dirty baseline is taken.
+  const pruned = pruneDanglingSubgraphLinks(settled, topology, nodeTypes);
+  const placeholderNormalized = nodeTypes ? orderSubgraphInputs(pruned, nodeTypes) : pruned;
 
   const normalizedWorkflow: Workflow = {
     ...placeholderNormalized,
@@ -660,7 +675,7 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
       // would mint duplicate ids.
       maxNodeIdAcrossScopes({ ...workflow, nodes: normalizedNodes, last_node_id: 0 }),
     ),
-    last_link_id: Math.max(workflow.last_link_id ?? 0, maxRootLinkId(workflow)),
+    last_link_id: createLinkIdAllocator(workflow).last,
     version: workflow.version ?? 0.4,
   };
   const canonicalWorkflow = ensureOasisPreviewIoIds(
@@ -1075,6 +1090,8 @@ const setSavedWorkflow: WorkflowState["setSavedWorkflow"] = (
   // name) must stay hidden too, per "anything created from a hidden workflow
   // stays hidden".
   const wasHidden = isWorkflowHidden(session.workflowSource, session.currentFilename);
+  // The written copy carries a map per node; the open one keeps only the array.
+  workflow = stripNamedWidgetValues(workflow, state.nodeTypes);
   const workflowKey = buildWorkflowCacheKey(workflow, state.nodeTypes);
   const nextLayout = buildLayoutForWorkflow(
     workflow,
@@ -1152,14 +1169,18 @@ const setNodeTypes: WorkflowState["setNodeTypes"] = (types) => {
   // never marks the tab modified.
   // A legacy promoted-widget list that a load could not classify without the
   // definitions is migrated now, in the baseline too, so it is not an edit.
-  const withDefinitions = (wf: Workflow): Workflow => {
+  // Saved values of a node whose definition had not been seen are restored
+  // now, into both, so arriving definitions are never an edit.
+  const withDefinitions = (wf: Workflow, loaded?: Workflow | null): Workflow => {
     const migrated = migrateProxyWidgets(wf, types).workflow;
-    return migrated === wf ? wf : normalizeSubgraphPlaceholders(migrated, types);
+    // A host whose group children the file leaves out gets them now.
+    const normalized = normalizeSubgraphPlaceholders(migrated, types);
+    return orderSubgraphInputs(restoreWidgetValues(normalized, types, migrated === wf ? loaded : null), types);
   };
   // The migration mints ids, so a clean tab's baseline takes the migrated copy
   // rather than a second migration of its own.
   const migratePair = (wf: Workflow | null | undefined, original: Workflow | null | undefined) => {
-    const next = wf ? withDefinitions(wf) : wf;
+    const next = wf ? withDefinitions(wf, original) : wf;
     const clean = wf && original && !isWorkflowModified(wf, original);
     return { workflow: next, originalWorkflow: clean ? next : original ? withDefinitions(original) : original };
   };

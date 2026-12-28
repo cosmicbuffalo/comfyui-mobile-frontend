@@ -1,4 +1,5 @@
 import { resetDisconnectedPrimitiveNumber, updateWiredNumberConnection, syncWiredNumberValues } from '@/utils/wiredNumbers';
+import {feedsOwnedGroup} from "@/utils/hostGroups";
 import type {NodeTypes, Workflow, WorkflowGroup, WorkflowInput, WorkflowLink, WorkflowNode, WorkflowSubgraphLink} from "@/api/types";
 import { matchTypeTemplate } from '@/utils/matchType';
 import { getActiveNodeInputDefinitions } from '@/utils/workflowInputs/dynamicComboRebuild';
@@ -17,7 +18,7 @@ import {growAutogrowNode} from '@/utils/workflowInputs/dynamicComboRebuild';
 import { growSwitchSockets } from "@/utils/dynamicSwitchSockets";
 import {collectMoveIntoSubgraphTargets, subgraphTypesAddableIn} from "@/utils/moveIntoSubgraphTargets";
 import {nodeTypeStripsSeedControl} from "@/utils/seedUtils";
-import {areTypesCompatible, commonSlotType} from "@/utils/connectionUtils";
+import {areTypesCompatible, commonSlotType, isGroupControllerType} from "@/utils/connectionUtils";
 import {type ItemRef, type MobileLayout, type ContainerId, makeLocationPointer, parseLocationPointer, collectScopedMembership, scopedNodeKey, findItemInLayout, findTopmostMatchingItemInLayout, moveItemInLayout, removeNodeFromLayout, addNodeToLayout, placeLayoutItemAfter, placeLayoutItemBefore} from "@/utils/mobileLayout";
 import {clampPositionToGroup, getBottomPlacement, getBottomPlacementForScope, getPositionNearNode} from "@/utils/nodePositioning";
 import { resolveCurrentScope, resolveScopeForHierarchicalKey, resolveNodeByHierarchicalKey, getLinkId, getLinkOriginId, getLinkOriginSlot, getLinkTargetId, getLinkTargetSlot, getLinkType, makeScopeLink, maxNodeIdAcrossScopes, updateNodeInScope, findSubgraph, scopeGroups, scopeNodes } from "@/utils/canonicalWorkflowOps";
@@ -88,7 +89,6 @@ const deleteNode: WorkflowState["deleteNode"] = (
     return isOutgoing;
   });
 
-  let nextLastLinkId = scope.linkIdBase;
   const bridgeInputLinks = new Map<string, number>();
   const bridgeOutputLinks = new Map<string, number[]>();
   const bridgeLinks: (import('@/api/types').WorkflowLink | import('@/api/types').WorkflowSubgraphLink)[] = [];
@@ -105,9 +105,9 @@ const deleteNode: WorkflowState["deleteNode"] = (
 
       const inSourceNodeId = getLinkOriginId(sourceLink);
       const inSourceSlot = getLinkOriginSlot(sourceLink);
-      nextLastLinkId += 1;
+      const bridgeId = scope.linkIds.mint();
       const bridgeLink = makeScopeLink(
-        nextLastLinkId,
+        bridgeId,
         inSourceNodeId,
         inSourceSlot,
         outTargetNodeId,
@@ -118,11 +118,11 @@ const deleteNode: WorkflowState["deleteNode"] = (
       bridgeLinks.push(bridgeLink);
 
       const targetKey = `${outTargetNodeId}:${outTargetSlot}`;
-      bridgeInputLinks.set(targetKey, nextLastLinkId);
+      bridgeInputLinks.set(targetKey, bridgeId);
 
       const sourceKey = `${inSourceNodeId}:${inSourceSlot}`;
       const existing = bridgeOutputLinks.get(sourceKey) ?? [];
-      existing.push(nextLastLinkId);
+      existing.push(bridgeId);
       bridgeOutputLinks.set(sourceKey, existing);
     }
   }
@@ -204,7 +204,7 @@ const deleteNode: WorkflowState["deleteNode"] = (
     links: scope.subgraphId == null
       ? (newLinks as WorkflowLink[])
       : (newLinks as WorkflowSubgraphLink[]),
-    last_link_id: nextLastLinkId,
+    last_link_id: scope.linkIds.last,
   });
   // A delete inside a subgraph can orphan the boundary slot whose interior
   // link the node carried; the slot stays, demoted, values carried by name.
@@ -292,7 +292,7 @@ const connectNodes: WorkflowState["connectNodes"] = (
 
   const srcNode = resolveNodeByHierarchicalKey(scope.nodes, srcHierarchicalKey);
   const tgtNode = resolveNodeByHierarchicalKey(scope.nodes, tgtHierarchicalKey);
-  if (!srcNode || !tgtNode) return;
+  if (!srcNode || !tgtNode || isGroupControllerType(tgtNode.inputs[tgtSlot]?.type)) return;
   const targetDef = nodeTypes?.[tgtNode.type];
   const matchInput = targetDef && getActiveNodeInputDefinitions(targetDef, tgtNode).find(field => field.inputIndex === tgtSlot);
   if (matchInput && matchTypeTemplate(matchInput.inputDef) && !areTypesCompatible(srcNode.outputs[srcSlot]?.type, tgtNode.inputs[tgtSlot]?.type)) return;
@@ -304,7 +304,6 @@ const connectNodes: WorkflowState["connectNodes"] = (
     || inputType || outputType || type;
 
   let newLinks = [...scope.links];
-  let nextLastLinkId = scope.linkIdBase;
 
   // If target input already has a link, remove it first
   const existingLinkId = tgtNode.inputs[tgtSlot]?.link;
@@ -312,8 +311,7 @@ const connectNodes: WorkflowState["connectNodes"] = (
     newLinks = newLinks.filter((l) => getLinkId(l) !== existingLinkId);
   }
 
-  nextLastLinkId++;
-  const newLinkId = nextLastLinkId;
+  const newLinkId = scope.linkIds.mint();
   const newLink = makeScopeLink(newLinkId, srcNodeId, srcSlot, tgtNodeId, tgtSlot, linkType, scope.subgraphId);
   newLinks.push(newLink);
 
@@ -368,7 +366,7 @@ const connectNodes: WorkflowState["connectNodes"] = (
       if (Array.isArray(link)) { const updated: WorkflowLink = [...link]; updated[4] = slot; return updated; }
       return { ...link, target_slot: slot };
     }) as typeof scope.links,
-    last_link_id: nextLastLinkId,
+    last_link_id: scope.linkIds.last,
   });
   const updatedSource = newNodes.find(n => n.id === srcNodeId)!;
   const taken = srcSlot === 0 ? updateWiredNumberConnection(srcNode, updatedSource, nextWorkflow, nodeTypes) : updatedSource;
@@ -1432,6 +1430,8 @@ const popNodeOutToRoot: WorkflowState["popNodeOutToRoot"] = (itemKey) => {
   if (!workflow) return null;
   const identity = resolveNodeIdentityFromHierarchicalKey(workflow, itemKey);
   if (!identity?.subgraphId) return null;
+  // The host's group children could not follow the node out.
+  if (feedsOwnedGroup(workflow, identity.subgraphId, identity.nodeId)) return null;
 
   const popped = popNodeOutOfSubgraph(workflow, identity.subgraphId, identity.nodeId);
   if (!popped) return null;
@@ -1763,7 +1763,7 @@ const addNodeAndConnect: WorkflowState["addNodeAndConnect"] = (
   if (!targetNode) return null;
 
   const targetInput = targetNode.inputs[targetInputIndex];
-  if (!targetInput) return null;
+  if (!targetInput || isGroupControllerType(targetInput.type)) return null;
 
   const typeDef = nodeTypes[nodeType];
   if (!typeDef) return null;

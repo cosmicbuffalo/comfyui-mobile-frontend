@@ -399,7 +399,7 @@ describe('validateAndNormalizeWorkflow — root link garbage collection', () => 
 // ---------------------------------------------------------------------------
 
 describe('validateAndNormalizeWorkflow — widgets_values_named', () => {
-  it('strips the named widget-value mirror from root and subgraph nodes', () => {
+  it('never keeps a named copy that disagrees with the values it cannot name', () => {
     const rootNode = {
       ...makeNode(1),
       widgets_values: ['edited on mobile'],

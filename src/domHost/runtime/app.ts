@@ -11,6 +11,7 @@ import { LGraph, LGraphCanvas, LGraphNode, LLink, LiteGraphConstants, NODE_COLOR
 import { recordMissing, tracked } from './tracking';
 import { showContextMenu, closeAllContextMenus, showToast, showDialog, closeDialog } from './chrome';
 import { installRefusalWatch } from './refusals';
+import { customWidgetConstructors } from '@/utils/workflowInputs/socketTypes';
 import type { ExtensionRuntime } from './nodeClasses';
 
 export interface ComfyExtension {
@@ -26,7 +27,6 @@ export interface QueueHandlers {
 }
 
 const extensions: ComfyExtension[] = [];
-const customWidgetConstructors: Record<string, any> = {};
 let coreWidgetConstructors: Record<string, any> = {};
 
 /** ComfyWidgets, which lives with the stock module stand-ins. */

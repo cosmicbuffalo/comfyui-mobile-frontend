@@ -12,6 +12,8 @@ import { useQueueStore } from '@/hooks/useQueue';
 import { useWorkflowHiddenStore } from '@/hooks/useWorkflowHidden';
 import { resolveInputPathForFile } from '@/utils/filesystem';
 import { buildPromptFromWorkflow } from '@/utils/buildPromptFromWorkflow';
+import { applyViewportValues } from '@/utils/load3dPrompt';
+import { writeNamedWidgetValues } from '@/utils/restoreWidgetValues';
 import { collectScopedWorkflowNodes } from '@/utils/workflowNodes';
 import {
   cloneWithImage,
@@ -144,10 +146,11 @@ export function BulkProcessModal({ open, items, onClose, onComplete }: BulkProce
         const clone = cloneWithImage(selectedWorkflow, nodeTypes, selectedTarget, imageValue);
         if (!clone) throw new Error(t('Could not set the image on the chosen node.'));
         const prompt = buildPromptFromWorkflow(clone, nodeTypes);
+        await applyViewportValues(prompt, clone, nodeTypes);
         const response = await queuePrompt({
           prompt,
           client_id: clientId,
-          extra_data: { extra_pnginfo: { workflow: clone } },
+          extra_data: { extra_pnginfo: { workflow: writeNamedWidgetValues(clone, nodeTypes) } },
         });
         if (response.prompt_id) registerLocalPrompt(response.prompt_id);
         queued += 1;

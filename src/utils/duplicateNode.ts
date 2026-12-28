@@ -87,9 +87,6 @@ function buildNodeDuplicateInScope(
   typeOverride?: string,
 ): { nodes: WorkflowNode[]; links: ScopeLink[]; lastLinkId: number } {
   const subgraphId = scope.subgraphId;
-  // Mint link IDs above whatever the scope already uses.
-  let nextLinkId =
-    Math.max(scope.linkIdBase, 0, ...scope.links.map((l) => getLinkId(l))) + 1;
 
   const clone: WorkflowNode = {
     ...original,
@@ -120,7 +117,7 @@ function buildNodeDuplicateInScope(
     const originId = getLinkOriginId(link);
     const originSlot = getLinkOriginSlot(link);
     const type = getLinkType(link);
-    const newLinkId = nextLinkId++;
+    const newLinkId = scope.linkIds.mint();
     newLinks.push(
       makeScopeLink(newLinkId, originId, originSlot, newNodeId, index, type, subgraphId),
     );
@@ -143,7 +140,7 @@ function buildNodeDuplicateInScope(
   nodes.push(clone);
 
   const links: ScopeLink[] = [...(scope.links as ScopeLink[]), ...newLinks];
-  return { nodes, links, lastLinkId: nextLinkId - 1 };
+  return { nodes, links, lastLinkId: scope.linkIds.last };
 }
 
 /**
@@ -185,7 +182,7 @@ export function cloneSubgraphDefinition(
     origin_id: remapEndpoint(link.origin_id),
     target_id: remapEndpoint(link.target_id),
   }));
-  const { floatingLinks } = def as { floatingLinks?: Array<{ origin_id: number; target_id: number }> };
+  const { floatingLinks } = def;
   const groups = (def.groups ?? []).map((group) => {
     const clone = structuredClone(group);
     clone.itemKey = undefined;

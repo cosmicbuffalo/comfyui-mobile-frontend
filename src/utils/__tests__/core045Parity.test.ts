@@ -105,7 +105,11 @@ describe('ComfyUI 0.45 input schemas', () => {
   it('creates TextGenerateV2 with one socket per zero-minimum named group and its sampling widgets in stock order', () => {
     const n = node('TextGenerateV2');
     expect(n.inputs.filter((input) => !input.widget).map((input) => [input.name, input.type])).toEqual([
-      ['clip', 'CLIP'], ['images.image1', 'IMAGE'], ['videos.video1', 'IMAGE'], ['audios.audio1', 'AUDIO'], ['system_prompt', 'STRING'],
+      ['clip', 'CLIP'],
+      ['images', 'COMFY_AUTOGROW_V3'], ['images.image1', 'IMAGE'],
+      ['videos', 'COMFY_AUTOGROW_V3'], ['videos.video1', 'IMAGE'],
+      ['audios', 'COMFY_AUTOGROW_V3'], ['audios.audio1', 'AUDIO'],
+      ['system_prompt', 'STRING'],
     ]);
     expect(n.widgets_values).toEqual(['', 512, 'on', 0.7, 64, 0.95, 0.05, 1.05, 0, 0, false, true, 'auto']);
     expect(prompt(n)).toEqual({

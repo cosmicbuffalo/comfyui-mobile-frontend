@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Workflow } from '@/api/types';
+import { dedupeDefinitionIds } from '@/utils/dedupeDefinitionIds';
 import { useWorkflowStore } from '@/hooks/useWorkflow';
 import { applyClipboardPaste, buildMultiNodeClipboardPayload } from '@/utils/workflowClipboard';
 import { findIntegrityProblems, summarizeProblems } from './helpers/linkIntegrity';
@@ -87,6 +88,24 @@ function expectReissued(result: Workflow, cloneId: string) {
 }
 
 describe('ids of a cloned subgraph definition', () => {
+  it('wraps to the first free safe id when the counter reaches the limit', () => {
+    const target = file({ last_link_id: Number.MAX_SAFE_INTEGER, definitions: { subgraphs: [] } });
+    const result = dedupeDefinitionIds(target, [{ id: 'b', nodes: [], links: [link(1, 1, 2)] }]);
+    expect(result.definitions[0].links[0].id).toBe(3);
+    expect(result.lastLinkId).toBe(3);
+  });
+
+  it('reserves each replacement after wrapping, including floating links and reroutes', () => {
+    const target = file({ last_link_id: Number.MAX_SAFE_INTEGER, state: { lastRerouteId: Number.MAX_SAFE_INTEGER } });
+    const { definitions: [copy] } = dedupeDefinitionIds(target, file().definitions!.subgraphs!);
+    expect(copy.links.map(link => link.id)).toEqual([4, 5, 6]);
+    expect(copy.floatingLinks?.[0].id).toBe(7);
+    expect(copy.links[0].parentId).toBe(4);
+    expect(copy.floatingLinks?.[0].parentId).toBe(3);
+    expect(copy.inputs?.[0].linkIds).toEqual([4]);
+    expect(copy.outputs?.[0].linkIds).toEqual([6]);
+  });
+
   it('reissues the taken ones on paste into a workflow that lacks it', () => {
     const payload = buildMultiNodeClipboardPayload(file(), null, [5])!;
     const target = file({

@@ -4,7 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NodeTypes, WorkflowNode } from '@/api/types';
 import { NumberControl } from '@/components/InputControls/NumberControl';
 import { getWidgetDefinitions } from '@/utils/widgetDefinitions';
-import { applyFloatRoundingSettings, loadFloatRoundingSettings, stockNumberWidgetOptions } from '@/utils/workflowInputs/numberWidgetOptions';
+import { applyFloatRoundingSettings, stockNumberWidgetOptions } from '@/utils/workflowInputs/numberWidgetOptions';
+import { loadStockSettings } from '@/utils/stockSettings';
 
 // Stock useIntWidget/useFloatWidget: a schema INT/FLOAT without min/max gets
 // 0..2048, a FLOAT step defaults to 0.5, and a FLOAT edit rounds by the input's
@@ -39,10 +40,10 @@ describe('schema numeric widget options', () => {
   it('reads the stored settings, and keeps the default when they cannot be read', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch');
     fetchMock.mockResolvedValueOnce(new Response('', { status: 500 }));
-    await loadFloatRoundingSettings();
+    await loadStockSettings();
     expect(options('ratio').round).toBeUndefined();
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ 'Comfy.DisableFloatRounding': false })));
-    await loadFloatRoundingSettings();
+    await loadStockSettings();
     expect(options('ratio').round).toBe(0.01);
     fetchMock.mockRestore();
   });

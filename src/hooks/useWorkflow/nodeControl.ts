@@ -79,6 +79,7 @@ import {
 } from "@/hooks/useWorkflowErrors";
 import { demoteOrphanedBoundarySlots } from "@/utils/pruneOrphanedBoundarySlots";
 import { applyPrimitiveToGraph } from "@/utils/primitiveWriteThrough";
+import { resetChangedModels } from "@/utils/load3dState";
 import type { WorkflowGet, WorkflowSet, WorkflowState } from "./state";
 import {
   buildPowerPuterOutputSlots,
@@ -547,6 +548,7 @@ export function createNodeControlActions(rawSet: WorkflowSet, get: WorkflowGet) 
         }
         // Stock's value-widget callback runs PrimitiveNode.applyToGraph.
         if (widgetIndex === 0) nextWorkflow = applyPrimitiveToGraph(nextWorkflow, scope.subgraphId, node.id, nodeTypes);
+        nextWorkflow = resetChangedModels(workflow, nextWorkflow, get().originalWorkflow);
         set({ workflow: followRgthreeModeChanges(workflow, nextWorkflow) });
         useWorkflowErrorsStore.getState().clearNodeError(node.id, node.itemKey);
         if (rebuilt && typeDef && scope.subgraphId == null) {
@@ -605,7 +607,7 @@ export function createNodeControlActions(rawSet: WorkflowSet, get: WorkflowGet) 
         const nextWorkflow = 0 in updates
           ? applyPrimitiveToGraph(patched, scope.subgraphId, node.id, get().nodeTypes)
           : patched;
-        set({ workflow: followRgthreeModeChanges(workflow, nextWorkflow) });
+        set({ workflow: followRgthreeModeChanges(workflow, resetChangedModels(workflow, nextWorkflow, get().originalWorkflow)) });
         useWorkflowErrorsStore.getState().clearNodeError(node.id, node.itemKey);
       };
       // One undo step for a node control's edit: its widget values plus the
@@ -632,7 +634,8 @@ export function createNodeControlActions(rawSet: WorkflowSet, get: WorkflowGet) 
           return { ...updated, properties };
         });
         const patch = { nodes: nextNodes };
-        set({ workflow: followRgthreeModeChanges(workflow, scope.applyPatch(workflow, patch)) });
+        const nextWorkflow = resetChangedModels(workflow, scope.applyPatch(workflow, patch), get().originalWorkflow);
+        set({ workflow: followRgthreeModeChanges(workflow, nextWorkflow) });
         useWorkflowErrorsStore.getState().clearNodeError(node.id, node.itemKey);
       };
       /**

@@ -4,7 +4,7 @@ import {
   SUBGRAPH_INPUT_NODE_ID,
   SUBGRAPH_OUTPUT_NODE_ID,
 } from '@/utils/canonicalWorkflowOps';
-import { areTypesCompatible } from '@/utils/connectionUtils';
+import { areTypesCompatible, isGroupControllerType } from '@/utils/connectionUtils';
 import { resolveWorkflowNodeDisplayName } from '@/utils/subgraphPlaceholderLabels';
 import { CheckIcon } from '@/components/icons';
 import { SearchActionModal } from './SearchActionModal';
@@ -93,6 +93,9 @@ export function BoundaryConnectionModal({
       const slots = direction === 'input' ? node.inputs ?? [] : node.outputs ?? [];
       slots.forEach((slot, index) => {
         if (!areTypesCompatible(slot.type, slotType)) return;
+        // Exposing a whole Autogrow group is not supported yet; connecting its
+        // controller would only remove the members.
+        if (direction === 'input' && isGroupControllerType(slot.type) && !initialSelection.has(candidateKey(node.id, index))) return;
         results.push({
           nodeId: node.id,
           nodeKey: node.itemKey as string,
@@ -104,7 +107,7 @@ export function BoundaryConnectionModal({
       });
     }
     return results;
-  }, [workflow, def, nodeTypes, direction, slotType]);
+  }, [workflow, def, nodeTypes, direction, slotType, initialSelection]);
 
   const visibleCandidates = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();

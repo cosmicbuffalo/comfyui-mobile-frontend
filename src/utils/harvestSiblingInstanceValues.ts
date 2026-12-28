@@ -1,3 +1,4 @@
+import { createLinkIdAllocator } from '@/utils/idAllocation';
 import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
 import { getSubgraphDefinitionsMap, getSubgraphBoundaryWidgetSlots, getWidgetDefinitions } from '@/utils/widgetDefinitions';
 import { findSubgraph } from '@/utils/canonicalWorkflowOps';
@@ -204,11 +205,7 @@ export function harvestSiblingInstanceValues(
     .filter((name) => !slotsBefore.has(name) && !namesAfter.includes(name));
   const connected: HarvestedConnection[] = [];
   const addedLinks: Workflow['links'] = [];
-  let linkId = 1 + Math.max(
-    after.last_link_id ?? 0,
-    ...(after.links ?? []).map((link) => link[0]),
-    ...(after.definitions?.subgraphs ?? []).flatMap((sg) => (sg.links ?? []).map((l) => l.id)),
-  );
+  const linkIds = createLinkIdAllocator(after);
   const wiredInput = new Map<number, Map<number, number>>();
   const outerByInner = new Map([...movedNodeIdMap].map(([outer, inner]) => [inner, outer]));
 
@@ -238,12 +235,12 @@ export function harvestSiblingInstanceValues(
       const slotIndex = (placeholder?.inputs ?? []).findIndex((i) => i.name === slotName);
       if (!placeholder || slotIndex < 0 || placeholder.inputs[slotIndex].link != null) continue;
 
+      const linkId = linkIds.mint();
       addedLinks.push([linkId, feed[1], feed[2], instanceId, slotIndex, String(feed[5] ?? '*')]);
       const bySlot = wiredInput.get(instanceId) ?? new Map<number, number>();
       bySlot.set(slotIndex, linkId);
       wiredInput.set(instanceId, bySlot);
       connected.push({ instanceNodeId: instanceId, slotName, sourceNodeId: feed[1] });
-      linkId += 1;
     }
   }
 
@@ -348,7 +345,7 @@ export function harvestSiblingInstanceValues(
       ...after,
       nodes: withCaches,
       links,
-      last_link_id: Math.max(after.last_link_id ?? 0, linkId - 1),
+      last_link_id: linkIds.last,
     },
     harvested,
     connected,

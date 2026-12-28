@@ -30,6 +30,15 @@ export function carryExecuted(from: object | null | undefined, to: object | null
   if (executed) executedByGraph.set(to, executed);
 }
 
+/** Other state that lives as long as the loaded graph, carried the same way. */
+export function noteOnGraph(graph: object | null, key: string): void {
+  const noted = executedByGraph.get(graph ?? noGraph) ?? new Set<string>();
+  executedByGraph.set(graph ?? noGraph, noted.add(key));
+}
+
+export const notedOnGraph = (graph: object | null, key: string): boolean =>
+  executedByGraph.get(graph ?? noGraph)?.has(key) ?? false;
+
 const nodeKey = (subgraphId: string | null, nodeId: number) => `${subgraphId ?? ''}|${nodeId}`;
 
 /**

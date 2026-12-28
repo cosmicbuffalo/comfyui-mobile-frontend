@@ -198,7 +198,7 @@ function reconcileInstance(
 }
 
 /** The inner widget value a boundary input drives, for a slot with no stored value. */
-function readInnerSeedValue(
+export function readInnerSeedValue(
   definition: WorkflowSubgraphDefinition,
   boundarySlot: number,
   nodeTypes: NodeTypes | null,

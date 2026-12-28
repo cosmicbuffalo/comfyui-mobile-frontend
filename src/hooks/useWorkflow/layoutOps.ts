@@ -1,3 +1,4 @@
+import { writeHostChildValue } from '@/utils/hostGroups';
 import type {
   Workflow,
   WorkflowNode,
@@ -194,6 +195,8 @@ export function updateNodeWidgetValues(
   widgetName?: string,
   gapContext?: WidgetValueGapContext,
 ): WorkflowNode {
+  const hostChild = writeHostChildValue(node, widgetIndex, value);
+  if (hostChild) return hostChild;
   // Only a node that already keeps its values by name (VHS) is written by
   // name; one with none at all gets the array every frontend reads.
   if (node.widgets_values != null && !Array.isArray(node.widgets_values)) {
@@ -235,13 +238,16 @@ export function updateNodeWidgetsValues(
   node: WorkflowNode,
   updates: Record<number, unknown>,
 ): WorkflowNode {
-  if (!Array.isArray(node.widgets_values)) {
-    return node;
-  }
-  const newWidgetValues = [...node.widgets_values];
+  let next = node;
+  const own: [number, unknown][] = [];
   for (const [idxStr, value] of Object.entries(updates)) {
     const idx = parseInt(idxStr, 10);
-    newWidgetValues[idx] = value;
+    const hostChild = writeHostChildValue(next, idx, value);
+    if (hostChild) next = hostChild;
+    else own.push([idx, value]);
   }
-  return { ...node, widgets_values: newWidgetValues };
+  if (!own.length || !Array.isArray(next.widgets_values)) return next;
+  const newWidgetValues = [...next.widgets_values];
+  for (const [idx, value] of own) newWidgetValues[idx] = value;
+  return { ...next, widgets_values: newWidgetValues };
 }

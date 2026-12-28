@@ -66,6 +66,8 @@ import {
 } from '@/utils/triggerWordToggle';
 import { resolveWorkflowNodeDisplayName } from '@/utils/subgraphPlaceholderLabels';
 import { variationOptionsFor } from '@/utils/widgetVariations';
+import { HOST_CHILD_INDEX } from '@/utils/hostGroups';
+import type { ProxyWidgetRoute } from '@/utils/widgetDefinitions';
 import { FastGroupsBypasserControls } from './FastGroupsBypasserControls';
 import { supportsPinnedWidgetEditor } from '@/utils/pinnedWidgetSupport';
 import { promotedWidgetKey, resolvePromotedWidgetKeys } from '@/utils/boundaryPromotion';
@@ -643,7 +645,8 @@ export function NodeCardParameters({
     // On a placeholder, a widget IS a boundary slot, and the card is where the
     // boundary's order is visible — so reordering, renaming and removing the
     // slot belong to this menu rather than to the view from inside.
-    const boundarySlot = (isPlaceholder ? widget.inputIndex : undefined) ?? -1;
+    // A promoted group's child has an input on the host but no boundary slot.
+    const boundarySlot = (isPlaceholder && widget.widgetIndex < HOST_CHILD_INDEX ? widget.inputIndex : undefined) ?? -1;
     const position = boundarySlot >= 0
       ? placeholderRowSlots.findIndex((row) => row.includes(boundarySlot))
       : -1;
@@ -1613,6 +1616,8 @@ export function NodeCardParameters({
             // is workflow.nodes, inside a subgraph it is that definition's.
             subgraphId: currentScopeFrame?.type === 'subgraph' ? currentScopeFrame.id : null,
             widgetIndex: variationsTarget.widgetIndex,
+            widgetName: variationsTarget.inputName ?? variationsTarget.name,
+            proxy: (variationsTarget.options as { __proxy?: ProxyWidgetRoute } | undefined)?.__proxy,
           }}
           widgetName={variationsTarget.name}
           nodeName={resolveWorkflowNodeDisplayName(workflow, node, nodeTypes)}

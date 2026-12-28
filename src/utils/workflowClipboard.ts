@@ -8,7 +8,6 @@ import type {
 } from '@/api/types';
 import {
   MOBILE_INSTANCE_NUMBER_PROPERTY,
-  getLinkId,
   getLinkOriginId,
   getLinkOriginSlot,
   getLinkTargetId,
@@ -361,14 +360,12 @@ export function applyClipboardPaste(
   const scope = resolveCurrentScope(scopeStack, nextWorkflow);
 
   // 5. Rebuild the internal links with fresh ids and wire up the new slots.
-  let nextLinkId =
-    Math.max(scope.linkIdBase, 0, ...scope.links.map((l) => getLinkId(l))) + 1;
   const newScopeLinks: ScopeLink[] = [];
   for (const link of payload.links) {
     const newSrc = nodeIdMap.get(link.originId);
     const newTgt = nodeIdMap.get(link.targetId);
     if (newSrc == null || newTgt == null) continue;
-    const newLinkId = nextLinkId++;
+    const newLinkId = scope.linkIds.mint();
     newScopeLinks.push(
       makeScopeLink(newLinkId, newSrc, link.originSlot, newTgt, link.targetSlot, link.type, targetSubgraphId),
     );
@@ -422,7 +419,7 @@ export function applyClipboardPaste(
   nextWorkflow = scope.applyPatch(nextWorkflow, {
     nodes: [...scope.nodes, ...newNodes],
     links: [...(scope.links as ScopeLink[]), ...newScopeLinks] as WorkflowLink[] | WorkflowSubgraphLink[],
-    last_link_id: nextLinkId - 1,
+    last_link_id: scope.linkIds.last,
   });
   nextWorkflow = {
     ...nextWorkflow,

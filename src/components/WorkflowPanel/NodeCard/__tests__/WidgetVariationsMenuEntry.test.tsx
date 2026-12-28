@@ -6,6 +6,7 @@ import { useParameterSectionFoldsStore } from '@/hooks/useParameterSectionFolds'
 import { useRowMenuStore } from '@/hooks/useRowMenuStore';
 import { useSeedStore } from '@/hooks/useSeed';
 import { useWorkflowStore } from '@/hooks/useWorkflow';
+import { HOST_CHILD_INDEX } from '@/utils/hostGroups';
 import { NodeCardParameters } from '../Parameters';
 
 // The row's "…" menu reaches WidgetControl as `labelAccessory`, so the stub has
@@ -25,6 +26,8 @@ interface WidgetCase {
   options?: Record<string, unknown> | unknown[];
   connected?: boolean;
   disabled?: boolean;
+  widgetIndex?: number;
+  isPlaceholder?: boolean;
 }
 
 const menuLabels = () =>
@@ -83,7 +86,8 @@ describe('the Enqueue with variations menu entry', () => {
           nodeTypesExists={false}
           visibleInputWidgets={[]}
           visibleWidgets={[{
-            widgetIndex: 0,
+            widgetIndex: widget.widgetIndex ?? 0,
+            inputIndex: widget.isPlaceholder ? 3 : undefined,
             name: 'sampler_name',
             type: widget.type,
             value: widget.value ?? 'euler',
@@ -92,6 +96,10 @@ describe('the Enqueue with variations menu entry', () => {
             disabled: widget.disabled,
           }]}
           errorInputNames={new Set()}
+          isPlaceholder={widget.isPlaceholder}
+          onRenameBoundarySlot={vi.fn()}
+          onRemoveBoundarySlot={vi.fn()}
+          onUnpromoteBoundarySlot={vi.fn()}
           onUpdateNodeWidget={vi.fn()}
           onUpdateNodeWidgets={vi.fn()}
           getWidgetIndexForInput={() => null}
@@ -108,6 +116,13 @@ describe('the Enqueue with variations menu entry', () => {
     if (trigger) await act(async () => trigger.click());
     return menuLabels();
   };
+
+  it('offers no boundary slot actions on a promoted group child', async () => {
+    const child = { type: 'COMBO', options: ['euler', 'ddim'], isPlaceholder: true, widgetIndex: HOST_CHILD_INDEX + 3 };
+    const labels = await openMenuFor(child);
+    expect(labels).toContain('Enqueue with variations');
+    for (const label of ['Rename', 'Remove input', 'Unpromote']) expect(labels).not.toContain(label);
+  });
 
   it('is offered on a combo with more than one option', async () => {
     const labels = await openMenuFor({ type: 'COMBO', options: ['euler', 'dpmpp_2m', 'ddim'] });

@@ -21,7 +21,6 @@ export {
   getComboOptions,
   getDynamicComboSubInputs,
   hasFormatWidgets,
-  normalizeWidgetValue,
   normalizeComboValue,
   isFileLikeToken,
   optionsAreFileLike,

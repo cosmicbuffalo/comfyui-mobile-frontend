@@ -4,6 +4,7 @@ import fixtures from '@/utils/__tests__/fixtures/matchTypeSavedScopes.json';
 import { useWorkflowStore, stripWorkflowClientMetadata } from '@/hooks/useWorkflow';
 import { isWorkflowModified } from '@/hooks/useWorkflow/signature';
 import { getWorkflowForPersistence } from '@/utils/workflowPersistence';
+import { stripNamedWidgetValues } from '@/utils/restoreWidgetValues';
 import { syncBranchAndMatchTypes } from '@/utils/branchNode';
 
 for (const [index, fixture] of fixtures.entries()) {
@@ -24,7 +25,8 @@ for (const [index, fixture] of fixtures.entries()) {
         state().setNodeTypes(types);
         expect(state().workflow).toEqual(loaded);
         expect(isWorkflowModified(state().workflow, state().originalWorkflow)).toBe(false);
-        expect(getWorkflowForPersistence(state().workflow)).toEqual(stripWorkflowClientMetadata(loaded));
+        // The saved copy adds the name-keyed values, as stock does.
+        expect(stripNamedWidgetValues(getWorkflowForPersistence(state().workflow)!, state().nodeTypes)).toEqual(stripWorkflowClientMetadata(loaded));
         expect(state().workflow!.nodes.map(node => [node.inputs, node.outputs]))
           .toEqual(workflow.nodes.map(node => [node.inputs, node.outputs]));
       });

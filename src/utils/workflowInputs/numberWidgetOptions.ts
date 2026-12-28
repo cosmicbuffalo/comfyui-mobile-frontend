@@ -1,5 +1,3 @@
-import { getComfySettings } from '@/api/comfySettingsClient';
-
 // Stock's Comfy.DisableFloatRounding (default true) and
 // Comfy.FloatRoundingPrecision (default 0 = from the step).
 let floatRounding = { disabled: true, precision: 0 };
@@ -10,11 +8,6 @@ export function applyFloatRoundingSettings(settings: Record<string, unknown>): v
     disabled: Boolean(settings['Comfy.DisableFloatRounding'] ?? true),
     precision: Number(settings['Comfy.FloatRoundingPrecision']) || 0,
   };
-}
-
-/** Reads the stored settings; if that fails, the ones in force stay. */
-export function loadFloatRoundingSettings(): Promise<void> {
-  return getComfySettings().then(applyFloatRoundingSettings).catch(() => {});
 }
 
 /**
@@ -61,4 +54,25 @@ export function snapStockInt(value: number, step = 1, min = 0): number {
   if (step === 1) return Math.round(value);
   const offset = min % step;
   return Math.round((value - offset) / step) * step + offset;
+}
+
+/** How many decimals a number is written with. */
+function decimalsOf(value: number): number {
+  let decimals = 0;
+  while (decimals < 100 && Number(value.toFixed(decimals)) !== value) decimals += 1;
+  return decimals;
+}
+
+/**
+ * Stock's FLOAT value after a step (frontend 1.62): on the input's own `round`
+ * grid if it has one, else with no more decimals than its step.
+ */
+export function snapStockFloatStep(value: number, inputOptions: Record<string, unknown> | undefined): number {
+  const declared = (name: string) => {
+    const option = inputOptions?.[name];
+    return typeof option === 'number' && Number.isFinite(option) && option > 0 ? option : undefined;
+  };
+  const round = declared('round');
+  const onGrid = round === undefined ? value : Math.round(value / round) * round;
+  return Number(onGrid.toFixed(decimalsOf(round ?? declared('step') ?? 0.5)));
 }

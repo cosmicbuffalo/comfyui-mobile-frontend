@@ -1,3 +1,5 @@
+import { writeNamedWidgetValues } from '@/utils/restoreWidgetValues';
+import { validateForUse } from '@/utils/workflowValidator';
 import type { NodeTypes, Workflow, WorkflowNode, WorkflowSubgraphDefinition } from "@/api/types";
 import {
   createFilePrefixAliases,
@@ -640,16 +642,21 @@ function replacePromptPaths(
   return result ?? prompt;
 }
 
+/**
+ * For a workflow already written for a file: its values are aliased in the
+ * layout the app reads, then their named copies are written from the result.
+ */
 export async function obfuscateWorkflowInputPaths(
-  workflow: Workflow,
+  written: Workflow,
   nodeTypes: NodeTypes,
 ): Promise<Workflow> {
+  const workflow = validateForUse(written, nodeTypes);
   const paths = new Set<string>();
   collectWorkflowPaths(workflow, nodeTypes, paths);
   // Replace even with nothing to alias: stale-slot overwrites don't need one.
   const aliases = paths.size === 0 ? {} : await createInputAliases(Array.from(paths));
   const inputObfuscated = replaceWorkflowPaths(workflow, nodeTypes, aliases, true);
-  return obfuscateWorkflowFilePrefixes(inputObfuscated, nodeTypes);
+  return writeNamedWidgetValues(await obfuscateWorkflowFilePrefixes(inputObfuscated, nodeTypes), nodeTypes);
 }
 
 export async function obfuscateQueuedInputPaths(

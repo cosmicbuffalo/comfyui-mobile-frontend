@@ -1,3 +1,4 @@
+import { createLinkIdAllocator } from '@/utils/idAllocation';
 import type {
   Workflow,
   WorkflowLink,
@@ -8,7 +9,6 @@ import type {
 import {
   SUBGRAPH_INPUT_NODE_ID,
   SUBGRAPH_OUTPUT_NODE_ID,
-  maxLinkIdAcrossScopes,
   maxNodeIdAcrossScopes,
 } from '@/utils/canonicalWorkflowOps';
 import { normalizeSubgraphPlaceholders } from '@/utils/normalizeSubgraphPlaceholders';
@@ -197,7 +197,7 @@ export function popNodeOutOfSubgraph(
   if (!target || !node || !kind) return null;
 
   let nextNodeId = maxNodeIdAcrossScopes(next) + 1;
-  let nextLinkId = maxLinkIdAcrossScopes(next) + 1;
+  const linkIds = createLinkIdAllocator(next);
   const addDefinitionLink = (
     definition: WorkflowSubgraphDefinition,
     originId: number,
@@ -214,7 +214,7 @@ export function popNodeOutOfSubgraph(
     );
     if (duplicate) return;
     definition.links.push({
-      id: nextLinkId++,
+      id: linkIds.mint(),
       origin_id: originId,
       origin_slot: originSlot,
       target_id: targetId,
@@ -236,7 +236,7 @@ export function popNodeOutOfSubgraph(
         && link[4] === targetSlot,
     );
     if (duplicate) return;
-    next.links.push([nextLinkId++, originId, originSlot, targetId, targetSlot, type]);
+    next.links.push([linkIds.mint(), originId, originSlot, targetId, targetSlot, type]);
   };
 
   const involvedLinkIds = new Set(
@@ -448,7 +448,7 @@ export function popNodeOutOfSubgraph(
 
   for (const definition of definitions.values()) rebuildDefinitionCaches(definition);
   next.last_node_id = Math.max(next.last_node_id ?? 0, nextNodeId - 1);
-  next.last_link_id = Math.max(next.last_link_id ?? 0, nextLinkId - 1);
+  next.last_link_id = linkIds.last;
 
   const normalized = normalizeSubgraphPlaceholders(next);
   normalized.nodes = rebuildNodeLinkRefs(normalized.nodes, normalized.links);

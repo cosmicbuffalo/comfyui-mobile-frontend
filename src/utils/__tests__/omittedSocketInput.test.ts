@@ -1,5 +1,8 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
+import type { LGraphNode } from '@/domHost/runtime/litegraph';
+import { app, extensionRuntime } from '@/domHost/runtime/app';
+import { createNodeClass, instantiate } from '@/domHost/runtime/nodeClasses';
 import { useWorkflowStore } from '@/hooks/useWorkflow';
 import { getInputWidgetDefinitions, getWidgetDefinitions } from '@/utils/widgetDefinitions';
 import { buildWorkflowPromptInputs, getActiveNodeInputDefinitions, rebuildDynamicComboWidgetValues } from '@/utils/workflowInputs';
@@ -81,6 +84,28 @@ describe('a socket input the saved node leaves out', () => {
     const { shown, sent } = read(nodeTypes, savedNode(['picked', 11]));
     expect(shown).toEqual({ picker: 'picked', a: 11 });
     expect(sent).toEqual({ picker: 'picked', a: 11 });
+  });
+
+  it('keeps a socketless widget registered by an extension even when its type is also an output', async () => {
+    const types = typesFor(def({ picker: ['CUSTOM_PICKER'], amount: INT }));
+    types.Producer = { ...types.Producer, output: ['CUSTOM_PICKER'] };
+    registerNodeOutputTypes(types);
+    app.registerExtension({
+      name: 'test.socketless',
+      getCustomWidgets: () => ({
+        CUSTOM_PICKER: (node: LGraphNode, name: string) =>
+          ({ widget: node.addWidget('text', name, '', () => {}, { socketless: true }) }),
+      }),
+    });
+    await vi.waitFor(() => expect(extensionRuntime.customWidgets().CUSTOM_PICKER).toBeTypeOf('function'));
+    registerNodeOutputTypes(types);
+    const saved = savedNode(['picked', 11]);
+    const cls = createNodeClass('Subject', types.Subject, extensionRuntime);
+    const built = instantiate(cls, saved, { nodes: [saved] } as Workflow, {
+      widgetAdded() {}, widgetRemoved() {}, markDirty() {}, unsupported() {},
+    });
+    expect(built.widgets.map(w => w.name)).toEqual(['picker', 'amount']);
+    expect(read(types, saved).sent).toEqual({ picker: 'picked', amount: 11 });
   });
 
   it('learns the output types when the definitions load into the store', () => {

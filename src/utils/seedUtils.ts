@@ -1,3 +1,4 @@
+import { HOST_CHILD_INDEX } from '@/utils/hostGroups';
 import type { Workflow, WorkflowNode, NodeTypes, NodeTypeDefinition } from '@/api/types';
 import {
   getNodeWidgetIndexMap,
@@ -207,8 +208,9 @@ export function findSeedWidgetIndex(
     widgetDescriptors?: SeedWidgetDescriptor[];
   }
 ): number | null {
+  // Stock gives a host's group child no seed control.
   const descriptors = options?.widgetDescriptors?.filter(
-    (entry) => String(entry.type).toUpperCase() === 'INT',
+    (entry) => String(entry.type).toUpperCase() === 'INT' && (entry.widgetIndex ?? 0) < HOST_CHILD_INDEX,
   );
   // A promoted widget's `name` is its editable display label. Keep seed
   // recognition tied to its canonical input identity so renaming it neither

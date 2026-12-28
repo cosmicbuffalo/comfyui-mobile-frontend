@@ -2,9 +2,9 @@ import { describe, expect, it } from 'vitest';
 import type { NodeTypes, Workflow, WorkflowNode, WorkflowSubgraphDefinition } from '@/api/types';
 import { buildPromptFromWorkflow } from '../buildPromptFromWorkflow';
 
-// An intentional, owner-approved difference from stock: a promoted widget's
-// host value runs through the inner widget's own serialization (dynamic
-// prompts, filename tokens), where stock sends the raw host value.
+// Stock sends the value a subgraph node holds as it is: the link from the
+// boundary replaces what the inner widget serialized (dynamic prompts,
+// comments, filename tokens).
 
 const SG = 'promoted-pipeline';
 
@@ -57,12 +57,11 @@ function workflow(text: string, prefix: string): Workflow {
   } as unknown as Workflow;
 }
 
-describe('a promoted widget value goes through the inner widget\'s serialization (deliberately unlike stock)', () => {
-  it('expands dynamic prompts and filename tokens in the host value', () => {
+describe('a promoted widget value is sent as the subgraph node holds it', () => {
+  it('expands neither dynamic prompts nor filename tokens in the host value', () => {
     const prompt = buildPromptFromWorkflow(workflow('a {red|red} cat // note', 'run_%date:yyyy%'), nodeTypes) as Record<string, { inputs: Record<string, unknown> }>;
     const inputs = (name: string) => Object.values(prompt).find((entry) => name in entry.inputs)!.inputs[name];
-    // Stock would send 'a {red|red} cat // note' and 'run_%date:yyyy%'.
-    expect(inputs('text')).toBe('a red cat ');
-    expect(inputs('filename_prefix')).toBe(`run_${new Date().getFullYear()}`);
+    expect(inputs('text')).toBe('a {red|red} cat // note');
+    expect(inputs('filename_prefix')).toBe('run_%date:yyyy%');
   });
 });

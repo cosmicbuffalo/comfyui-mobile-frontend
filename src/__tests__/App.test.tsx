@@ -2,7 +2,10 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
+import { stockNumberWidgetOptions } from '@/utils/workflowInputs/numberWidgetOptions';
+import { getNodeTypes } from '@/api/client';
 import { useShowHiddenStore } from '@/hooks/useShowHidden';
+import { applyStockSettings, namedValuesRestoreEnabled } from '@/utils/stockSettings';
 
 const workflowState = {
   followQueue: false,
@@ -44,10 +47,12 @@ let swipeNavigationOptions: {
   onSwipeRight?: () => void;
 } | null = null;
 
-vi.mock('@/hooks/useWorkflow', () => ({
-  useWorkflowStore: (selector: (state: typeof workflowState) => unknown) =>
-    selector(workflowState),
-}));
+vi.mock('@/hooks/useWorkflow', () => {
+  const useWorkflowStore = (selector: (state: typeof workflowState) => unknown) =>
+    selector(workflowState);
+  useWorkflowStore.getState = () => workflowState;
+  return { useWorkflowStore };
+});
 
 vi.mock('@/hooks/useQueue', () => ({
   useQueueStore: (selector: (state: typeof queueState) => unknown) =>
@@ -116,6 +121,16 @@ vi.mock('@/api/client', () => ({
   getNodeTypes: vi.fn(async () => ({})),
 }));
 
+const startup = vi.hoisted(() => ({
+  cached: null as Record<string, unknown> | null,
+  settings: vi.fn(async (): Promise<Record<string, unknown>> => ({})),
+}));
+vi.mock('@/utils/nodeTypesCache', () => ({
+  getCachedNodeTypes: vi.fn(async () => startup.cached),
+  setCachedNodeTypes: vi.fn(async () => {}),
+}));
+vi.mock('@/api/comfySettingsClient', () => ({ getComfySettings: startup.settings }));
+
 vi.mock('@/components/TopBar', () => ({ TopBar: () => null }));
 vi.mock('@/components/WorkflowPanel', () => ({ WorkflowPanel: () => null }));
 vi.mock('@/components/BottomBar', () => ({ BottomBar: () => null }));
@@ -159,6 +174,31 @@ describe('App item-key repair effect', () => {
       root.unmount();
     });
     container.remove();
+  });
+
+  it('applies cached node definitions only once the stored settings are read', async () => {
+    let answer!: (settings: Record<string, unknown>) => void;
+    startup.cached = { Cached: {} };
+    startup.settings.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    // Only the cached definitions: the server's never arrive.
+    vi.mocked(getNodeTypes).mockImplementationOnce(() => new Promise(() => {}));
+    const restoring: unknown[] = [];
+    workflowState.setNodeTypes.mockImplementation(() => {
+      const options: Record<string, unknown> = stockNumberWidgetOptions('FLOAT', { step: 0.1, round: 0.001 });
+      restoring.push({ named: namedValuesRestoreEnabled(), precision: options.precision });
+    });
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    expect(restoring).toEqual([]);
+
+    await act(async () => {
+      answer({ 'Comfy.Workflow.NamedValuesRestore': false, 'Comfy.FloatRoundingPrecision': 3 });
+    });
+    expect(restoring).toEqual([{ named: false, precision: 3 }]);
+    startup.cached = null;
+    applyStockSettings({});
   });
 
   it('invokes ensureHierarchicalKeysAndRepair when workflowLoadedAt changes to a loaded value', async () => {

@@ -1,4 +1,8 @@
+import { isAbsentGroupChild } from '@/utils/fedGroupSlots';
+import { groupOwnerName, HOST_CHILD_INDEX, type HostGroupNode } from '@/utils/hostGroups';
+import { hostGroupLayout } from '@/utils/hostGroupLayout';
 import { upperTypeName } from '@/utils/workflowInputs/typeName';
+import { DYNAMIC_COMBO_V3 } from '@/utils/workflowInputs/comboValues';
 import { mentionsSeed } from '@/utils/seedUtils';
 import type { WorkflowInput, WorkflowLink, WorkflowNode, NodeTypes, NodeTypeDefinition, NodeInputEntry, Workflow, WorkflowSubgraphLink, WorkflowSubgraphDefinition } from '@/api/types';
 import { branchInputNames } from './branchNode';
@@ -524,7 +528,7 @@ export function getWidgetDefinitions(
   workflow?: Workflow | null,
 ): Array<{ name: string; inputName?: string; type: string; options?: Record<string, unknown>; value: unknown; widgetIndex: number; connected: boolean; inputIndex: number }> {
   return collectWidgetDefinitions(nodeTypes, node, workflow)
-    .filter((def) => !def.isCombo)
+    .filter((def) => !def.isCombo && !isAbsentGroupChild(node, def.inputName ?? def.name))
     .map((def) => ({
       name: def.name,
       inputName: def.inputName,
@@ -542,7 +546,7 @@ export function getInputWidgetDefinitions(
   node: WorkflowNode
 ): Array<{ name: string; inputName?: string; type: string; value: unknown; options: Record<string, unknown> | unknown[]; widgetIndex: number; connected: boolean; inputIndex: number }> {
   return collectWidgetDefinitions(nodeTypes, node)
-    .filter((def) => def.isCombo)
+    .filter((def) => def.isCombo && !isAbsentGroupChild(node, def.inputName ?? def.name))
     .map((def) => ({
       name: def.name,
       inputName: def.inputName,
@@ -621,6 +625,8 @@ function boundaryInputHasWidget(
       const nested = subgraphMap?.get(innerNode.type);
       if (nested && !seen.has(nested.id)) {
         const slot = nested.inputs?.findIndex((entry) => entry.name === targetInput.name) ?? -1;
+        // A child of a group the inner host owns is a widget of that host.
+        if (slot < 0 && targetInput.widget && nested.inputs?.some((entry) => targetInput.name.startsWith(`${entry.name}.`))) return true;
         if (boundaryInputHasWidget(nested, slot, nodeTypes, subgraphMap, new Set([...seen, nested.id]))) return true;
       } else if (nodeTypes?.[innerNode.type] && targetInput.widget) {
         const name = targetInput.widget.name;
@@ -960,15 +966,15 @@ export function resolveInnerWidgetForBoundaryName(
 ): { innerNode: WorkflowNode; widgetName: string } | null {
   if (!sg) return null;
   const boundaryInput = (sg.inputs ?? []).find((i) => i.name === boundaryInputName);
-  const linkId = boundaryInput?.linkIds?.[0];
-  if (linkId === undefined) return null;
-  const link = (sg.links ?? []).find((l) => l.id === linkId);
-  if (!link) return null;
-  const innerNode = (sg.nodes ?? []).find((n) => n.id === link.target_id);
-  if (!innerNode) return null;
-  const widgetName = innerNode.inputs?.[link.target_slot]?.widget?.name;
-  if (!widgetName) return null;
-  return { innerNode, widgetName };
+  // Stock takes the host widget from the first link that reaches one
+  // (SubgraphNode._resolveInputWidget); a socket listed before it has none.
+  for (const linkId of boundaryInput?.linkIds ?? []) {
+    const link = (sg.links ?? []).find((l) => l.id === linkId);
+    const innerNode = link && (sg.nodes ?? []).find((n) => n.id === link.target_id);
+    const widgetName = innerNode?.inputs?.[link!.target_slot]?.widget?.name;
+    if (innerNode && widgetName) return { innerNode, widgetName };
+  }
+  return null;
 }
 
 /**
@@ -1033,7 +1039,7 @@ function getComboEntryOptions(
  * widget from its interior widget in exactly this case and skips a missing
  * entry on load, so the interior value is what it shows too. Cycle-guarded.
  */
-function resolveInnerBoundaryValue(
+export function resolveInnerBoundaryValue(
   placeholder: WorkflowNode,
   boundaryName: string,
   canonical: Workflow,
@@ -1051,12 +1057,68 @@ function resolveInnerBoundaryValue(
     const input = innerNode.inputs.find((entry) => entry.widget?.name === widgetName);
     if (!input) return undefined;
     const slot = nested.inputs?.findIndex((entry) => entry.name === input.name) ?? -1;
+    if (slot < 0) return (innerNode as { host_group_values?: Record<string, unknown> }).host_group_values?.[input.name];
     const index = getPlaceholderValueIndexForBoundarySlot(innerNode, nested, slot, nodeTypes, getSubgraphDefinitionsMap(canonical));
     const ownValue = index == null ? undefined : resolvePlaceholderInlineWidgetValue(innerNode, input, index);
     return ownValue ?? resolveInnerBoundaryValue(innerNode, input.name, canonical, nodeTypes, visited);
   }
   return [...getWidgetDefinitions(nodeTypes, innerNode), ...getInputWidgetDefinitions(nodeTypes, innerNode), ...getDynamicGroupFieldDefinitions(nodeTypes, innerNode)]
     .find((widget) => (widget.inputName ?? widget.name) === widgetName)?.value;
+}
+
+interface HostChildWidget {
+  name: string;
+  inputName: string;
+  type: string;
+  value: unknown;
+  options: Record<string, unknown>;
+  widgetIndex: number;
+  connected: boolean;
+  inputIndex: number;
+  disabled?: boolean;
+}
+
+/** The widget stock creates on a host for one child of a promoted group. */
+function hostChildWidget(
+  host: WorkflowNode,
+  input: WorkflowInput,
+  owner: string,
+  definition: WorkflowSubgraphDefinition,
+  canonical: Workflow,
+  nodeTypes: NodeTypes | null,
+): HostChildWidget | null {
+  if (!nodeTypes) return null;
+  // The branch is the one the host's own selector holds now, not a saved name map's.
+  const layout = hostGroupLayout({ ...host, widgets_values_named: undefined } as WorkflowNode, definition,
+    nodeTypes, getSubgraphDefinitionsMap(canonical));
+  const spec = layout?.children.find((child) => child.name === input.name)?.spec;
+  if (!spec) return null;
+  const [typeOrOptions, inputOptions] = spec;
+  const suffix = input.name.slice(owner.length);
+  const target = resolveInnerWidgetForBoundaryName(definition, owner);
+  const innerType = target && nodeTypes[target.innerNode.type];
+  const interior = innerType
+    ? getActiveNodeInputDefinitions(innerType, target.innerNode).find((entry) => entry.qualifiedName === target.widgetName + suffix)?.value
+    : undefined;
+  const combo = isComboType(typeOrOptions);
+  const type = upperTypeName(typeOrOptions);
+  return {
+    name: input.label ?? suffix.slice(1),
+    inputName: input.name,
+    type: combo ? 'COMBO' : type,
+    value: (host as HostGroupNode).host_group_values?.[input.name] ?? interior ?? getDefaultWidgetValue(typeOrOptions, inputOptions),
+    options: {
+      ...(combo ? getComboEntryOptions(spec as NodeInputEntry) : stockNumberWidgetOptions(type, inputOptions) as Record<string, unknown> ?? inputOptions),
+      __hostGroupChild: true,
+      // Stock hands a child down one level only; a host above another sends none.
+      ...(target && findSubgraph(canonical, target.innerNode.type) ? { __hostGroupChildUnsent: true } : {}),
+    },
+    widgetIndex: HOST_CHILD_INDEX + host.inputs.indexOf(input),
+    connected: input.link != null,
+    inputIndex: host.inputs.indexOf(input),
+    // Switching a nested selector would have to rebuild its children.
+    ...(type === DYNAMIC_COMBO_V3 ? { disabled: true } : {}),
+  };
 }
 
 function resolveAllSubgraphPlaceholderWidgetDefs(
@@ -1112,6 +1174,12 @@ function resolveAllSubgraphPlaceholderWidgetDefs(
       resolveInnerWidgetForBoundaryName(sg, inp.name)?.widgetName
       ?? inp.widget?.name
       ?? inp.name;
+    const owner = sg && groupOwnerName(inp.name, sg);
+    if (sg && owner !== undefined) {
+      const def = hostChildWidget(placeholderNode, inp, owner, sg, canonical, nodeTypes);
+      if (def) (def.type === 'COMBO' ? inputWidgets : widgets).push(def);
+      return;
+    }
     const boundarySlot = (sg?.inputs ?? []).findIndex((b) => b.name === inp.name);
     const widgetIndex = (boundarySlot === -1
       ? null

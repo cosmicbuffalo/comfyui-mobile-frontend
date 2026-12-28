@@ -10,7 +10,6 @@ import {
   getComboOptions,
   getDefaultWidgetValue,
   getDynamicComboSubInputs,
-  normalizeWidgetValue,
   normalizeComboValue,
   optionsAreFileLike,
   isValueCompatible,
@@ -294,37 +293,6 @@ describe('getDynamicComboSubInputs', () => {
       ],
     };
     expect(getDynamicComboSubInputs('COMFY_DYNAMICCOMBO_V3', opts, 'nonexistent')).toEqual([]);
-  });
-});
-
-describe('normalizeWidgetValue', () => {
-  it('converts string to int for INT type', () => {
-    expect(normalizeWidgetValue('42', 'INT')).toBe(42);
-    expect(normalizeWidgetValue('3.7', 'INT')).toBe(3); // truncates
-  });
-
-  it('converts string to float for FLOAT type', () => {
-    expect(normalizeWidgetValue('3.14', 'FLOAT')).toBe(3.14);
-  });
-
-  it('converts string booleans for BOOLEAN type', () => {
-    expect(normalizeWidgetValue('true', 'BOOLEAN')).toBe(true);
-    expect(normalizeWidgetValue('false', 'BOOLEAN')).toBe(false);
-    expect(normalizeWidgetValue('TRUE', 'BOOLEAN')).toBe(true);
-  });
-
-  it('passes through non-string values unchanged', () => {
-    expect(normalizeWidgetValue(42, 'INT')).toBe(42);
-    expect(normalizeWidgetValue(true, 'BOOLEAN')).toBe(true);
-  });
-
-  it('does not convert empty or non-numeric strings for INT/FLOAT', () => {
-    expect(normalizeWidgetValue('', 'INT')).toBe('');
-    expect(normalizeWidgetValue('abc', 'FLOAT')).toBe('abc');
-  });
-
-  it('passes a combo value through unchanged', () => {
-    expect(normalizeWidgetValue('euler', ['euler', 'ddim'])).toBe('euler');
   });
 });
 

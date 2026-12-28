@@ -17,8 +17,9 @@
  *     normalizeSubgraphPlaceholders); a no-op for anything already loaded.
  *  4. Instance title materialization: renders a `{n}` type name onto each
  *     placeholder's own title, where other frontends can read it.
- *  5. widgets_values_named removal: drops the name-keyed widget-value mirror
- *     ComfyUI >= 1.49 writes, which our positional edits would leave stale.
+ *  5. widgets_values_named: rewrites the name-keyed copy of each node's widget
+ *     values that stock saves, from the positional array (see
+ *     restoreWidgetValues). A file's own map must be restored before this.
  *  6. Subgraph definition envelope: fills in the inputNode/outputNode/version/
  *     revision/state that only the desktop frontend reads. A definition mobile
  *     minted itself has none, and stock dereferences inputNode.bounding
@@ -47,10 +48,22 @@ import {
   reconcileIdAllocators,
 } from '@/utils/subgraphDefinitionShape';
 import { materializeSubgraphTitles } from '@/utils/materializeSubgraphTitles';
+import { writeNamedWidgetValues } from '@/utils/restoreWidgetValues';
+import { hasHostGroupInputs } from '@/utils/hostGroups';
+import { fillFedGroups } from '@/utils/fedGroupSlots';
 import {
   SUBGRAPH_INPUT_NODE_ID as SUBGRAPH_INPUT_SENTINEL,
   SUBGRAPH_OUTPUT_NODE_ID as SUBGRAPH_OUTPUT_SENTINEL,
 } from '@/utils/canonicalWorkflowOps';
+
+/**
+ * The same repairs, for a copy the app goes on to read (to build a prompt or
+ * compare): a host's group children come back out of stock's saved layout.
+ */
+export function validateForUse(workflow: Workflow, nodeTypes: NodeTypes | null = null): Workflow {
+  const validated = fillFedGroups(validateAndNormalizeWorkflow(workflow, nodeTypes), nodeTypes);
+  return hasHostGroupInputs(validated) ? normalizeSubgraphPlaceholders(validated, nodeTypes) : validated;
+}
 
 export function validateAndNormalizeWorkflow(workflow: Workflow, nodeTypes: NodeTypes | null = null): Workflow {
   let next = collectRootLinkGarbage(workflow);
@@ -65,57 +78,13 @@ export function validateAndNormalizeWorkflow(workflow: Workflow, nodeTypes: Node
   // what every other frontend reads, and what rgthree's Fast Bypasser labels
   // its toggles from.
   next = materializeSubgraphTitles(next);
-  next = dropStaleNamedWidgetValues(next);
+  next = writeNamedWidgetValues(next, nodeTypes);
   // Last, so they see the finished graph: the envelope's fallback state counts
   // the links the steps above settled on, and the allocators clear every id
   // any of them introduced.
   next = ensureSubgraphDefinitionEnvelopes(next);
   next = reconcileIdAllocators(next);
   return next;
-}
-
-// ---------------------------------------------------------------------------
-// Named widget values
-// ---------------------------------------------------------------------------
-
-/**
- * Drop `widgets_values_named`, the name-keyed mirror of `widgets_values` that
- * ComfyUI frontend >= 1.49 writes on every node.
- *
- * We only ever edit the positional `widgets_values`, so carrying the mirror
- * through a mobile save would leave a stale copy of every value we changed.
- * That copy is inert today — `LiteGraph.namedValuesRestore` defaults to false,
- * so restore is positional — but if the user ever turns it on, the mirror wins
- * and every mobile edit silently reverts.
- *
- * Dropping it is safe: `LGraphNode.configure` falls back to positional restore
- * when the key is absent, and desktop regenerates it on its next save.
- */
-function dropStaleNamedWidgetValues(workflow: Workflow): Workflow {
-  const NAMED = 'widgets_values_named';
-  let touched = false;
-
-  const stripNodes = (nodes: WorkflowNode[]): WorkflowNode[] =>
-    nodes.map((node) => {
-      if (!(NAMED in node)) return node;
-      touched = true;
-      const rest = { ...(node as WorkflowNode & Record<string, unknown>) };
-      delete rest[NAMED];
-      return rest as WorkflowNode;
-    });
-
-  const nodes = stripNodes(workflow.nodes);
-  const subgraphs = workflow.definitions?.subgraphs?.map((subgraph) => {
-    const subgraphNodes = stripNodes(subgraph.nodes ?? []);
-    return subgraphNodes === subgraph.nodes ? subgraph : { ...subgraph, nodes: subgraphNodes };
-  });
-
-  if (!touched) return workflow;
-  return {
-    ...workflow,
-    nodes,
-    ...(subgraphs ? { definitions: { ...workflow.definitions, subgraphs } } : {}),
-  };
 }
 
 // ---------------------------------------------------------------------------

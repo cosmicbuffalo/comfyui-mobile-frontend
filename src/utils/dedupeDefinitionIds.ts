@@ -1,12 +1,11 @@
 import type { Workflow, WorkflowSubgraphDefinition } from '@/api/types';
-import { maxLinkIdAcrossScopes } from '@/utils/canonicalWorkflowOps';
+import { createIdAllocator, createLinkIdAllocator } from '@/utils/idAllocation';
 
 type Entity = { id: number; parentId?: number };
 type Reroute = Entity & { linkIds?: number[] };
 
 /** Fields of a definition that `WorkflowSubgraphDefinition` does not declare. */
 type FullDefinition = Omit<WorkflowSubgraphDefinition, 'definitions'> & {
-  floatingLinks?: Entity[];
   reroutes?: Reroute[];
   extra?: {
     linkExtensions?: Entity[];
@@ -18,26 +17,15 @@ type FullDefinition = Omit<WorkflowSubgraphDefinition, 'definitions'> & {
 const list = <T>(value: unknown): T[] => (Array.isArray(value) ? (value as T[]) : []);
 
 /** Stock's `remapNumericIds`: a taken id is reissued, a free one is kept. */
-function idAllocator(reserved: number[], counter: number) {
-  const used = new Set(reserved);
-  let last = reserved.reduce((max, id) => Math.max(max, id), counter);
-  return {
-    remap(items: Entity[]): Map<number, number> {
-      const remapped = new Map<number, number>();
-      for (const item of items) {
-        if (used.has(item.id)) {
-          let next = last + 1;
-          while (used.has(next)) next += 1;
-          remapped.set(item.id, next);
-          item.id = next;
-        }
-        used.add(item.id);
-        last = Math.max(last, item.id);
-      }
-      return remapped;
-    },
-    last: () => last,
-  };
+function remapNumericIds(items: Entity[], ids: ReturnType<typeof createIdAllocator>) {
+  const remapped = new Map<number, number>();
+  for (const item of items) {
+    if (ids.reserve(item.id)) continue;
+    const next = ids.mint();
+    remapped.set(item.id, next);
+    item.id = next;
+  }
+  return remapped;
 }
 
 /** Stock's `remapLinkReferences` (linkDeduplication.ts). */
@@ -75,7 +63,7 @@ function remapLinkReferences(def: FullDefinition, remapped: Map<number, number>)
 function remapRerouteReferences(def: FullDefinition, remapped: Map<number, number>): void {
   for (const item of [
     ...(def.reroutes ?? []),
-    ...((def.links ?? []) as Entity[]),
+    ...(def.links ?? []),
     ...(def.floatingLinks ?? []),
     ...(def.extra?.linkExtensions ?? []),
   ]) {
@@ -101,34 +89,23 @@ export function dedupeDefinitionIds(
   };
   collect(workflow.definitions?.subgraphs as FullDefinition[] | undefined);
 
-  const rootFloatingLinks = list<Entity>((workflow as { floatingLinks?: unknown }).floatingLinks);
-  const linkIds = idAllocator(
-    [
-      ...(workflow.links ?? []).map((link) => link[0]),
-      ...rootFloatingLinks.map((link) => link.id),
-      ...existing.flatMap((def) => [...((def.links ?? []) as Entity[]), ...(def.floatingLinks ?? [])])
-        .map((link) => link.id),
-    ],
-    maxLinkIdAcrossScopes(workflow),
-  );
-  const rerouteIds = idAllocator(
-    [
-      ...list<Entity>(workflow.extra?.reroutes),
-      ...list<Entity>((workflow as { reroutes?: unknown }).reroutes),
-      ...existing.flatMap((def) => def.reroutes ?? []),
-    ].map((reroute) => reroute.id),
-    0,
-  );
+  const linkIds = createLinkIdAllocator(workflow);
+  const rerouteIds = createIdAllocator(workflow.state?.lastRerouteId);
+  for (const reroute of [
+    ...list<Entity>(workflow.extra?.reroutes),
+    ...list<Entity>((workflow as { reroutes?: unknown }).reroutes),
+    ...existing.flatMap((def) => def.reroutes ?? []),
+  ]) rerouteIds.reserve(reroute.id);
 
   const dedupe = (def: FullDefinition): void => {
-    const links = linkIds.remap([...((def.links ?? []) as Entity[]), ...(def.floatingLinks ?? [])]);
+    const links = remapNumericIds([...(def.links ?? []), ...(def.floatingLinks ?? [])], linkIds);
     if (links.size > 0) remapLinkReferences(def, links);
-    const reroutes = rerouteIds.remap(def.reroutes ?? []);
+    const reroutes = remapNumericIds(def.reroutes ?? [], rerouteIds);
     if (reroutes.size > 0) remapRerouteReferences(def, reroutes);
     def.definitions?.subgraphs?.forEach(dedupe);
   };
   const clones = structuredClone(definitions) as FullDefinition[];
   clones.forEach(dedupe);
 
-  return { definitions: clones as WorkflowSubgraphDefinition[], lastLinkId: linkIds.last() };
+  return { definitions: clones as WorkflowSubgraphDefinition[], lastLinkId: linkIds.last };
 }

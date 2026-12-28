@@ -4,6 +4,7 @@ import type {
   WorkflowSubgraphDefinition,
   WorkflowSubgraphLink,
 } from "@/api/types";
+import { isOwnedGroup } from "@/utils/hostGroups";
 import { withBranchConnectionEdits } from '@/utils/branchNode';
 import {
   SUBGRAPH_INPUT_NODE_ID,
@@ -277,11 +278,10 @@ const connectBoundaryInput: WorkflowState["connectBoundaryInput"] = (slotIndex, 
     if (existing != null) removedLinkIds.add(existing);
   }
 
-  let nextLinkId = scope.linkIdBase;
   const newLinkIdByTarget = new Map<string, number>();
   const newLinks: WorkflowSubgraphLink[] = [];
   for (const { node, inputSlot } of resolvedTargets) {
-    nextLinkId += 1;
+    const nextLinkId = scope.linkIds.mint();
     newLinkIdByTarget.set(`${node.id}:${inputSlot}`, nextLinkId);
     newLinks.push({
       id: nextLinkId,
@@ -360,7 +360,7 @@ const connectBoundaryOutput: WorkflowState["connectBoundaryOutput"] = (slotIndex
   const newLinks: WorkflowSubgraphLink[] = [];
 
   if (source && sourceNode) {
-    const newLinkId = scope.linkIdBase + 1;
+    const newLinkId = scope.linkIds.mint();
     newLinks.push({
       id: newLinkId,
       origin_id: sourceNode.id,
@@ -486,7 +486,7 @@ const addBoundaryInput: WorkflowState["addBoundaryInput"] = (target) => {
     slot.label || slot.localized_name || slot.name || "input",
   );
   const slotIndex = existingInputs.length;
-  const newLinkId = scope.linkIdBase + 1;
+  const newLinkId = scope.linkIds.mint();
   const displaced = slot.link != null ? new Set([slot.link]) : new Set<number>();
 
   const nextNodes = pruneLinksFromNodes(scope.nodes, displaced).map((n) => {
@@ -577,7 +577,7 @@ const promoteWidget: WorkflowState["promoteWidget"] = (target, options) => {
     inputName,
   );
   const boundarySlot = (definition.inputs ?? []).length;
-  const newLinkId = scope.linkIdBase + 1;
+  const newLinkId = scope.linkIds.mint();
 
   const nextNodes = scope.nodes.map((candidate) => {
     if (candidate.id !== node.id) return candidate;
@@ -836,7 +836,7 @@ const setPromotedWidgetForm: WorkflowState["setPromotedWidgetForm"] = (target, f
   const resolved = resolvePromotedTarget(workflow, scope, nodeTypes, target);
   if (!resolved) return false;
   const { definition, node, widgetName, slot, innerWidgetIndex } = resolved;
-  if (slot.form === form) return false;
+  if (slot.form === form || isOwnedGroup(workflow, definition, slot.boundarySlot)) return false;
 
   const currentFrame = scopeStack[scopeStack.length - 1];
   const instanceNodeId = currentFrame?.type === "subgraph" ? currentFrame.placeholderNodeId : null;
@@ -907,7 +907,10 @@ function demoteBoundarySlot(
   if (!resolvePromotedInstance(workflow, scope.subgraphId, instanceNodeId, parentSubgraphId)) return false;
   // Read the value while the definition still describes the promotion: the
   // widgets_values index is derived from the boundary this is about to drop.
-  const promotedValue = getSubgraphBoundaryWidgetIndexForSlot(definition, boundarySlot, get().nodeTypes, getSubgraphDefinitionsMap(workflow)) == null
+  // A group's selector is not carried in: the interior holds another branch's
+  // widgets, and keeps its own value as stock does.
+  const promotedValue = isOwnedGroup(workflow, definition, boundarySlot)
+    || getSubgraphBoundaryWidgetIndexForSlot(definition, boundarySlot, get().nodeTypes, getSubgraphDefinitionsMap(workflow)) == null
     ? undefined
     : readInstancePromotedValue(workflow, scope.subgraphId, instanceNodeId, boundarySlot, parentSubgraphId, get().nodeTypes);
 
@@ -931,7 +934,7 @@ function demoteBoundarySlot(
   }
   if (landed.size === 0) return false;
 
-  const nextNodes = scope.nodes.map((candidate) => {
+  const bringHome = (candidate: WorkflowNode) => {
     const writes = landed.get(candidate.id);
     if (!writes) return candidate;
     let next = candidate;
@@ -961,14 +964,22 @@ function demoteBoundarySlot(
       }
     }
     return next;
-  });
+  };
 
-  set({ workflow: scope.applyPatch(workflow, { nodes: nextNodes }) });
   // Drops the slot, its links, the link references on the inner nodes, and the
-  // widgets_values entry it owned on every instance.
+  // widgets_values entry it owned on every instance. First: restoring a widget
+  // marker ahead of it would change which values the instances are read as holding.
   removeBoundarySlot("input", boundarySlot, { subgraphId: scope.subgraphId });
+  writeInnerNodes(scope.subgraphId, bringHome);
 
   return true;
+}
+
+function writeInnerNodes(subgraphId: string, change: (node: WorkflowNode) => WorkflowNode) {
+  const { workflow, scopeStack } = get();
+  const scope = workflow && targetSubgraphScope(workflow, scopeStack, subgraphId);
+  if (!workflow || !scope) return;
+  set({ workflow: scope.applyPatch(workflow, { nodes: scope.nodes.map(change) }) });
 }
 
 /**
@@ -1007,28 +1018,21 @@ const demoteWidget: WorkflowState["demoteWidget"] = (target) => runUndoTransacti
   // removeBoundarySlot below reconciles the instances; this index is only for
   // reading the value being carried home, before any of that happens.
   const widgetIndex = getSubgraphBoundaryWidgetIndexForSlot(definition, slot.boundarySlot, get().nodeTypes, getSubgraphDefinitionsMap(workflow));
-  const promotedValue = widgetIndex == null
+  const promotedValue = widgetIndex == null || isOwnedGroup(workflow, definition, slot.boundarySlot)
     ? undefined
     : readInstancePromotedValue(workflow, scope.subgraphId, instanceNodeId, slot.boundarySlot, parentDefinitionId(scopeStack), get().nodeTypes);
 
-  // Bring the value home first: removeBoundarySlot reads the definition it is
-  // about to change, so it has to run against a workflow that still describes
-  // the promotion. The value write touches only the inner node.
-  if (promotedValue !== undefined || slot.form === "input") {
-    const nextNodes = scope.nodes.map((candidate) => {
-      if (candidate.id !== node.id) return candidate;
-      const withWidget = promotedValue === undefined
-        ? candidate
-        : setInnerWidgetValue(candidate, widgetName, innerWidgetIndex, promotedValue, { workflow, nodeTypes });
-      // A socket-form promotion left the slot without widget metadata; restore
-      // it so the widget draws again once the link is gone.
-      const inputs = [...withWidget.inputs];
-      const input = { ...inputs[slot.targetSlot], widget: { name: widgetName } };
-      inputs[slot.targetSlot] = input;
-      return { ...withWidget, inputs };
-    });
-    set({ workflow: scope.applyPatch(workflow, { nodes: nextNodes }) });
-  }
+  const bringHome = (candidate: WorkflowNode) => {
+    if (candidate.id !== node.id || (promotedValue === undefined && slot.form !== "input")) return candidate;
+    const withWidget = promotedValue === undefined
+      ? candidate
+      : setInnerWidgetValue(candidate, widgetName, innerWidgetIndex, promotedValue, { workflow, nodeTypes });
+    // A socket-form promotion left the slot without widget metadata; restore
+    // it so the widget draws again once the link is gone.
+    const inputs = [...withWidget.inputs];
+    inputs[slot.targetSlot] = { ...inputs[slot.targetSlot], widget: { name: widgetName } };
+    return { ...withWidget, inputs };
+  };
 
   // A boundary can feed several inner widgets at once. Demoting one of them is
   // about THIS widget, so the slot only goes when it was the last thing on it —
@@ -1054,7 +1058,7 @@ const demoteWidget: WorkflowState["demoteWidget"] = (target) => runUndoTransacti
     const scopeNow = currentSubgraphScope(current, scopeStack);
     if (!scopeNow || !severed) return false;
     const patched = scopeNow.applyPatch(current, {
-      nodes: scopeNow.nodes.map((candidate) =>
+      nodes: scopeNow.nodes.map(bringHome).map((candidate) =>
         candidate.id === node.id
           ? {
               ...candidate,
@@ -1083,6 +1087,7 @@ const demoteWidget: WorkflowState["demoteWidget"] = (target) => runUndoTransacti
   // and — for a widget-backed input — the widgets_values entry on every
   // instance.
   removeBoundarySlot("input", slot.boundarySlot);
+  writeInnerNodes(scope.subgraphId, bringHome);
 
   return true;
 });
@@ -1122,7 +1127,7 @@ const addBoundaryOutput: WorkflowState["addBoundaryOutput"] = (source) => {
     slot.label || slot.localized_name || slot.name || "output",
   );
   const slotIndex = existingOutputs.length;
-  const newLinkId = scope.linkIdBase + 1;
+  const newLinkId = scope.linkIds.mint();
 
   const nextNodes = scope.nodes.map((n) => {
     if (n.id !== node.id) return n;

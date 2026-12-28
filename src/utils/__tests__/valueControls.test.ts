@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
+import { nextPromotedNumericValue } from '../promotedSeedControls';
 import { advanceValueControls, nextStockCombo, nextStockNumber } from '../valueControls';
 
 const fixed = (value: number) => () => value;
@@ -26,15 +27,26 @@ describe('nextStockNumber (computeNextNumberValue + the widget callback)', () =>
     expect(nextStockNumber('INT', { min: 10, max: 20, step: 2 }, 'randomize', 0, fixed(0.99))).toBe(18);
   });
 
-  it('steps a FLOAT by 0.5 when it declares no step, and rounds it only by its own round', () => {
+  it('steps a FLOAT by 0.5 when it declares no step, and keeps no more decimals than its round or step', () => {
     expect(nextStockNumber('FLOAT', { min: 0, max: 10 }, 'increment', 1)).toBe(1.5);
-    expect(nextStockNumber('FLOAT', { min: 0, max: 1, step: 0.1 }, 'increment', 0.2)).toBe(0.2 + 0.1);
+    expect(nextStockNumber('FLOAT', { min: 0, max: 1, step: 0.1 }, 'increment', 0.2)).toBe(0.3);
+    expect(nextStockNumber('FLOAT', { min: 0, max: 2, step: 0.25 }, 'increment', 0.5)).toBe(0.75);
+    expect(nextStockNumber('FLOAT', { min: 0, max: 10, step: 0.1, round: 0.01 }, 'increment', 0.7)).toBe(0.8);
+    expect(nextStockNumber('FLOAT', { min: 0, max: 0.05, step: 0.1 }, 'increment', 0)).toBe(0.05);
     expect(nextStockNumber('FLOAT', { min: 0, max: 1, step: 0.1, round: 0.1 }, 'increment', 0.2)).toBe(0.3);
   });
 
   it('leaves a value that is not a number alone', () => {
     expect(nextStockNumber('INT', {}, 'increment', '4')).toBeUndefined();
   });
+});
+
+it('steps a value promoted to a subgraph node by the same rules', () => {
+  const next = (numericOptions: Record<string, unknown>, current: number, numericType: 'INT' | 'FLOAT' = 'FLOAT') =>
+    nextPromotedNumericValue({ mode: 'increment', numericType, numericOptions }, current);
+  expect(next({ min: 0, max: 10, step: 0.1 }, 0.7)).toBe(0.8);
+  expect(next({}, 1)).toBe(1.5);
+  expect(next({ min: 0, max: 100, step: 8 }, 8, 'INT')).toBe(16);
 });
 
 describe('nextStockCombo (computeNextComboValue)', () => {

@@ -1,6 +1,8 @@
 import type { NodeTypes, Workflow, WorkflowLink, WorkflowNode, WorkflowSubgraphLink } from '@/api/types';
+import { orderSubgraphInputs } from '@/utils/orderSubgraphInputs';
 import type { WorkflowSet } from '@/hooks/useWorkflow/state';
 import { getActiveNodeInputDefinitions, growAutogrowNode } from './workflowInputs/dynamicComboRebuild';
+import { autogrowTemplate, isAutogrow, reconcileAutogrowGroup } from './workflowInputs/autogrow';
 import { commonMatchType, matchTypeTemplate } from './matchType';
 import { getLinkId, getLinkOriginId, getLinkOriginSlot, getLinkTargetId, getLinkTargetSlot } from './canonicalWorkflowOps';
 import { findSubgraph } from '@/utils/canonicalWorkflowOps';
@@ -41,25 +43,45 @@ function isBranch(node: WorkflowNode, types: NodeTypes): boolean {
     .some(field => field[1]?.widgetType === 'COMFY_BRANCH_INPUT_NAMES');
 }
 
-function compactBranchInputs(node: WorkflowNode, disconnected: Set<string>) {
-  const group = node.inputs.filter(input => input.name.startsWith('autogrow.'));
-  for (let i = 0; i < group.length; i++) {
-    if (group[i].link != null || !disconnected.has(group[i].name)) continue;
-    for (let j = i; j + 1 < group.length; j++) group[j].link = group[j + 1].link;
-    group.at(-1)!.link = null;
-    while (group.length > 1 && group.at(-1)!.link == null && group.at(-2)!.link == null) {
-      const removed = group.pop()!;
-      node.inputs = node.inputs.filter(input => input !== removed);
-    }
-  }
+function autogrowGroups(node: WorkflowNode, types: NodeTypes) {
+  const def = types[node.type];
+  return def ? getActiveNodeInputDefinitions(def, node).filter(field => isAutogrow(field.inputDef[0])) : [];
 }
 
-function remapBranchLinks(nodes: WorkflowNode[], links: Link[], types: NodeTypes): Link[] {
+/**
+ * Stock's Autogrow connection handler (dynamicWidgets.ts). `lost` names the
+ * inputs that had a link taken away: each group packs forward from the first of
+ * them, unless that is a required member before the last one. A connected group
+ * controller replaces the members.
+ */
+function settleAutogrow(node: WorkflowNode, types: NodeTypes, lost: Set<string>): WorkflowNode {
+  let next = node;
+  for (const { qualifiedName: group, inputDef } of autogrowGroups(node, types)) {
+    const prefix = `${group}.`;
+    if (next.inputs.find(input => input.name === group)?.link != null) {
+      if (next.inputs.some(input => input.name.startsWith(prefix))) {
+        next = { ...next, inputs: next.inputs.filter(input => !input.name.startsWith(prefix)) };
+      }
+      continue;
+    }
+    const { names, min } = autogrowTemplate(inputDef[1]);
+    const ordinals = [...lost].flatMap(name => {
+      const ordinal = name.startsWith(prefix) ? names.indexOf(name.slice(prefix.length)) : -1;
+      return ordinal >= 0 && ordinal + 1 >= min ? [ordinal] : [];
+    });
+    if (ordinals.length) next = reconcileAutogrowGroup(next, group, inputDef[1], { compactFrom: Math.min(...ordinals) });
+  }
+  return growAutogrowNode(next, types[node.type]);
+}
+
+function remapLinks(nodes: WorkflowNode[], links: Link[]): Link[] {
   return links.map(link => {
     const target = nodes.find(node => node.id === getLinkTargetId(link));
-    if (!target || !isBranch(target, types)) return link;
+    if (!target) return link;
     const slot = target.inputs.findIndex(input => input.link === getLinkId(link));
-    return slot < 0 ? link : updateLink(link, slot, Array.isArray(link) ? link[5] : link.type);
+    return slot < 0 || slot === getLinkTargetSlot(link)
+      ? link
+      : updateLink(link, slot, Array.isArray(link) ? link[5] : link.type);
   });
 }
 
@@ -68,7 +90,8 @@ export function withBranchConnectionEdits(set: WorkflowSet): WorkflowSet {
   return patch => set(state => {
     const next = typeof patch === 'function' ? patch(state) : patch;
     if (!next.workflow || !state.workflow || !state.nodeTypes || next.workflow === state.workflow) return next;
-    return { ...next, workflow: syncBranchAndMatchTypes(next.workflow, state.nodeTypes, state.workflow) };
+    const synced = syncBranchAndMatchTypes(next.workflow, state.nodeTypes, state.workflow);
+    return { ...next, workflow: orderSubgraphInputs(synced, state.nodeTypes, state.workflow) };
   });
 }
 
@@ -112,19 +135,38 @@ export function syncBranchAndMatchTypes(workflow: Workflow, types: NodeTypes, pr
     if (!pending.size && !branchEdits.size) return { nodes: originalNodes, links: originalLinks };
     let nodes = originalNodes.map(node => ({ ...node, inputs: node.inputs.map(input => ({ ...input })), outputs: node.outputs.map(output => ({ ...output })) }));
     let links = [...originalLinks];
-    for (const node of nodes) {
-      if (!isBranch(node, types) || !pending.has(node.id)) continue;
-      branchEdits.add(node.id);
-      const old = previousNodes.find(old => old.id === node.id && old.itemKey === node.itemKey);
-      const removedNames = new Set(old?.inputs.filter(input => input.name.startsWith('autogrow.') && !node.inputs.some(next => next.name === input.name)).map(input => input.name));
-      for (const prior of old?.inputs ?? []) {
-        if (removedNames.has(prior.name)) node.inputs.splice(old!.inputs.indexOf(prior), 0, { ...prior, link: null });
+    // A link is lost when its input is left empty, gone, or fed from elsewhere;
+    // a renumbered id is the same connection.
+    const source = (linkId: number | null | undefined, table: Map<number, Link>) => {
+      const link = linkId == null ? undefined : table.get(linkId);
+      return link ? `${getLinkOriginId(link)}:${getLinkOriginSlot(link)}` : null;
+    };
+    const dropDeadLinks = (node: WorkflowNode, names: Set<string>) => {
+      const before = node.inputs.flatMap(input => input.link ?? []);
+      Object.assign(node, settleAutogrow(node, types, names));
+      const held = new Set(node.inputs.map(input => input.link));
+      const dead = new Set(before.filter(id => !held.has(id)));
+      if (dead.size) {
+        links = links.filter(link => !dead.has(getLinkId(link)));
+        for (const other of nodes) for (const output of other.outputs) {
+          if (output.links?.some(id => dead.has(id))) output.links = output.links.filter(id => !dead.has(id));
+        }
       }
-      const disconnected = new Set(old?.inputs.filter(input => input.link != null && node.inputs.some(next => next.name === input.name && next.link == null)).map(input => input.name));
-      compactBranchInputs(node, new Set([...disconnected, ...removedNames]));
-      Object.assign(node, growAutogrowNode(node, types[node.type]));
+      links = remapLinks([node], links);
+    };
+    for (const node of nodes) {
+      if (!pending.has(node.id)) continue;
+      const branch = isBranch(node, types);
+      if (branch) branchEdits.add(node.id);
+      const old = previousNodes.find(old => old.id === node.id && old.itemKey === node.itemKey && old.type === node.type);
+      if (!autogrowGroups(node, types).length) continue;
+      const lost = new Set((old?.inputs ?? []).filter(input => {
+        const was = source(input.link, oldLinks);
+        if (was === null) return false;
+        return source(node.inputs.find(next => next.name === input.name)?.link, newLinks) !== was;
+      }).map(input => input.name));
+      dropDeadLinks(node, lost);
     }
-    links = remapBranchLinks(nodes.filter(node => pending.has(node.id)), links, types);
     // Only input events enter the queue. Changed outputs notify their consumers,
     // exactly as stock's changeOutputType; unrelated nodes retain saved types.
     const maxEvents = (nodes.length + 1) * (links.length + 1);
@@ -173,11 +215,8 @@ export function syncBranchAndMatchTypes(workflow: Workflow, types: NodeTypes, pr
               if (target) {
                 const targetInput = target.inputs[getLinkTargetSlot(link)];
                 targetInput.link = null;
-                if (isBranch(target, types)) {
-                  compactBranchInputs(target, new Set([targetInput.name]));
-                  links = remapBranchLinks([target], links, types);
-                  branchEdits.add(target.id);
-                }
+                dropDeadLinks(target, new Set([targetInput.name]));
+                if (isBranch(target, types)) branchEdits.add(target.id);
               }
             }
             if (target) enqueue(target.id, input && 'name' in input ? String(input.name) : undefined);

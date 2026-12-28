@@ -1,3 +1,4 @@
+import type { ExtensionRuntime } from '@/domHost/runtime/nodeClasses';
 import type { NodeTypes } from '@/api/types';
 import { upperTypeName } from '@/utils/workflowInputs/typeName';
 
@@ -24,6 +25,14 @@ const CORE_SOCKET_TYPES = new Set([
   '*', 'COMFY_MATCHTYPE_V3',
 ]);
 
+// The extension host fills this registry through getCustomWidgets. Stock's
+// widgetStore looks up constructors by the exact type, including case.
+export const customWidgetConstructors: ReturnType<ExtensionRuntime['customWidgets']> = Object.create(null);
+
+function isRegisteredCustomWidget(type: string | unknown[]): boolean {
+  return typeof type === 'string' && typeof customWidgetConstructors[type] === 'function';
+}
+
 let outputTypes = new Set<string>();
 
 /** Remember which types the installed nodes output. Call when definitions load. */
@@ -40,13 +49,12 @@ export function registerNodeOutputTypes(nodeTypes: NodeTypes): void {
 
 /**
  * Whether an input of this type, absent from a saved node and carrying no
- * widget declaration, is a data socket. Mobile cannot see which types a pack's
- * JS registers as widgets, so a type no installed node outputs is taken to be
- * one of those.
+ * widget declaration, is a data socket. For packs whose scripts have not
+ * loaded, keep the legacy fallback for types no installed node outputs.
  */
 export function isDataSocketType(typeOrOptions: string | unknown[]): boolean {
   const type = upperTypeName(typeOrOptions);
-  if (STOCK_WIDGET_TYPES.has(type)) return false;
+  if (STOCK_WIDGET_TYPES.has(type) || isRegisteredCustomWidget(typeOrOptions)) return false;
   // Stock registers no widget for a union; one that has a widget declares widgetType.
   return CORE_SOCKET_TYPES.has(type) || type.includes(',') || outputTypes.has(type);
 }

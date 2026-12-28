@@ -154,30 +154,6 @@ export function getDynamicComboSubInputs(
  * connection-only inputs commonly publish `default: null`.
  */
 
-export function normalizeWidgetValue(
-  value: unknown,
-  typeOrOptions: string | unknown[],
-): unknown {
-  if (typeOrOptions === 'INT') {
-    if (typeof value === 'string' && value.trim() !== '' && !Number.isNaN(Number(value))) {
-      return Math.trunc(Number(value));
-    }
-  }
-
-  if (typeOrOptions === 'FLOAT') {
-    if (typeof value === 'string' && value.trim() !== '' && !Number.isNaN(Number(value))) {
-      return Number(value);
-    }
-  }
-
-  if (typeOrOptions === 'BOOLEAN' && typeof value === 'string') {
-    if (value.toLowerCase() === 'true') return true;
-    if (value.toLowerCase() === 'false') return false;
-  }
-
-  return value;
-}
-
 /**
  * The value a combo serializes into the prompt, as stock does: the matching
  * option, else the saved value unchanged, so a value the server doesn't offer

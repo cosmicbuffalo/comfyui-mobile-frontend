@@ -10,6 +10,7 @@ import { collectPromotedWidgetViews, readInstancePromotedValue } from '@/utils/p
 import { resolveSubgraphPlaceholderWidgetDefs } from '@/utils/widgetDefinitions';
 import { resolvePromotedSeedControls } from '@/utils/promotedSeedControls';
 import { restoreExecutedSeedWidgets } from '@/utils/seedRestore';
+import { stripNamedWidgetValues } from '@/utils/restoreWidgetValues';
 import { dissolveSubgraph } from '@/utils/dissolveSubgraph';
 import { replaceSubgraphInstance } from '@/utils/replaceSubgraphInstance';
 
@@ -85,7 +86,8 @@ for (const renamed of [false, true]) {
       const { workflow: open, originalWorkflow } = useWorkflowStore.getState();
       expect(isWorkflowModified(open, originalWorkflow)).toBe(false);
       expect(open!.nodes[0]).toEqual(workflow.nodes[0]);
-      expect(getWorkflowForPersistence(open!)!.nodes[0]).toEqual(workflow.nodes[0]);
+      // The saved copy adds the name-keyed values, as stock does.
+      expect(stripNamedWidgetValues(getWorkflowForPersistence(open!)!, useWorkflowStore.getState().nodeTypes).nodes[0]).toEqual(workflow.nodes[0]);
     });
 
     it('keeps card values, edits, prompt inputs and a save round trip in agreement', () => {

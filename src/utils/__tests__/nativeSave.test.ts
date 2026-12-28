@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { NATIVE_APP_UA_MARKER, isInNativeApp } from '@/utils/nativeApp';
+import { IOS_APP_UA_MARKER, isInNativeApp } from '@/utils/nativeApp';
 import { canSaveToPhotosInNativeApp, saveToPhotosInNativeApp } from '@/utils/nativeSave';
 
 // The Save-to-Photos bridge: the only path by which a download reaches the
@@ -11,7 +11,7 @@ import { canSaveToPhotosInNativeApp, saveToPhotosInNativeApp } from '@/utils/nat
 type Complete = (requestId: number, ok: boolean) => void;
 
 const WEB_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Safari/605.1.15';
-const APP_UA = `${WEB_UA} ${NATIVE_APP_UA_MARKER}/1.0`;
+const APP_UA = `${WEB_UA} ${IOS_APP_UA_MARKER}/1.0`;
 
 function setUserAgent(value: string) {
   Object.defineProperty(navigator, 'userAgent', { configurable: true, value });

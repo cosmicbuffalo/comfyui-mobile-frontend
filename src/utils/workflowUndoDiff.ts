@@ -1,3 +1,4 @@
+import type { HostGroupNode } from '@/utils/hostGroups';
 import type { NodeTypes, Workflow, WorkflowGroup, WorkflowNode } from "@/api/types";
 import { resolveSeedWidgetIndices } from "@/hooks/useWorkflow/seedExpansion";
 import { changedSeedWidgets } from "@/utils/undoSeeds";
@@ -264,6 +265,11 @@ export function diffWorkflowChange(
     if (nonWidget) {
       noteNode(subgraphId, b, "edited");
       structural = true;
+      continue;
+    }
+    // A host's group children are values held beside the array.
+    if (JSON.stringify((a as HostGroupNode).host_group_values) !== JSON.stringify((b as HostGroupNode).host_group_values)) {
+      noteNode(subgraphId, b, "edited");
       continue;
     }
     const seedIndices = resolveSeedWidgetIndices(next, nodeTypes, b);
