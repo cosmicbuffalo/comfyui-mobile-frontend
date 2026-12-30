@@ -1,14 +1,15 @@
-"""A copy-to-input replaces only a file the viewer owns; anything else gets a new name.
+"""A copy-to-input never replaces an existing input file.
 
-Only a file's owner may replace it, an admin included. Copying onto an input
-file that belongs to another account, or to nobody, lands beside it under a
-free name and answers with that name, which the app puts on the widget. The
-node says who owns the target through `mobile_auth.owns_file`, which forwards
-to `api.owns_file`. With no node the route is as it was.
+Another workflow may load the file already there, so the copy lands beside it
+under a free name and answers with that name, which the app puts on the widget.
+A file with the same bytes is reused when it is the viewer's own;
+`mobile_auth.owns_file` says whose it is, forwarding to `api.owns_file`.
 """
 import json
+import os
 import sys
 import types
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -138,25 +139,76 @@ async def test_a_copy_onto_a_file_that_is_not_the_viewers_takes_a_new_name(copy_
 
 
 @pytest.mark.asyncio
-async def test_a_copy_onto_the_viewers_own_file_replaces_it(copy_env):
+@pytest.mark.parametrize("node", [True, False])
+async def test_a_copy_never_replaces_an_input_even_the_viewers_own(copy_env, node):
     out_dir, in_dir = copy_env
     (out_dir / "same-name.png").write_bytes(b"new")
     (in_dir / "same-name.png").write_bytes(b"mine")
-    _install_node(owns_file=lambda path, user=None: True)
-    response = await aliases.api_copy_file_to_input(_request(path="same-name.png"))
-    assert response.status == 200
-    assert json.loads(response.body)["name"] == "same-name.png"
-    assert (in_dir / "same-name.png").read_bytes() == b"new"
+    if node:
+        _install_node(owns_file=lambda path, user=None: True)
+    for _ in range(2):  # the second copy reuses the first
+        response = await aliases.api_copy_file_to_input(_request(path="same-name.png"))
+        assert response.status == 200
+        assert json.loads(response.body)["name"] == "same-name_1.png"
+    assert (in_dir / "same-name.png").read_bytes() == b"mine"
+    assert (in_dir / "same-name_1.png").read_bytes() == b"new"
+    assert sorted(p.name for p in in_dir.iterdir()) == ["same-name.png", "same-name_1.png"]
 
 
 @pytest.mark.asyncio
-async def test_no_node_replaces_as_before(copy_env):
+@pytest.mark.parametrize("links", [True, False])
+async def test_the_same_bytes_are_reused_and_nothing_is_left_behind(copy_env, monkeypatch, links):
     out_dir, in_dir = copy_env
-    (out_dir / "same-name.png").write_bytes(b"new")
-    (in_dir / "same-name.png").write_bytes(b"old")
-    response = await aliases.api_copy_file_to_input(_request(path="same-name.png"))
-    assert response.status == 200
-    assert (in_dir / "same-name.png").read_bytes() == b"new"
+    if not links:
+        def no_links(*args, **kwargs):
+            raise OSError("not supported")
+
+        monkeypatch.setattr(os, "link", no_links)
+    (out_dir / "again.png").write_bytes(b"same")
+    for _ in range(2):
+        response = await aliases.api_copy_file_to_input(_request(path="again.png"))
+        assert json.loads(response.body)["name"] == "again.png"
+    assert [p.name for p in in_dir.iterdir()] == ["again.png"]
+    assert (in_dir / "again.png").read_bytes() == b"same"
+    assert (out_dir / "again.png").read_bytes() == b"same"
+
+
+@pytest.mark.asyncio
+async def test_a_new_file_with_the_old_size_and_time_is_not_taken_for_the_old_one(copy_env):
+    out_dir, in_dir = copy_env
+    for n, data in enumerate((b"one", b"two")):
+        fresh = out_dir / "fresh.part"
+        fresh.write_bytes(data)
+        os.utime(fresh, (1000, 1000))
+        fresh.replace(out_dir / "ref.png")
+        if n == 0:
+            (in_dir / "ref.png").write_bytes(data)
+            os.utime(in_dir / "ref.png", (1000, 1000))
+        response = await aliases.api_copy_file_to_input(_request(path="ref.png"))
+        assert (in_dir / json.loads(response.body)["name"]).read_bytes() == data
+
+
+@pytest.mark.parametrize("links", [True, False])
+def test_copies_racing_for_one_name_all_survive(tmp_path, monkeypatch, links):
+    if not links:
+        def no_links(*args, **kwargs):
+            raise OSError("not supported")
+
+        monkeypatch.setattr(os, "link", no_links)
+    in_dir = tmp_path / "input"
+    in_dir.mkdir()
+    sources = []
+    for n in range(8):
+        source = tmp_path / f"{n}.png"
+        source.write_bytes(bytes([n]) * 2000)
+        sources.append(source)
+    with ThreadPoolExecutor(8) as pool:
+        names = list(pool.map(lambda source: aliases._publish_without_replacing(
+            str(source), str(in_dir), "ref.png", lambda target: False, True), sources))
+    assert len(set(names)) == 8
+    for source, name in zip(sources, names):
+        assert (in_dir / name).read_bytes() == source.read_bytes()
+    assert sorted(p.name for p in in_dir.iterdir()) == sorted(names)
 
 
 @pytest.mark.asyncio
