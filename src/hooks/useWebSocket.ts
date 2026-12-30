@@ -825,8 +825,9 @@ export function useWebSocket() {
           // the backend and appear in the Outputs panel via the history fetch.
           if (ctx.orphaned) break;
           const itemKeysForOutput = resolveNodeHierarchicalKeysForOutput(node, ctx);
-          // Stock writes a result only into the workflow that queued it.
-          if (output && useWorkflowStore.getState().promptToSession[prompt_id]) {
+          // A variation ran on a throwaway copy, not the tab's workflow.
+          if (output && useWorkflowStore.getState().promptToSession[prompt_id]
+            && !useQueueStore.getState().shadowQueueJobs[prompt_id]?.variation) {
             recordModelOutput(useWorkflowStore.setState, ctx.sessionId, itemKeysForOutput, output);
           }
           if (Array.isArray(output?.dims)) {

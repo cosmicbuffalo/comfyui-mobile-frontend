@@ -1170,9 +1170,10 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
 
       const prompt = await buildQueuePrompt(expandedForQueue, promptKeyMap, nodeTypes, expandedSeedOverrides);
       const cameraWrites = await applyViewportValues(prompt, iterationWorkflow, nodeTypes);
-      if (cameraWrites.size) {
+      if (!variations && cameraWrites.size) {
         // Stock writes the sent camera into the node while queueing.
-        if (liveTarget() !== 'gone') recordOnTab(set, sid, (workflow) => writeCameraConfigs(workflow, cameraWrites));
+        if (liveTarget() !== 'gone') recordOnTab(set, sid, (workflow) =>
+          writeCameraConfigs(workflow, cameraWrites, { workflow: iterationWorkflow, nodeTypes }));
         currentWorkflow = writeCameraConfigs(currentWorkflow, cameraWrites);
       }
       if (liveTarget() === 'active') await serializeDomHostPrompt(prompt, iterationWorkflow, { seedOverrides });
@@ -1452,6 +1453,7 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
           useQueueStore.getState().registerLocalPrompt(promptId);
           useQueueStore.getState().recordQueuedPrompt(promptId, promptRequest, {
             sessionId: sid,
+            variation: Boolean(variations),
           });
           let workflowDiffForMetadata: ReturnType<typeof computeQueueWorkflowDiff> | undefined;
           // Compute & store this queue item's workflow diff (prompt

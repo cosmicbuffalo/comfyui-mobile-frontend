@@ -83,6 +83,7 @@ export const createQueueRecoverySlice: StateCreator<
           status: 'pending',
           queuedAt: Date.now(),
           sessionId: options?.sessionId,
+          variation: options?.variation,
         },
       },
       recoverableJobIds: state.recoverableJobIds.filter((id) => id !== promptId),

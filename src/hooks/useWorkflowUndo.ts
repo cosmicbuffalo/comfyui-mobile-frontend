@@ -5,6 +5,7 @@ import type { HierarchicalKey } from '@/utils/workflowHierarchy';
 import { useWorkflowStore } from '@/hooks/useWorkflow';
 import { useGenerationSettingsStore } from '@/hooks/useGenerationSettings';
 import { diffWorkflowChange, type WorkflowChangeDiff, type WorkflowChangeTarget } from '@/utils/workflowUndoDiff';
+import { restoreRecordedCameras } from '@/utils/load3dPrompt';
 import { preserveCurrentSeeds, seedWidgetKey } from '@/utils/undoSeeds';
 import { inRunRecord, inSeedBump } from '@/utils/seedBump';
 import { reconcileScopeStack } from '@/utils/subgraphInstanceNavigation';
@@ -186,9 +187,11 @@ function describeWorkflowChange(
   return structural ? 'Edit workflow' : 'Edit node';
 }
 
-/** The workflow a restore puts back: the snapshot's, with the seeds on screen. */
-function restoreSnapshotWorkflow(snapshot: UndoSnapshot, current: Workflow, nodeTypes: NodeTypes | null): Workflow {
-  const restored = structuredClone(snapshot.workflow);
+/** Restore the snapshot with the recorded cameras and the seeds on screen. */
+function restoreSnapshotWorkflow(
+  snapshot: UndoSnapshot, current: Workflow, original: Workflow | null, nodeTypes: NodeTypes | null,
+): Workflow {
+  const restored = restoreRecordedCameras(structuredClone(snapshot.workflow), original, nodeTypes);
   return preserveCurrentSeeds(restored, current, nodeTypes, new Set(snapshot.manualSeeds ?? []));
 }
 
@@ -559,7 +562,7 @@ export const useWorkflowUndoStore = create<WorkflowUndoState>((set, get) => ({
     );
 
     applyingUndoRedo = true;
-    const restoredWorkflow = restoreSnapshotWorkflow(target, current.workflow, wf.nodeTypes);
+    const restoredWorkflow = restoreSnapshotWorkflow(target, current.workflow, wf.originalWorkflow, wf.nodeTypes);
     useWorkflowStore.setState({
       workflow: restoredWorkflow,
       mobileLayout: structuredClone(target.mobileLayout),
@@ -610,7 +613,7 @@ export const useWorkflowUndoStore = create<WorkflowUndoState>((set, get) => ({
     );
 
     applyingUndoRedo = true;
-    const restoredWorkflow = restoreSnapshotWorkflow(target, current.workflow, wf.nodeTypes);
+    const restoredWorkflow = restoreSnapshotWorkflow(target, current.workflow, wf.originalWorkflow, wf.nodeTypes);
     useWorkflowStore.setState({
       workflow: restoredWorkflow,
       mobileLayout: structuredClone(target.mobileLayout),
