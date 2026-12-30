@@ -5,6 +5,11 @@ import './index.css'
 import App from './App.tsx'
 import { initialLocaleReady } from './i18n'
 import { AuthGate } from './components/AuthGate'
+import { installNativeHiddenState } from './utils/nativeHiddenState'
+
+// Here rather than in App, which is not mounted on the sign-in or loading
+// screens: the iOS app covers itself for as long as it has heard nothing.
+installNativeHiddenState()
 
 // Register the push service worker. Harmless without a subscription; it just
 // needs to be active so the user can opt into notifications. Only works in a

@@ -33,6 +33,7 @@ import {
   getPromptInputImages,
   getQueueImageKey,
   preserveQueueImageOrder,
+  isQueueItemHiddenInView,
 } from './queueUtils';
 import { PromptPreview, type PromptPreviewInputImage } from './PromptPreview';
 import { getDisplayName } from '@/components/AppMenu/userWorkflowHelpers';
@@ -755,6 +756,8 @@ function QueueCardComponent({
   const favoriteIds = useMemo(() => new Set(favorites), [favorites]);
   const rejected = useOutputsStore((s) => s.rejected);
   const rejectedIds = useMemo(() => new Set(rejected), [rejected]);
+  const hiddenOutputs = useOutputsStore((s) => s.hiddenIds);
+  const hiddenOutputIds = useMemo(() => new Set(hiddenOutputs), [hiddenOutputs]);
   const toggleFavorite = useOutputsStore((s) => s.toggleFavorite);
   const toggleRejected = useOutputsStore((s) => s.toggleRejected);
   const videoRefs = useRef(new Map<string, HTMLVideoElement>());
@@ -1018,7 +1021,8 @@ function QueueCardComponent({
   // A queue item belongs to a hidden workflow if its still-open owning session
   // is hidden (running/pending items) or the finished entry was tagged hidden at
   // enqueue (done items). Mirrors the top bar's italic + eye-off treatment.
-  const isHiddenWorkflowItem = owningWorkflow.hidden || Boolean(historyData?.hidden);
+  // A finished run with any output hidden since counts as hidden too.
+  const isHiddenWorkflowItem = owningWorkflow.hidden || isQueueItemHiddenInView(item, hiddenOutputIds);
   // The prompt walk depends only on the prompt itself — keep it out of the
   // sourceImages memo, which re-runs on every arriving preview frame. A
   // recovered/malformed entry can lack data.prompt entirely (the metadata memo

@@ -1,3 +1,4 @@
+import { hasDotHiddenPathSegment } from '@/utils/hiddenPath';
 import { getImageUrl, getImagePreviewUrl, type FileItem } from '@/api/client';
 import type { Workflow } from '@/api/types';
 import { extractMetadata } from '@/utils/metadata';
@@ -50,6 +51,26 @@ export function getHistoryImageFileId(image: HistoryImageSource): string {
     ? `${image.subfolder}/${image.filename}`
     : image.filename;
   return `${image.type}/${filePath}`;
+}
+
+/**
+ * Whether any saved output is hidden: marked so, on its own or through a folder
+ * above it, or in a dot-named file or folder, as the Outputs page hides those. `hiddenIds` holds the Outputs store's prefixed ids, where a
+ * folder mark is the folder's own id.
+ */
+export function hasHiddenOutput(images: readonly HistoryImageSource[], hiddenIds: ReadonlySet<string>): boolean {
+  return images.some((image) => {
+    if (image.type !== 'output') return false;
+    let id = getHistoryImageFileId(image);
+    if (hasDotHiddenPathSegment(id)) return true;
+    if (hiddenIds.size === 0) return false;
+    for (;;) {
+      if (hiddenIds.has(id)) return true;
+      const cut = id.lastIndexOf('/');
+      if (cut <= 'output'.length) return false;
+      id = id.slice(0, cut);
+    }
+  });
 }
 
 // Derive the same stable file id from an asset URL, so the id matches

@@ -104,15 +104,17 @@ export function TopBar({ mode = 'workflow' }: TopBarProps) {
   const historyTotal = useHistoryStore((s) => s.historyTotal);
   const historyHiddenTotal = useHistoryStore((s) => s.historyHiddenTotal);
   const showHidden = useShowHiddenStore((s) => s.showHidden);
+  const hiddenOutputs = useOutputsStore((s) => s.hiddenIds);
+  const hiddenOutputIds = useMemo(() => new Set(hiddenOutputs), [hiddenOutputs]);
   const outputsSource = useOutputsStore((s) => s.source);
 
   const isDirty = isWorkflowModified(workflow, originalWorkflow);
   const isHiddenWorkflow = isWorkflowHidden(workflowSource, currentFilename, hiddenWorkflowPaths);
 
-  // Match the queue panel: runs from hidden workflows only count while shown.
+  // Match the queue panel: hidden runs only count while shown.
   const historyLength = useMemo(
-    () => visibleRunCount({ showHidden, history, historyTotal, historyHiddenTotal }),
-    [showHidden, history, historyTotal, historyHiddenTotal],
+    () => visibleRunCount({ showHidden, history, historyTotal, historyHiddenTotal, hiddenOutputIds }),
+    [showHidden, history, historyTotal, historyHiddenTotal, hiddenOutputIds],
   );
   const pendingLength = useMemo(
     () => showHidden
