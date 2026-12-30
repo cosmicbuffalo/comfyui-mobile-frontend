@@ -713,7 +713,7 @@ export const QueuePanel = memo(function QueuePanel({ visible, onImageClick }: Qu
       markPromptCompleted(promptId);
       return;
     }
-    interrupt();
+    interrupt(promptId);
   };
 
   const handleReenqueue = async (promptId: string) => {

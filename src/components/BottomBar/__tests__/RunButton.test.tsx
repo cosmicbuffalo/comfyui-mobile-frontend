@@ -12,11 +12,12 @@ const mocks = vi.hoisted(() => ({
     setIsStopping: vi.fn(),
     isExecuting: false,
     isLoading: false,
+    executingPromptId: null as string | null,
     queueWorkflow: vi.fn(),
   },
   queueState: {
     interrupt: vi.fn(),
-    running: [],
+    running: [] as { prompt_id: string }[],
     pending: [],
   },
 }));
@@ -63,6 +64,8 @@ describe('RunButton', () => {
     mocks.workflowState.isStopping = false;
     mocks.workflowState.isExecuting = false;
     mocks.workflowState.isLoading = false;
+    mocks.workflowState.executingPromptId = null;
+    mocks.queueState.interrupt.mockReset();
     mocks.workflowState.setInfiniteLoop.mockReset();
     mocks.workflowState.setIsStopping.mockReset();
     mocks.workflowState.queueWorkflow.mockReset().mockResolvedValue(true);
@@ -80,6 +83,20 @@ describe('RunButton', () => {
     container.remove();
     vi.clearAllTimers();
     vi.useRealTimers();
+  });
+
+  it.each([
+    ['the executing job', 'job-exec', [{ prompt_id: 'job-queue' }], 'job-exec'],
+    ['the running queue job', null, [{ prompt_id: 'job-queue' }], 'job-queue'],
+    ['whatever runs when no job is known', null, [], null],
+  ])('Stop interrupts %s', async (_label, executingPromptId, running, expected) => {
+    mocks.workflowState.infiniteLoop = true;
+    mocks.workflowState.isExecuting = true;
+    mocks.workflowState.executingPromptId = executingPromptId;
+    mocks.queueState.running = running;
+    await act(async () => { root.render(<RunButton />); });
+    await act(async () => { container.querySelector('button')?.click(); });
+    expect(mocks.queueState.interrupt).toHaveBeenCalledWith(expected);
   });
 
   it('appends an ordinary click to the queue', async () => {

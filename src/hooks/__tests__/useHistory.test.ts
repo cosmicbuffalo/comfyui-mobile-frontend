@@ -1,10 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { History, HistoryItem } from '@/api/types';
 import { useHistoryStore } from '@/hooks/useHistory';
 import { useMissingMediaStore } from '@/hooks/useMissingMedia';
 import { useQueueStore } from '@/hooks/useQueue';
 import { useWorkflowErrorsStore } from '@/hooks/useWorkflowErrors';
-import { FileStateError, getHistory, getHistoryItem, setFileState, deleteHistoryItems, deleteHistoryItem } from '@/api/client';
+import { FileStateError, getHistory, getHistoryItem, setFileState, clearHistory, deleteHistoryItems, deleteHistoryItem } from '@/api/client';
 import { HIDDEN_WORKFLOW_EXTRA_DATA_KEY } from '@/utils/workflowHidden';
 
 vi.mock('@/api/client', async (importOriginal) => ({
@@ -79,6 +79,46 @@ beforeEach(() => {
     nodeErrors: {},
     errorCycleIndex: 0,
     errorsDismissed: false,
+  });
+});
+
+describe('clearing history', () => {
+  const run = (promptId: string) => ({ prompt_id: promptId, timestamp: 1, outputs: { images: [] }, prompt: {} });
+  beforeEach(() => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.mocked(clearHistory).mockReset();
+    vi.mocked(deleteHistoryItems).mockReset();
+    useHistoryStore.setState({ history: [run('one'), run('two')], historyTotal: 5 });
+  });
+  afterEach(() => {
+    vi.mocked(clearHistory).mockReset();
+    vi.mocked(deleteHistoryItems).mockReset();
+    vi.restoreAllMocks();
+    useQueueStore.setState({ actionError: null });
+  });
+
+  it('keeps the runs and says so when the server refuses', async () => {
+    vi.mocked(clearHistory).mockRejectedValue(new Error('down'));
+    vi.mocked(deleteHistoryItems).mockRejectedValue(new Error('down'));
+    await useHistoryStore.getState().clearHistory();
+    expect(useHistoryStore.getState().history.map((item) => item.prompt_id)).toEqual(['one', 'two']);
+    expect(useHistoryStore.getState().historyTotal).toBe(5);
+    expect(useQueueStore.getState().actionError).toBe('Failed to clear history');
+  });
+
+  it('reads what is left when only the loaded runs could be deleted', async () => {
+    vi.mocked(clearHistory).mockRejectedValue(new Error('down'));
+    vi.mocked(deleteHistoryItems).mockResolvedValue(undefined);
+    mockGetHistory.mockResolvedValue({ older: makeHistoryItem('older', { status_str: 'success', completed: true, messages: [] }) });
+    await useHistoryStore.getState().clearHistory();
+    await vi.waitFor(() => expect(useHistoryStore.getState().history.map((item) => item.prompt_id)).toEqual(['older']));
+  });
+
+  it('empties the list once the server has', async () => {
+    vi.mocked(clearHistory).mockResolvedValue(undefined);
+    await useHistoryStore.getState().clearHistory();
+    expect(useHistoryStore.getState().history).toEqual([]);
+    expect(deleteHistoryItems).not.toHaveBeenCalled();
   });
 });
 

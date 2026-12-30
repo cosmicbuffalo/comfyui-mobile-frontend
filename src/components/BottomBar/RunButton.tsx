@@ -5,6 +5,7 @@ import { useQueueStore } from '@/hooks/useQueue';
 import { useLongPress } from '@/hooks/useLongPress';
 import { appChromePrimaryButtonClassName, appChromePrimaryButtonDisabledClassName } from '@/components/chromeStyles';
 import { useI18n } from '@/i18n';
+import { activeJobId } from './activeJobId';
 
 const FRONT_QUEUE_CONFIRMATION_MS = 1800;
 
@@ -22,6 +23,7 @@ export function RunButton() {
   const queueWorkflow = useWorkflowStore((s) => s.queueWorkflow);
   const interrupt = useQueueStore((s) => s.interrupt);
   const running = useQueueStore((s) => s.running);
+  const executingPromptId = useWorkflowStore((s) => s.executingPromptId);
   const pending = useQueueStore((s) => s.pending);
   const canRun = workflow !== null;
 
@@ -101,7 +103,7 @@ export function RunButton() {
     if (isStopping) return;
     setIsStopping(true);
     setInfiniteLoop(false);
-    await interrupt();
+    await interrupt(activeJobId(executingPromptId, running));
     if ('vibrate' in navigator) {
       navigator.vibrate(20);
     }

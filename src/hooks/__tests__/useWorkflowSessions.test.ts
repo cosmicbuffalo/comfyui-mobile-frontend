@@ -658,6 +658,20 @@ describe('multi-workflow sessions', () => {
     expect(useWorkflowStore.getState().promptToSession.promptA).toBeUndefined();
   });
 
+  it('keeps a still-live prompt off the next workflow when the last tab is closed', () => {
+    useWorkflowStore.getState().loadWorkflow(makeWorkflow([makeNode(1)]), 'a.json');
+    const id = useWorkflowStore.getState().activeSessionId!;
+    useWorkflowStore.setState({ promptToSession: { livePrompt: id, donePrompt: id } });
+    useQueueStore.setState({ running: [{ prompt_id: 'livePrompt' } as never], pending: [] });
+    useWorkflowStore.getState().closeSession(id);
+    useWorkflowStore.getState().loadWorkflow(makeWorkflow([makeNode(1)]), 'b.json');
+
+    const state = useWorkflowStore.getState();
+    expect(state.promptToSession).toEqual({ livePrompt: id });
+    expect(state.activeSessionId).not.toBe(id);
+    useQueueStore.setState({ running: [], pending: [] });
+  });
+
   it('keeps a tombstone routing entry for a still-live prompt when its tab is closed', () => {
     const store = useWorkflowStore.getState();
     store.loadWorkflow(makeWorkflow([makeNode(1)]), 'a.json');
