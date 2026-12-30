@@ -1614,4 +1614,6 @@ export const ko: Record<string, string> = {
   'Install these nodes to run this workflow, or replace them with installed alternatives. Missing nodes are highlighted in red.':
     '이 워크플로우를 실행하려면 노드를 설치하거나 설치된 대체 노드로 바꾸세요. 누락된 노드는 빨간색으로 강조 표시됩니다.',
   'Install missing nodes': '누락된 노드 설치',
+  "{name} could not be added: its pack's scripts did not load.": '팩의 스크립트를 불러오지 못해 {name}을(를) 추가할 수 없습니다.',
+  'Filter choices': '선택지 필터',
 };

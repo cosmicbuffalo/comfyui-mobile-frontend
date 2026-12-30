@@ -99,6 +99,7 @@ MOBILE_ROUTES = [
     ("GET", "/api/models/civitai", "reports Civitai reachability; a network call"),
     ("POST", "/api/models/{prefix}/fetch-missing", "fetches metadata from Civitai"),
     ("POST", "/api/models/{prefix}/fetch-all-civitai", "fetches metadata from Civitai"),
+    ("GET", "/api/node-packs", ("/api/node-packs", None, dict)),
     ("POST", "/api/node-packs", ("/api/node-packs", {"types": ["KSampler", "SaveImage"]}, dict)),
     ("POST", "/api/self-validated-inputs", ("/api/self-validated-inputs", {"types": ["LoadImage", "KSampler"]}, dict)),
     ("GET", "/api/feedback/follows", ("/api/feedback/follows", None, dict)),

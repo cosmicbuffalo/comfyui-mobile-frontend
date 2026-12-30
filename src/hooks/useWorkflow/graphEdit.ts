@@ -1,5 +1,6 @@
+import type { NewNodeState } from '@/domHost/frontendNodes';
 import { createNodeIdAllocator } from "@/utils/idAllocation";
-import { resetDisconnectedPrimitiveNumber, updateWiredNumberConnection, syncWiredNumberValues } from '@/utils/wiredNumbers';
+import { primitiveCanFeed, resetDisconnectedPrimitive, updatePrimitiveConnection, syncWiredNumberValues } from '@/utils/wiredNumbers';
 import {feedsOwnedGroup} from "@/utils/hostGroups";
 import type {NodeTypes, Workflow, WorkflowGroup, WorkflowInput, WorkflowLink, WorkflowNode, WorkflowSubgraphLink} from "@/api/types";
 import { matchTypeTemplate } from '@/utils/matchType';
@@ -162,7 +163,10 @@ const deleteNode: WorkflowState["deleteNode"] = (
         };
       });
 
-      return resetDisconnectedPrimitiveNumber({ ...n, inputs: nextInputs, outputs: nextOutputs });
+      const next = { ...n, inputs: nextInputs, outputs: nextOutputs };
+      // A Primitive that was not connected to the deleted node keeps its value.
+      const lostLink = n.outputs.some(output => output.links?.some(linkId => linksToRemove.has(linkId)));
+      return lostLink ? resetDisconnectedPrimitive(next) : next;
     });
 
   // Clean up UI state
@@ -294,6 +298,8 @@ const connectNodes: WorkflowState["connectNodes"] = (
   const srcNode = resolveNodeByHierarchicalKey(scope.nodes, srcHierarchicalKey);
   const tgtNode = resolveNodeByHierarchicalKey(scope.nodes, tgtHierarchicalKey);
   if (!srcNode || !tgtNode || isGroupControllerType(tgtNode.inputs[tgtSlot]?.type)) return;
+  if (srcNode.type === 'PrimitiveNode' && !(primitiveCanFeed(tgtNode.inputs[tgtSlot])
+    && areTypesCompatible(srcNode.outputs[srcSlot]?.type, tgtNode.inputs[tgtSlot].type))) return;
   const targetDef = nodeTypes?.[tgtNode.type];
   const matchInput = targetDef && getActiveNodeInputDefinitions(targetDef, tgtNode).find(field => field.inputIndex === tgtSlot);
   if (matchInput && matchTypeTemplate(matchInput.inputDef) && !areTypesCompatible(srcNode.outputs[srcSlot]?.type, tgtNode.inputs[tgtSlot]?.type)) return;
@@ -352,7 +358,7 @@ const connectNodes: WorkflowState["connectNodes"] = (
           }
           return o;
         });
-        return resetDisconnectedPrimitiveNumber({ ...n, outputs: newOutputs });
+        return resetDisconnectedPrimitive({ ...n, outputs: newOutputs });
       }
     }
     return n;
@@ -370,7 +376,7 @@ const connectNodes: WorkflowState["connectNodes"] = (
     last_link_id: scope.linkIds.last,
   });
   const updatedSource = newNodes.find(n => n.id === srcNodeId)!;
-  const taken = srcSlot === 0 ? updateWiredNumberConnection(srcNode, updatedSource, nextWorkflow, nodeTypes) : updatedSource;
+  const taken = srcSlot === 0 ? updatePrimitiveConnection(srcNode, updatedSource, nextWorkflow, nodeTypes) : updatedSource;
   if (!taken) return;
   if (taken !== updatedSource) nextWorkflow = scope.applyPatch(nextWorkflow, {
     nodes: newNodes.map(n => n.id === srcNodeId ? taken : n),
@@ -420,7 +426,7 @@ const disconnectInput: WorkflowState["disconnectInput"] = (
         }
         return o;
       });
-      return resetDisconnectedPrimitiveNumber({ ...n, outputs: newOutputs });
+      return resetDisconnectedPrimitive({ ...n, outputs: newOutputs });
     }
     return n;
   });
@@ -447,15 +453,8 @@ const disconnectInput: WorkflowState["disconnectInput"] = (
   });
 };
 
-const addNode: WorkflowState["addNode"] = (nodeType, options) => {
-  const { workflow, nodeTypes, mobileLayout } = get();
-  if (!workflow || !nodeTypes) return null;
-
-  const typeDef = nodeTypes[nodeType];
-  if (!typeDef) return null;
-
-  const newId = createNodeIdAllocator(workflow).mint();
-
+/** What a new node of a type the server defines starts with. */
+function newNodeFromDefinition(nodeType: string, typeDef: NodeTypes[string]): NewNodeState {
   // Build inputs from type definition
   const inputs: WorkflowInput[] = [];
   // Include connection inputs from the active default DynamicCombo branch
@@ -485,6 +484,30 @@ const addNode: WorkflowState["addNode"] = (nodeType, options) => {
   const { widgets_values: widgetsValues, properties: nativeProperties } = nativeNewNode(nodeType, typeDef, buildDefaultWidgetValues(defaultsDef, {
     emitSeedControl: !nodeTypeStripsSeedControl(nodeType),
   }));
+
+  return {
+    size: [200, 100],
+    flags: {},
+    inputs,
+    outputs,
+    properties: STOCK_SAVE_NODE_TYPES.has(nodeType) ? {} : { 'Node name for S&R': nodeType, ...nativeProperties },
+    widgets_values: widgetsValues,
+    // Stock's node constructor: "Mark API Nodes yellow by default"
+    // (LGraphCanvas.node_colors.yellow).
+    ...(typeDef.api_node ? { color: '#432', bgcolor: '#653' } : {}),
+  };
+}
+
+const addNode: WorkflowState["addNode"] = (nodeType, options) => {
+  const { workflow, nodeTypes, mobileLayout } = get();
+  if (!workflow || !nodeTypes) return null;
+
+  const typeDef = nodeTypes[nodeType];
+  const newNodeState = typeDef ? undefined : options?.newNodeState;
+  const built = newNodeState ?? (typeDef && newNodeFromDefinition(nodeType, typeDef));
+  if (!built) return null;
+
+  const newId = createNodeIdAllocator(workflow).mint();
 
   // Resolve the canonical scope where this node belongs.
   // If inSubgraphId is specified explicitly, use that subgraph's node list;
@@ -563,17 +586,9 @@ const addNode: WorkflowState["addNode"] = (nodeType, options) => {
     id: newId,
     type: nodeType,
     pos,
-    size: [200, 100],
-    flags: {},
     order: 0,
     mode: 0,
-    inputs,
-    outputs,
-    properties: STOCK_SAVE_NODE_TYPES.has(nodeType) ? {} : { 'Node name for S&R': nodeType, ...nativeProperties },
-    widgets_values: widgetsValues,
-    // Stock's node constructor: "Mark API Nodes yellow by default"
-    // (LGraphCanvas.node_colors.yellow).
-    ...(typeDef.api_node ? { color: '#432', bgcolor: '#653' } : {}),
+    ...built,
   };
 
   // Insert the new node into the correct canonical scope.

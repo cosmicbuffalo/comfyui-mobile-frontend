@@ -396,8 +396,9 @@ export function ConnectionModal(props: ConnectionModalProps) {
 
   const compatibleOutputTypes = useMemo(() => {
     if (mode !== 'output' || !nodeTypes) return [];
-    return findCompatibleNodeTypesForOutput(nodeTypes, props.outputType).map((item, index) => ({ ...item, index }));
-  }, [mode, nodeTypes, props]);
+    const sourceType = scopedWorkflow?.nodes.find((node) => node.id === nodeId)?.type;
+    return findCompatibleNodeTypesForOutput(nodeTypes, props.outputType, sourceType).map((item, index) => ({ ...item, index }));
+  }, [mode, nodeTypes, nodeId, props, scopedWorkflow]);
 
   const filteredTypes = useMemo(() => {
     if (mode !== 'input') return [];

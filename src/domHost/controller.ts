@@ -19,6 +19,7 @@ import { resolveScopeForHierarchicalKey, resolveNodeByHierarchicalKey, updateNod
 import { registerDomHostBridge, takeAddedNode, takeRunArgs, type ResolvedPrompt } from './bridge';
 import { candidateTypes, packOfType, workflowNodeTypes, type NodePackMap } from './candidates';
 import { discoveryReadFailed, importPack, listExtensions, packsToRun, resolveNodePacks } from './loader';
+import type { NewNodeState } from './frontendNodes';
 import { STOCK_MODULES, textReplacementSource } from './runtime/modules';
 import { api, app, extensionRuntime, installGlobals, invokeAsync, invokeOn, invokeSync, passPromptThrough, queueThrough, registeredNodeType, setNodeFactory, setQueueHandlers, setRootGraph, setHookLimitHandler, setServerNodeTypeLookup, type ComfyExtension } from './runtime/app';
 import { LGraph, LGraphNode, LLink, setWidgetValueQuietly, type NodeHostHooks } from './runtime/litegraph';
@@ -218,6 +219,28 @@ class DomHostController {
         }
       }
     });
+  }
+
+  /** A node of a type a pack registers in its scripts, as LiteGraph.createNode builds it on desktop. */
+  async newNodeState(type: string, pack: string): Promise<NewNodeState | null> {
+    let state: NewNodeState | null = null;
+    while (this.running) await this.running.catch(() => {});
+    await this.exclusive(async () => {
+      const { workflow, nodeTypes } = useWorkflowStore.getState();
+      if (!workflow || !nodeTypes) return;
+      await this.ensurePacks([pack], await listExtensions(), workflow, nodeTypes);
+      if (!registeredNodeType(type)) return;
+      const node = this.detachedNode(type);
+      if (!node) return;
+      try {
+        const { size, flags, inputs, outputs, properties, widgets_values, title, color, bgcolor, shape } = node.serialize();
+        state = { size, flags, inputs, outputs, properties, ...(widgets_values?.length && { widgets_values }), ...(title && { title }), ...(color && { color }), ...(bgcolor && { bgcolor }), ...(shape && { shape }) };
+        if (node.isVirtualNode) useDomHostStore.setState((s) => ({ virtualTypes: { ...s.virtualTypes, [type]: true } }));
+      } finally {
+        disposeProbe(node);
+      }
+    });
+    return state;
   }
 
   async reconcileOnce() {

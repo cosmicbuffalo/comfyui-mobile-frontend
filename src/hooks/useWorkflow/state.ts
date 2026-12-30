@@ -1,3 +1,4 @@
+import type { NewNodeState } from '@/domHost/frontendNodes';
 import type { NodeReplacement } from '@/utils/nodeReplacement';
 import type { HistoryOutputImage, NodeTypes, Workflow, WorkflowInput, WorkflowNode, WorkflowOutput } from "@/api/types";
 import type { SlotPlan } from "@/utils/nodeSlotEdit";
@@ -509,6 +510,8 @@ export interface WorkflowState {
       nearNodeHierarchicalKey?: HierarchicalKey;
       inGroupId?: number;
       inSubgraphId?: string;
+      /** For a type the server does not define: the node as its own class builds it. */
+      newNodeState?: NewNodeState;
     },
   ) => number | null;
   addGroupNearNode: (
