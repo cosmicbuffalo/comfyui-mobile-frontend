@@ -579,15 +579,17 @@ export function ImageViewer({ onClose }: ImageViewerProps) {
         historyWorkflowByFileId,
       );
       if (resolvedWorkflowLoad) {
-        loadWorkflow(
+        const loaded = await loadWorkflow(
           resolvedWorkflowLoad.workflow,
           resolvedWorkflowLoad.filename,
           {
+            onLoadError: (message) => window.alert(message),
             source: resolvedWorkflowLoad.source,
             executedPrompt: resolvedWorkflowLoad.executedPrompt,
             navigate,
           },
         );
+        if (loaded === false) return false;
         if (navigate) {
           onClose();
           queueMicrotask(() => setCurrentPanel('workflow'));
@@ -598,14 +600,10 @@ export function ImageViewer({ onClose }: ImageViewerProps) {
       let loaded = false;
       await loadWorkflowFromFile({
         file: item.file,
-        loadWorkflow: (workflowToLoad, filename, loadOptions) => {
-          loadWorkflow(workflowToLoad, filename, {
-            ...loadOptions,
-            navigate,
-          });
-          loaded = true;
-        },
+        loadWorkflow: (workflowToLoad, filename, loadOptions) =>
+          loadWorkflow(workflowToLoad, filename, { ...loadOptions, navigate }),
         onLoaded: () => {
+          loaded = true;
           if (navigate) {
             onClose();
             queueMicrotask(() => setCurrentPanel('workflow'));

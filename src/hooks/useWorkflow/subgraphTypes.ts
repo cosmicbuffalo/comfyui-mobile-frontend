@@ -1,9 +1,9 @@
+import { createNodeIdAllocator } from "@/utils/idAllocation";
 import type { Workflow, WorkflowNode, WorkflowSubgraphDefinition } from "@/api/types";
 import { withBranchConnectionEdits } from '@/utils/branchNode';
 import {
   MOBILE_INSTANCE_NUMBER_PROPERTY,
   getMobileDefMeta,
-  maxNodeIdAcrossScopes,
   resolveNodeByHierarchicalKey,
   resolveScopeForHierarchicalKey,
   updateNodeInScope,
@@ -210,7 +210,7 @@ const forkSubgraphType: WorkflowState["forkSubgraphType"] = (
   const { def: cloned, nodeIdMap } = cloneSubgraphDefinition(
     source,
     newId,
-    maxNodeIdAcrossScopes(workflow) + 1,
+    createNodeIdAllocator(workflow),
   );
   const { definitions: [forked], lastLinkId } = dedupeDefinitionIds(workflow, [cloned]);
   const trimmed = name.trim();

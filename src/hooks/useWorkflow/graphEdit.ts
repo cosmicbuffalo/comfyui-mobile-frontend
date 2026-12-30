@@ -1,3 +1,4 @@
+import { createNodeIdAllocator } from "@/utils/idAllocation";
 import { resetDisconnectedPrimitiveNumber, updateWiredNumberConnection, syncWiredNumberValues } from '@/utils/wiredNumbers';
 import {feedsOwnedGroup} from "@/utils/hostGroups";
 import type {NodeTypes, Workflow, WorkflowGroup, WorkflowInput, WorkflowLink, WorkflowNode, WorkflowSubgraphLink} from "@/api/types";
@@ -21,7 +22,7 @@ import {nodeTypeStripsSeedControl} from "@/utils/seedUtils";
 import {areTypesCompatible, commonSlotType, isGroupControllerType} from "@/utils/connectionUtils";
 import {type ItemRef, type MobileLayout, type ContainerId, makeLocationPointer, parseLocationPointer, collectScopedMembership, scopedNodeKey, findItemInLayout, findTopmostMatchingItemInLayout, moveItemInLayout, removeNodeFromLayout, addNodeToLayout, placeLayoutItemAfter, placeLayoutItemBefore} from "@/utils/mobileLayout";
 import {clampPositionToGroup, getBottomPlacement, getBottomPlacementForScope, getPositionNearNode} from "@/utils/nodePositioning";
-import { resolveCurrentScope, resolveScopeForHierarchicalKey, resolveNodeByHierarchicalKey, getLinkId, getLinkOriginId, getLinkOriginSlot, getLinkTargetId, getLinkTargetSlot, getLinkType, makeScopeLink, maxNodeIdAcrossScopes, updateNodeInScope, findSubgraph, scopeGroups, scopeNodes } from "@/utils/canonicalWorkflowOps";
+import { resolveCurrentScope, resolveScopeForHierarchicalKey, resolveNodeByHierarchicalKey, getLinkId, getLinkOriginId, getLinkOriginSlot, getLinkTargetId, getLinkTargetSlot, getLinkType, makeScopeLink, updateNodeInScope, findSubgraph, scopeGroups, scopeNodes } from "@/utils/canonicalWorkflowOps";
 import {collapseSetGetNodes as collapseSetGetNodesPure} from "@/utils/collapseSetGetNodes";
 import {duplicateWorkflowNode} from "@/utils/duplicateNode";
 import {type ContainerIdentity, type HierarchicalKey, annotateWorkflowWithHierarchicalKeys, buildScopeStackForSubgraphTrail, collectBypassGroupTargetNodes, collectNodeHierarchicalKeys, collectNodeStateKeys, layoutRecordFromPointerRecord, normalizeMobileLayoutGroupKeys, reconcilePointerRegistry, resolveContainerIdentityFromHierarchicalKey, resolveNodeIdentityFromHierarchicalKey} from "@/utils/workflowHierarchy";
@@ -453,7 +454,7 @@ const addNode: WorkflowState["addNode"] = (nodeType, options) => {
   const typeDef = nodeTypes[nodeType];
   if (!typeDef) return null;
 
-  const newId = maxNodeIdAcrossScopes(workflow) + 1;
+  const newId = createNodeIdAllocator(workflow).mint();
 
   // Build inputs from type definition
   const inputs: WorkflowInput[] = [];

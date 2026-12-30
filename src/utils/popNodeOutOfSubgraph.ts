@@ -1,4 +1,4 @@
-import { createLinkIdAllocator } from '@/utils/idAllocation';
+import { createLinkIdAllocator, createNodeIdAllocator } from '@/utils/idAllocation';
 import type {
   Workflow,
   WorkflowLink,
@@ -9,7 +9,6 @@ import type {
 import {
   SUBGRAPH_INPUT_NODE_ID,
   SUBGRAPH_OUTPUT_NODE_ID,
-  maxNodeIdAcrossScopes,
 } from '@/utils/canonicalWorkflowOps';
 import { normalizeSubgraphPlaceholders } from '@/utils/normalizeSubgraphPlaceholders';
 import { newBoundarySlotId } from '@/utils/subgraphBoundaryNames';
@@ -196,7 +195,7 @@ export function popNodeOutOfSubgraph(
   const kind = getPopOutTerminalKind(target, nodeId);
   if (!target || !node || !kind) return null;
 
-  let nextNodeId = maxNodeIdAcrossScopes(next) + 1;
+  const nodeIds = createNodeIdAllocator(next);
   const linkIds = createLinkIdAllocator(next);
   const addDefinitionLink = (
     definition: WorkflowSubgraphDefinition,
@@ -254,7 +253,7 @@ export function popNodeOutOfSubgraph(
 
   if (kind === 'source') {
     const firstRootPlaceholder = next.nodes.find((candidate) => candidate.id === paths[0]?.[0]?.nodeId);
-    const rootNodeId = nextNodeId++;
+    const rootNodeId = nodeIds.mint();
     const position: [number, number] = firstRootPlaceholder
       ? [firstRootPlaceholder.pos[0] - (node.size?.[0] ?? 200) - 80, firstRootPlaceholder.pos[1]]
       : [node.pos[0], node.pos[1]];
@@ -385,7 +384,7 @@ export function popNodeOutOfSubgraph(
     const ancestorOutputSlot = new Map<string, number>();
     paths.forEach((path, pathIndex) => {
       const rootPlaceholder = next.nodes.find((candidate) => candidate.id === path[0]?.nodeId);
-      const rootNodeId = nextNodeId++;
+      const rootNodeId = nodeIds.mint();
       const position: [number, number] = rootPlaceholder
         ? [
             rootPlaceholder.pos[0] + (rootPlaceholder.size?.[0] ?? 200) + 80,
@@ -447,7 +446,7 @@ export function popNodeOutOfSubgraph(
   }
 
   for (const definition of definitions.values()) rebuildDefinitionCaches(definition);
-  next.last_node_id = Math.max(next.last_node_id ?? 0, nextNodeId - 1);
+  next.last_node_id = nodeIds.last;
   next.last_link_id = linkIds.last;
 
   const normalized = normalizeSubgraphPlaceholders(next);

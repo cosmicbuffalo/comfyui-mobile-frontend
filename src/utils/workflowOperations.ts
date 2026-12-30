@@ -1,16 +1,12 @@
 import { getFileWorkflowMetadata, type AssetSource, type FileItem } from '@/api/client';
 import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
 import { getWidgetIndexForInput } from '@/hooks/useWorkflow';
-import type { WorkflowSource } from '@/hooks/useWorkflow';
+import type { WorkflowSource, WorkflowState } from '@/hooks/useWorkflow';
 import { getScopedWorkflowView } from '@/utils/canonicalWorkflowOps';
 import { resolveWorkflowNodeDisplayName } from '@/utils/subgraphPlaceholderLabels';
 import type { ViewerImage } from '@/utils/viewerImages';
 
-export type LoadWorkflowFn = (
-  workflow: Workflow,
-  filename?: string,
-  options?: { fresh?: boolean; source?: WorkflowSource; executedPrompt?: unknown }
-) => void;
+export type LoadWorkflowFn = WorkflowState['loadWorkflow'];
 
 type HistoryWorkflowMatch = {
   workflow?: Workflow;
@@ -87,7 +83,8 @@ export async function loadWorkflowFromFile(params: {
     const effectiveSource = source ?? resolveFileSource(file);
     const filePath = resolveFilePath(file, effectiveSource);
     const metadata = await getFileWorkflowMetadata(filePath, effectiveSource);
-    loadWorkflow(metadata.workflow, filePath, {
+    const loaded = await loadWorkflow(metadata.workflow, filePath, {
+      onLoadError: (message) => window.alert(message),
       source: {
         type: 'file',
         filePath,
@@ -96,7 +93,7 @@ export async function loadWorkflowFromFile(params: {
       },
       executedPrompt: metadata.prompt,
     });
-    onLoaded?.();
+    if (loaded !== false) onLoaded?.();
   } catch (err) {
     onError?.(err);
     throw err;

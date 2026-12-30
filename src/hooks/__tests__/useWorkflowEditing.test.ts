@@ -753,6 +753,20 @@ describe('useWorkflow editing actions', () => {
     expect(sg?.nodes.find((n) => n.id === 1)?.outputs[0]?.links).toEqual([9]);
   });
 
+  it('duplicates twice and adds a node with distinct ids when the counter is exhausted', () => {
+    const file = makeWorkflow([makeNode(1, { type: 'TestNode' })], []);
+    file.last_node_id = Number.MAX_SAFE_INTEGER;
+    file.definitions = { subgraphs: [{ id: 'sub', nodes: [makeNode(2)], links: [] }] };
+    useWorkflowStore.setState({ nodeTypes });
+    const store = useWorkflowStore.getState;
+    store().loadWorkflow(file, 'file.json', { fresh: true, replaceActive: true });
+    const key = store().workflow!.nodes[0].itemKey!;
+    store().duplicateNode(key);
+    store().duplicateNode(key);
+    store().addNode('TestNode');
+    expect(store().workflow!.nodes.map(node => node.id)).toEqual([1, 3, 4, 5]);
+  });
+
   it('addNode supports group placement and mobile ordering state', () => {
     const existing = makeNode(1, { pos: [140, 150] });
     useWorkflowStore.setState({

@@ -493,20 +493,22 @@ export const OutputsPanel = memo(function OutputsPanel({ visible }: { visible: b
     });
   };
 
-  const handleOutputsViewerLoadWorkflow = (item: ViewerImage) => {
+  const handleOutputsViewerLoadWorkflow = async (item: ViewerImage) => {
     const resolvedWorkflowLoad = resolveViewerItemWorkflowLoad(
       item,
       historyWorkflowByFileId,
     );
     if (resolvedWorkflowLoad) {
-      loadWorkflow(
+      const loaded = await loadWorkflow(
         resolvedWorkflowLoad.workflow,
         resolvedWorkflowLoad.filename,
         {
+          onLoadError: (message) => window.alert(message),
           source: resolvedWorkflowLoad.source,
           executedPrompt: resolvedWorkflowLoad.executedPrompt,
         },
       );
+      if (loaded === false) return;
       setCurrentPanel('workflow');
       setViewerOpen(false);
       setOutputsViewerOpen(false);

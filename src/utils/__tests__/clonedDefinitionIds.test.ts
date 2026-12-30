@@ -106,6 +106,16 @@ describe('ids of a cloned subgraph definition', () => {
     expect(copy.outputs?.[0].linkIds).toEqual([6]);
   });
 
+  it('wraps mid-paste without reusing a root or interior id', () => {
+    const payload = buildMultiNodeClipboardPayload(file(), null, [5])!;
+    const target = file({ last_node_id: 2 ** 40 - 2 });
+    target.definitions!.subgraphs![0].id = 'b';
+    target.definitions!.subgraphs![0].nodes[0].id = 4;
+    const result = applyClipboardPaste(target, payload, null)!.workflow;
+    expect(result.nodes.at(-1)!.id).toBe(2 ** 40 - 1);
+    expect(result.definitions!.subgraphs![1].nodes.map(n => n.id)).toEqual([6, 7]);
+  });
+
   it('reissues the taken ones on paste into a workflow that lacks it', () => {
     const payload = buildMultiNodeClipboardPayload(file(), null, [5])!;
     const target = file({

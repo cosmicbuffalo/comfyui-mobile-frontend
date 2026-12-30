@@ -13,6 +13,7 @@ import { useUserWorkflowList } from '@/hooks/useUserWorkflowList';
 import { getDisplayName } from './AppMenu/userWorkflowHelpers';
 import { flushDomHosts } from '@/domHost/bridge';
 import { isWorkflowModified, useWorkflowStore } from '@/hooks/useWorkflow';
+import type { LoadWorkflowOptions } from '@/hooks/useWorkflow/state';
 import { getWorkflowForPersistence } from '@/utils/workflowPersistence';
 import { useGenerationSettingsStore, jumpScrollBehavior } from '@/hooks/useGenerationSettings';
 import { obfuscateWorkflowInputPaths } from '@/utils/inputPathAliases';
@@ -282,6 +283,14 @@ export function AppMenu({
     fileInputRef.current?.click();
   };
 
+  const openWorkflow = async (workflow: Workflow, filename: string, options: LoadWorkflowOptions) => {
+    if (await loadWorkflow(workflow, filename, { ...options, onLoadError: setError }) === false) return false;
+    setError(null);
+    onClose();
+    vibrate(10);
+    return true;
+  };
+
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     // Reset the input up front so re-picking the same file still fires onChange.
@@ -292,13 +301,10 @@ export function AppMenu({
 
     const result = await readWorkflowFromFile(file);
     if (result.kind === 'workflow') {
-      loadWorkflow(result.workflow, result.filename, {
+      await openWorkflow(result.workflow, result.filename, {
         executedPrompt: result.executedPrompt,
         filenameIsPlaceholder: result.filenameIsPlaceholder,
       }); // filename when loading from device
-      setError(null);
-      onClose();
-      vibrate(10);
     } else if (result.kind === 'no-workflow') {
       useNoWorkflowImageModal.getState().show(result.filename);
     } else {
@@ -310,10 +316,7 @@ export function AppMenu({
     try {
       setLoading(true);
       const data = await loadUserWorkflow(filename);
-      loadWorkflow(data, filename, { fresh: true, source: { type: 'user', filename } });
-      setError(null);
-      onClose();
-      vibrate(10);
+      await openWorkflow(data, filename, { fresh: true, source: { type: 'user', filename } });
     } catch (err) {
       setError(err instanceof Error ? err.message : t('Failed to load workflow'));
     } finally {
@@ -330,10 +333,7 @@ export function AppMenu({
       const filename = moduleName === CORE_TEMPLATE_MODULE
         ? (title?.trim() || templateName)
         : `${moduleName}/${templateName}`;
-      loadWorkflow(data, filename, { fresh: true, source: { type: 'template', moduleName, templateName } });
-      setError(null);
-      onClose();
-      vibrate(10);
+      await openWorkflow(data, filename, { fresh: true, source: { type: 'template', moduleName, templateName } });
     } catch (err) {
       setError(err instanceof Error ? err.message : t('Failed to load template'));
     } finally {
@@ -347,8 +347,7 @@ export function AppMenu({
       const types = useWorkflowStore.getState().nodeTypes;
       if (!types) throw new Error(t('Node types are still loading. Try again in a moment.'));
       const data = await loadDefaultWorkflow(types);
-      loadWorkflow(data, t('Starter workflow'), { fresh: true });
-      setError(null); onClose(); vibrate(10);
+      await openWorkflow(data, t('Starter workflow'), { fresh: true });
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
     finally { setLoading(false); }
   };
@@ -361,7 +360,7 @@ export function AppMenu({
     try {
       setLoading(true);
       const metadata = await getFileWorkflowMetadata(filePath, assetSource);
-      loadWorkflow(metadata.workflow, filePath, {
+      await openWorkflow(metadata.workflow, filePath, {
         source: {
           type: 'file',
           filePath,
@@ -370,9 +369,6 @@ export function AppMenu({
         },
         executedPrompt: metadata.prompt,
       });
-      setError(null);
-      onClose();
-      vibrate(10);
     } catch (err) {
       setError(err instanceof Error ? err.message : t('Failed to load workflow from file'));
     } finally {
@@ -483,7 +479,7 @@ export function AppMenu({
     onClose();
   };
 
-  const handleLoadFromPaste = () => {
+  const handleLoadFromPaste = async () => {
     try {
       const data = JSON.parse(pastedJson) as Workflow;
 
@@ -493,14 +489,11 @@ export function AppMenu({
       }
 
       const timestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-      loadWorkflow(data, t('Pasted workflow ({timestamp})', { timestamp }), {
+      const loaded = await openWorkflow(data, t('Pasted workflow ({timestamp})', { timestamp }), {
         // A pasted workflow has no name of its own — Save opens Save-As.
         filenameIsPlaceholder: true,
       });
-      setError(null);
-      onClose();
-      vibrate(10);
-      setPastedJson('');
+      if (loaded) setPastedJson('');
     } catch (err) {
       setError(err instanceof Error ? err.message : t('Failed to parse JSON'));
     }

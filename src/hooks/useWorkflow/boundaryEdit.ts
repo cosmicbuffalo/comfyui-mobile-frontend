@@ -711,7 +711,7 @@ const moveBoundarySlot: WorkflowState["moveBoundarySlot"] = (
   });
 
   const sentinel = direction === "input" ? SUBGRAPH_INPUT_NODE_ID : SUBGRAPH_OUTPUT_NODE_ID;
-  const nextLinks = scope.links.map((link) => {
+  const moveLink = (link: WorkflowSubgraphLink) => {
     if (direction === "input") {
       if (link.origin_id !== sentinel) return link;
       const next = oldToNew.get(link.origin_slot);
@@ -724,7 +724,7 @@ const moveBoundarySlot: WorkflowState["moveBoundarySlot"] = (
     return next === undefined || next === link.target_slot
       ? link
       : { ...link, target_slot: next };
-  });
+  };
 
   const widgetNamesFor = (
     entries: typeof slots,
@@ -737,10 +737,12 @@ const moveBoundarySlot: WorkflowState["moveBoundarySlot"] = (
         : [slot.name],
     );
 
-  const patched = scope.applyPatch(workflow, { links: nextLinks as WorkflowSubgraphLink[] });
-  const withOrder = patchDefinitionSlots(patched, scope.subgraphId, (sg) =>
-    direction === "input" ? { ...sg, inputs: reordered } : { ...sg, outputs: reordered },
-  );
+  const patched = scope.applyPatch(workflow, { links: scope.links.map(moveLink) });
+  const withOrder = patchDefinitionSlots(patched, scope.subgraphId, (sg) => ({
+    ...sg,
+    ...(direction === "input" ? { inputs: reordered } : { outputs: reordered }),
+    ...(direction === "input" && sg.floatingLinks ? { floatingLinks: sg.floatingLinks.map(moveLink) } : {}),
+  }));
   if (!withOrder) return false;
 
   let next = withRebuiltLinkIds(withOrder, scope.subgraphId);

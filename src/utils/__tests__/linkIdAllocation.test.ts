@@ -146,6 +146,15 @@ describe('link ids written by subgraph edits', () => {
     expect(result.last_link_id).toBeGreaterThanOrEqual(Math.max(...ids));
   };
 
+  it('wraps node ids across scopes when grouping, moving and dissolving', () => {
+    const file = workflow();
+    file.last_node_id = 2 ** 40 - 1;
+    expect(createSubgraphFromSelection(file, null, { nodeIds: [2, 3], groupIds: [] }, 'B')!.placeholderNodeId).toBe(6);
+    expect(moveNodesIntoSubgraph(file, null, 5, [2, 3])!.movedInnerNodeIds).toEqual([6, 7]);
+    const result = dissolveSubgraph(file, 'a', null, null)!.workflow;
+    expect(result.nodes.map(n => n.id)).toContain(7);
+  });
+
   it('creating a subgraph from a selection', () => {
     const result = createSubgraphFromSelection(workflow(), null, { nodeIds: [2, 3], groupIds: [] }, 'B');
 

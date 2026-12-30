@@ -1,3 +1,4 @@
+import { createNodeIdAllocator } from '@/utils/idAllocation';
 import type {
   Workflow,
   WorkflowLink,
@@ -15,7 +16,6 @@ import {
   getMobileDefMeta,
   isSubgraphPlaceholder,
   makeScopeLink,
-  maxNodeIdAcrossScopes,
   resolveNodeByHierarchicalKey,
   resolveScopeForHierarchicalKey,
   withMobileDefMeta,
@@ -159,13 +159,12 @@ function buildNodeDuplicateInScope(
 export function cloneSubgraphDefinition(
   def: WorkflowSubgraphDefinition,
   newSubgraphId: string,
-  startNodeId: number,
+  nodeIds: ReturnType<typeof createNodeIdAllocator>,
   subgraphIdMap?: Map<string, string>,
-): { def: WorkflowSubgraphDefinition; nextNodeId: number; nodeIdMap: Map<number, number> } {
-  let nextNodeId = startNodeId;
+): { def: WorkflowSubgraphDefinition; nodeIdMap: Map<number, number> } {
   const nodeIdMap = new Map<number, number>();
   for (const inner of def.nodes ?? []) {
-    nodeIdMap.set(inner.id, nextNodeId++);
+    nodeIdMap.set(inner.id, nodeIds.mint());
   }
   const remapEndpoint = (id: number): number =>
     id === -10 || id === -20 ? id : (nodeIdMap.get(id) ?? id);
@@ -222,7 +221,7 @@ export function cloneSubgraphDefinition(
     newDef = withMobileDefMeta(newDef, { proxyLabels: remapped });
   }
 
-  return { def: newDef, nextNodeId, nodeIdMap };
+  return { def: newDef, nodeIdMap };
 }
 
 /**
@@ -252,11 +251,11 @@ export function duplicateWorkflowNode(
     // Forking is its own deliberate action, because it is the one that stops
     // later edits from reaching the copies.
     const numbered = numberSubgraphInstances(workflow, sourceDef.id);
-    const newPlaceholderId = maxNodeIdAcrossScopes(numbered.workflow) + 1;
+    const newPlaceholderId = createNodeIdAllocator(numbered.workflow).mint();
     const instanceNumber = numbered.next;
     const workflowWithCounter: Workflow = {
       ...numbered.workflow,
-      last_node_id: Math.max(numbered.workflow.last_node_id ?? 0, newPlaceholderId),
+      last_node_id: newPlaceholderId,
       definitions: {
         ...(numbered.workflow.definitions ?? {}),
         subgraphs: (numbered.workflow.definitions?.subgraphs ?? []).map((sg) =>
@@ -289,10 +288,10 @@ export function duplicateWorkflowNode(
     return { workflow: nextWorkflow, newNodeId: newPlaceholderId, originalNodeId: original.id };
   }
 
-  const newNodeId = maxNodeIdAcrossScopes(workflow) + 1;
+  const newNodeId = createNodeIdAllocator(workflow).mint();
   const built = buildNodeDuplicateInScope(scope, original, newNodeId);
   const nextWorkflow = scope.applyPatch(
-    { ...workflow, last_node_id: Math.max(workflow.last_node_id ?? 0, newNodeId) },
+    { ...workflow, last_node_id: newNodeId },
     {
       nodes: built.nodes,
       links: built.links as WorkflowLink[] | WorkflowSubgraphLink[],

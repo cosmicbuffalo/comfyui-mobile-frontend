@@ -1372,10 +1372,10 @@ export const WorkflowPanel = memo(function WorkflowPanel({
     if (!file) return;
     const result = await readWorkflowFromFile(file);
     if (result.kind === "workflow") {
-      loadWorkflow(result.workflow, result.filename, {
+      const loaded = await loadWorkflow(result.workflow, result.filename, {
         filenameIsPlaceholder: result.filenameIsPlaceholder,
       });
-      useWorkflowErrorsStore.getState().setError(null);
+      if (loaded !== false) useWorkflowErrorsStore.getState().setError(null);
     } else if (result.kind === "no-workflow") {
       useNoWorkflowImageModal.getState().show(result.filename);
     } else {
