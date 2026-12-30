@@ -3,7 +3,7 @@ import { getLinkId, getLinkTargetId, getLinkTargetSlot } from './canonicalWorkfl
 import { getPlaceholderWidgetIndexForInput, getWidgetDefinitions } from './widgetDefinitions';
 import { getActiveNodeInputDefinitions } from './workflowInputs/dynamicComboRebuild';
 import { roundStockFloat, snapStockInt, stockNumberWidgetOptions } from './workflowInputs/numberWidgetOptions';
-import { getComboOptions, isMultiSelectCombo } from './workflowInputs/comboValues';
+import { getComboOptions, isComboType, isMultiSelectCombo } from './workflowInputs/comboValues';
 import { defaultValueControlValues, getNodeWidgetIndexMap, getWidgetValue } from './workflowInputs/widgetSlots';
 
 const PRIMITIVE = 'PrimitiveNode';
@@ -139,6 +139,20 @@ export function primitiveCanFeed(input: Pick<WorkflowInput, 'type' | 'widget'> |
   return input.widget ? !HOST_BOUND_WIDGET_TYPES.has(type) : Object.hasOwn(SOCKET_DEFAULTS, type);
 }
 
+/** _isValidConnection: a second menu must share a choice with the first. */
+function menusShareChoice(a: NodeInputEntry, b: NodeInputEntry): boolean {
+  const choices = new Set(getComboOptions(a[0], a[1]));
+  return getComboOptions(b[0], b[1]).some(choice => choices.has(choice));
+}
+
+const isMenu = (spec: NodeInputEntry) => isComboType(spec[0]);
+
+/** Whether a Primitive already feeding one menu can also feed this one. */
+export function primitiveMenuAccepts(workflow: Workflow, node: WorkflowNode, spec: NodeInputEntry | undefined, types: NodeTypes): boolean {
+  const current = spec && isMenu(spec) && node.type === PRIMITIVE ? primitiveWidgetSpec(workflow, node, types) : undefined;
+  return !current || !isMenu(current) || menusShareChoice(current, spec!);
+}
+
 /** _onFirstConnection: the output and widgets take the type, name and value of what it feeds. */
 function configurePrimitive(node: WorkflowNode, target: Target): WorkflowNode {
   const [typeOrOptions, input] = target.spec;
@@ -164,6 +178,8 @@ export function updatePrimitiveConnection(before: WorkflowNode, after: WorkflowN
   if (typed && (!target || target.widget === false)) return null;
   if (!target) return after;
   if (!typed) return configurePrimitive(after, target);
+  const first = targets.find(t => t !== target);
+  if (first && isMenu(first.spec) && isMenu(target.spec) && !menusShareChoice(first.spec, target.spec)) return null;
   if (links.length > 1 && isNumber(target.spec[0])) {
     const current = primitiveWidgetConfigs(targets.filter(t => t !== target)).at(-1);
     const merged = current && mergeNumericInputSpec(current, target.spec);
