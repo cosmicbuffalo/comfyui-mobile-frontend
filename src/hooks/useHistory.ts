@@ -910,20 +910,26 @@ export const useHistoryStore = create<HistoryState>((set, get) => ({
   },
 
   clearHistory: async () => {
-    get().history.forEach(bustHistoryEntryImages);
+    const loaded = get().history;
+    let deletedLoadedOnly = false;
     try {
       await api.clearHistory();
     } catch (err) {
       console.error('Failed to clear history:', err);
       try {
-        const promptIds = get().history.map((item) => item.prompt_id);
-        await api.deleteHistoryItems(promptIds);
+        await api.deleteHistoryItems(loaded.map((item) => item.prompt_id));
+        deletedLoadedOnly = true;
       } catch (deleteErr) {
+        // Nothing was deleted, so the runs stay listed.
         console.error('Failed to delete history items:', deleteErr);
+        useQueueStore.setState({ actionError: t('Failed to clear history') });
+        return;
       }
-    } finally {
-      set({ history: [], historyTotal: 0, historyHiddenTotal: 0, pinnedRunId: null });
     }
+    loaded.forEach(bustHistoryEntryImages);
+    set({ history: [], historyTotal: 0, historyHiddenTotal: 0, pinnedRunId: null });
+    // Older runs that were never loaded are still on the server.
+    if (deletedLoadedOnly) void get().fetchHistory();
   },
   clearEmptyItems: async () => {
     const promptIds = get().history

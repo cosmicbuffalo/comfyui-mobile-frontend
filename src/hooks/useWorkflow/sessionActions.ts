@@ -338,6 +338,8 @@ const closeSession: WorkflowState["closeSession"] = (id) => {
   const livePromptIds = new Set<string>([
     ...queueState.running.map((item) => item.prompt_id),
     ...queueState.pending.map((item) => item.prompt_id),
+    // Accepted by the server, but not in a queue listing yet.
+    ...Object.keys(queueState.shadowQueueJobs),
   ]);
   const nextPromptToSession: Record<string, string> = {};
   const closedSessionPromptIds: string[] = [];
@@ -388,7 +390,8 @@ const closeSession: WorkflowState["closeSession"] = (id) => {
       sessions: [],
       activeSessionId: null,
       parkedSessions: {},
-      promptToSession: {},
+      // A run of the closed tab can still finish: see nextPromptToSession.
+      promptToSession: nextPromptToSession,
       isLoadingBySession: {},
       lastPromptSignatureBySession: {},
       infiniteLoopSessionId: null,
@@ -481,6 +484,8 @@ const openWorkflow: WorkflowState["loadWorkflow"] = (
   filename,
   options,
 ) => {
+  // Checked here because resolving path aliases comes back for a second pass.
+  if (options?.stillWanted && !options.stillWanted()) return false;
   // A row menu names a row in the workflow being left behind.
   closeAnyRowMenu();
   // Reject junk-but-JSON-parseable payloads BEFORE any session

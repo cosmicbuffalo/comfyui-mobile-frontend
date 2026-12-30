@@ -64,6 +64,7 @@ import { OutputsContextMenu } from './OutputsPanel/ContextMenu';
 import { usePanelSearchShortcut } from '@/hooks/usePanelSearchShortcut';
 import { useShowHiddenStore } from '@/hooks/useShowHidden';
 import { setModelThumbnailsActive } from '@/utils/modelThumbnails';
+import { settleWithConcurrency } from '@/utils/settleWithConcurrency';
 import { useGenerationSettingsStore, jumpScrollBehavior } from '@/hooks/useGenerationSettings';
 
 const FOLDERS_COLLAPSED_KEY = 'outputs-folders-collapsed';
@@ -71,6 +72,7 @@ const STICKY_SECTION_TOP = -16;
 // How many output cards to render initially / add per scroll-growth step, so a
 // folder with thousands of files doesn't mount every card up front.
 const OUTPUTS_RENDER_PAGE = 60;
+const BULK_DELETE_CONCURRENCY = 6;
 
 /**
  * Layer for anything reachable from the bulk selection sheet.
@@ -150,6 +152,7 @@ export const OutputsPanel = memo(function OutputsPanel({ visible }: { visible: b
   const setOutputsViewerFileId = useOutputsStore((s) => s.setOutputsViewerFileId);
   const getDisplayedFiles = useOutputsStore((s) => s.getDisplayedFiles);
   const refresh = useOutputsStore((s) => s.refresh);
+  const removeFilesLocally = useOutputsStore((s) => s.removeFilesLocally);
   const selectIds = useOutputsStore((s) => s.selectIds);
   const deselectIds = useOutputsStore((s) => s.deselectIds);
   const toggleSelectionMode = useOutputsStore((s) => s.toggleSelectionMode);
@@ -414,6 +417,7 @@ export const OutputsPanel = memo(function OutputsPanel({ visible }: { visible: b
   }, [searchOpen]);
 
   const displayedFiles = getDisplayedFiles();
+  const files = useOutputsStore((s) => s.files);
   const sortMode = useOutputsStore((s) => s.sort.mode);
   const historyWorkflowByFileId = useHistoryWorkflowByFileId();
 
@@ -869,6 +873,8 @@ export const OutputsPanel = memo(function OutputsPanel({ visible }: { visible: b
       // Drop this file from any history entry that references it, so the queue
       // panel doesn't keep an orphaned card with a now-broken image.
       await useHistoryStore.getState().removeOutputImages([deletedFile.id]);
+      // Out of the listing, the selection and every tab's selection at once.
+      removeFilesLocally([deletedFile.id]);
       refresh();
       deleteOnCompleteRef.current?.(deletedFile);
       deleteOnCompleteRef.current = null;
@@ -887,12 +893,25 @@ export const OutputsPanel = memo(function OutputsPanel({ visible }: { visible: b
     }
     try {
       const prefix = `${source}/`;
-      const paths = selectedIds.map((id) => (id.startsWith(prefix) ? id.slice(prefix.length) : id));
-      await Promise.all(paths.map((path) => deleteFile(path, source)));
-      // Reconcile history so any queue cards for these files don't go broken.
-      await useHistoryStore.getState().removeOutputImages(selectedIds);
+      const ids = [...selectedIds];
+      const pathOf = (id: string) => (id.startsWith(prefix) ? id.slice(prefix.length) : id);
+      // Settled, so one refused file does not hide what the others did.
+      const results = await settleWithConcurrency(ids, BULK_DELETE_CONCURRENCY, (id) => deleteFile(pathOf(id), source));
+      const deletedIds = ids.filter((_, i) => results[i].status === 'fulfilled');
+      const failed = ids.length - deletedIds.length;
+      if (deletedIds.length > 0) {
+        // Reconcile history so any queue cards for these files don't go broken.
+        await useHistoryStore.getState().removeOutputImages(deletedIds);
+        removeFilesLocally(deletedIds);
+      }
       refresh();
-      completeSelectionOperation();
+      if (failed === 0) {
+        completeSelectionOperation();
+      } else {
+        // What could not be deleted stays selected.
+        console.error('Failed to delete selected files:', results.filter((r) => r.status === 'rejected'));
+        window.alert(t('Failed to delete {count} of the selected files.', { count: failed }));
+      }
     } catch (err) {
       console.error('Failed to delete selected files:', err);
       window.alert(t('Failed to delete selected files.'));
@@ -936,17 +955,19 @@ export const OutputsPanel = memo(function OutputsPanel({ visible }: { visible: b
     [displayedFiles, selectedIds]
   );
 
-  // Folders vs files in the selection (folders identified from the current view)
+  // Folders vs files in the selection (folders identified from the whole
+  // listing, so one a search or filter has hidden from the grid still counts)
   // so the delete confirmation states the real consequence — a selected folder
   // is deleted recursively with all its contents.
   const selectionDeleteCounts = useMemo(() => {
-    const byId = new Map(displayedFiles.map((f) => [f.id, f]));
+    const byId = new Map(files.map((f) => [f.id, f]));
+    displayedFiles.forEach((f) => byId.set(f.id, f));
     let folders = 0;
     for (const id of selectedIds) {
       if (byId.get(id)?.type === 'folder') folders += 1;
     }
     return { folders, files: selectedIds.length - folders };
-  }, [displayedFiles, selectedIds]);
+  }, [displayedFiles, files, selectedIds]);
 
   const handleHideSelection = () => {
     setSelectionActionOpen(false);

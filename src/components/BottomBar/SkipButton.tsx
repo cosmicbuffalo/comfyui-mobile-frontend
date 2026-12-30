@@ -4,6 +4,7 @@ import { useQueueStore } from '@/hooks/useQueue';
 import { SkipForwardIcon } from '@/components/icons';
 import { chromeBarButtonClassName } from '@/components/chromeStyles';
 import { useI18n } from '@/i18n';
+import { activeJobId } from './activeJobId';
 
 export function SkipButton() {
   const { t } = useI18n();
@@ -12,6 +13,7 @@ export function SkipButton() {
   const isLoading = useWorkflowStore((s) => s.isLoading);
   const interrupt = useQueueStore((s) => s.interrupt);
   const running = useQueueStore((s) => s.running);
+  const executingPromptId = useWorkflowStore((s) => s.executingPromptId);
   const pending = useQueueStore((s) => s.pending);
   const [isSkipping, setIsSkipping] = useState(false);
 
@@ -31,7 +33,7 @@ export function SkipButton() {
   const handleSkip = async () => {
     if (isSkipping) return;
     setIsSkipping(true);
-    await interrupt();
+    await interrupt(activeJobId(executingPromptId, running));
     if ('vibrate' in navigator) {
       navigator.vibrate(20);
     }

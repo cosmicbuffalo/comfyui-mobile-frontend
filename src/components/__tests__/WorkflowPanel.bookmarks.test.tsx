@@ -139,6 +139,24 @@ describe('WorkflowPanel bookmark navigation', () => {
     vi.restoreAllMocks();
   });
 
+  it('drops the node selection when another tab or a reload takes over', async () => {
+    const workflow: Workflow = {
+      last_node_id: 1, last_link_id: 0, nodes: [makeNode(1)], links: [], groups: [], config: {}, version: 1,
+    };
+    useWorkflowStore.setState({ workflow, originalWorkflow: workflow, activeSessionId: 'tab-a', workflowLoadedAt: 1 });
+    await act(async () => { root.render(<WorkflowPanel visible />); });
+    const select = () => act(async () => useWorkflowSelectionStore.setState({ selectionMode: true, selectedKeys: ['root:node:1'] }));
+    await select();
+    expect(useWorkflowSelectionStore.getState().selectedKeys).toHaveLength(1);
+    await act(async () => useWorkflowStore.setState({ activeSessionId: 'tab-b' }));
+    expect(useWorkflowSelectionStore.getState().selectedKeys).toEqual([]);
+    await select();
+    await act(async () => useWorkflowStore.setState({ workflowLoadedAt: 2 }));
+    expect(useWorkflowSelectionStore.getState().selectedKeys).toEqual([]);
+    useWorkflowSelectionStore.setState({ selectionMode: false });
+    useWorkflowStore.setState({ activeSessionId: null });
+  });
+
   it('switches to the bookmarked node scope before scrolling to it', async () => {
     const placeholder = makeNode(5, {
       type: 'sg-a',

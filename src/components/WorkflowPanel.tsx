@@ -214,13 +214,16 @@ export const WorkflowPanel = memo(function WorkflowPanel({
     : Math.max(0, topBarHeight - 33);
 
   // Selection is scoped to the current view: clear it whenever the scope changes
-  // (entering/exiting a subgraph) so bulk ops always act within one scope.
+  // (entering/exiting a subgraph, another tab, a reload) so bulk ops always act
+  // within one scope. Keys repeat across workflows, so a kept selection would
+  // name the other workflow's nodes with the same ids.
   const clearWorkflowSelection = useWorkflowSelectionStore((s) => s.clearSelection);
   const workflowSelectionMode = useWorkflowSelectionStore((s) => s.selectionMode);
   const exitWorkflowSelectionMode = useWorkflowSelectionStore((s) => s.exitSelectionMode);
+  const selectionLoadedAt = useWorkflowStore((s) => s.workflowLoadedAt);
   useEffect(() => {
     clearWorkflowSelection();
-  }, [currentSubgraphId, clearWorkflowSelection]);
+  }, [currentSubgraphId, activeSessionId, selectionLoadedAt, clearWorkflowSelection]);
 
   useEffect(() => {
     if (!visible || !workflowSelectionMode) return;
