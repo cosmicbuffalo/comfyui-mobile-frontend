@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { saveUserWorkflow, loadTemplateWorkflow, loadUserWorkflow, getFileWorkflowMetadata } from '@/api/client';
+import { saveUserWorkflow, WorkflowSaveConflictError, loadTemplateWorkflow, loadUserWorkflow, getFileWorkflowMetadata } from '@/api/client';
 import { flushDomHosts } from '@/domHost/bridge';
 import { isWorkflowModified, useWorkflowStore } from '@/hooks/useWorkflow';
 import { getWorkflowForPersistence } from '@/utils/workflowPersistence';
@@ -13,6 +13,8 @@ import { useNavigationStore } from '@/hooks/useNavigation';
 import { useDismissOnOutsideClick } from '@/hooks/useDismissOnOutsideClick';
 import { useHistoryStore } from '@/hooks/useHistory';
 import { Dialog } from '@/components/modals/Dialog';
+import { ReplaceWorkflowDialog } from './ReplaceWorkflowDialog';
+import { saveAsInitialName, savedWorkflowPath } from './workflowMenuState';
 import { WorkflowTopBarMenu } from './WorkflowTopBarControls/WorkflowTopBarMenu';
 import { SaveAsIcon, SaveDiskIcon, TrashIcon, LogoutIcon, ReloadIcon, XMarkIcon } from '@/components/icons';
 import { useI18n } from '@/i18n';
@@ -63,6 +65,13 @@ export function WorkflowTopBarControls() {
   const [actionsOpen, setActionsOpen] = useState(false);
   const [saveAsOpen, setSaveAsOpen] = useState(false);
   const [saveAsFilename, setSaveAsFilename] = useState('');
+  // The existing workflow a save asks about before replacing it, and the tab it
+  // asks for: Replace writes the workflow on screen, so it must still be that one.
+  const [replaceRequest, setReplaceRequest] = useState<
+    { filename: string; sessionId: string | null; loadedAt: number } | null
+  >(null);
+  // Counts the saves the user has called off, so a late answer is ignored.
+  const cancelledSaves = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -79,6 +88,7 @@ export function WorkflowTopBarControls() {
   const addGroupNearNode = useWorkflowStore((s) => s.addGroupNearNode);
   const setCurrentPanel = useNavigationStore((s) => s.setCurrentPanel);
   const workflowLoadedAt = useWorkflowStore((s) => s.workflowLoadedAt);
+  const activeSessionId = useWorkflowStore((s) => s.activeSessionId);
   const history = useHistoryStore((s) => s.history);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -92,13 +102,26 @@ export function WorkflowTopBarControls() {
   // A workflow the user never named — pasted, opened from history, pulled out
   // of an image — carries an app-generated stand-in filename. Saving must ask
   // for a real name rather than writing that stand-in to disk.
-  const needsFilename = !currentFilename || filenameIsPlaceholder;
+  // Nor does the name of a template or a device file mean there is a saved
+  // workflow by that name to write over.
+  const needsFilename = savedWorkflowPath(currentFilename, filenameIsPlaceholder, workflowSource?.type) === null;
 
   const openSaveAs = useCallback(() => {
-    setSaveAsFilename(needsFilename ? '' : currentFilename ?? '');
+    setSaveAsFilename(saveAsInitialName(currentFilename, filenameIsPlaceholder, workflowSource?.type));
     setError(null);
     setSaveAsOpen(true);
-  }, [currentFilename, needsFilename]);
+  }, [currentFilename, filenameIsPlaceholder, workflowSource?.type]);
+
+  // Its error has been read there, so it must not come back as a dialog.
+  const closeActions = () => {
+    setError(null);
+    setActionsOpen(false);
+  };
+
+  const closeSaveAs = () => {
+    cancelledSaves.current += 1;
+    setSaveAsOpen(false);
+  };
 
   useDismissOnOutsideClick({
     open: menuOpen,
@@ -121,13 +144,15 @@ export function WorkflowTopBarControls() {
     window.location.reload();
   };
 
-  const performSave = useCallback(async (filename: string) => {
+  const performSave = useCallback(async (filename: string, replace = false) => {
     flushDomHosts();
     const workflow = useWorkflowStore.getState().workflow;
     if (!workflow) return;
     const finalFilename = filename.endsWith('.json') ? filename : `${filename}.json`;
     const store = useWorkflowStore.getState();
     const savingId = store.activeSessionId;
+    const loadedAt = store.workflowLoadedAt;
+    const cancelled = cancelledSaves.current;
     try {
       setLoading(true);
       store.setSavingSessionId(savingId);
@@ -149,12 +174,28 @@ export function WorkflowTopBarControls() {
         if (!nodeTypes) throw new Error('Unable to hide input paths: node definitions are unavailable.');
         workflowForPersistence = await obfuscateWorkflowInputPaths(workflowForPersistence, nodeTypes);
       }
-      await saveUserWorkflow(finalFilename, workflowForPersistence);
+      // Only the workflow's own file is written over without asking.
+      const ownFile = savedWorkflowPath(store.currentFilename, store.filenameIsPlaceholder, store.workflowSource?.type);
+      // Cancelled while the paths were being hidden: nothing is written yet.
+      if (cancelled !== cancelledSaves.current) return;
+      await saveUserWorkflow(finalFilename, workflowForPersistence, replace || finalFilename === ownFile);
       setSavedWorkflow(workflowToSave, finalFilename, savingId, workflow);
       setError(null);
+      setReplaceRequest(null);
       setSaveAsOpen(false);
       setActionsOpen(false);
     } catch (err) {
+      if (cancelled !== cancelledSaves.current) return;
+      if (err instanceof WorkflowSaveConflictError) {
+        const now = useWorkflowStore.getState();
+        if (now.activeSessionId === savingId && now.workflowLoadedAt === loadedAt) {
+          setReplaceRequest({ filename: finalFilename, sessionId: savingId, loadedAt });
+        } else {
+          setError(t('"{name}" was not saved: a workflow with this name already exists.', { name: finalFilename }));
+        }
+        return;
+      }
+      setReplaceRequest(null);
       setError(err instanceof Error ? err.message : 'Failed to save workflow');
     } finally {
       setLoading(false);
@@ -164,7 +205,7 @@ export function WorkflowTopBarControls() {
         useWorkflowStore.getState().setSavingSessionId(null);
       }
     }
-  }, [setSavedWorkflow]);
+  }, [setSavedWorkflow, t]);
 
   useEffect(() => {
     const handleSaveShortcut = (event: KeyboardEvent) => {
@@ -196,11 +237,31 @@ export function WorkflowTopBarControls() {
   }, [currentFilename, isDesktop, loading, needsFilename, openSaveAs, performSave, workflow]);
 
   const reloadFromSource = async () => {
+    // The file can take a while to arrive. It replaces the tab the reload was
+    // asked for, as it was then, and nothing else.
+    const asked = useWorkflowStore.getState();
+    const wasClean = !isWorkflowModified(asked.workflow, asked.originalWorkflow);
+    let dropped = false;
+    const stillWanted = () => {
+      flushDomHosts();
+      const now = useWorkflowStore.getState();
+      // Node definitions that arrive meanwhile rewrite a clean tab and its saved
+      // copy together, which is no edit. A save gives the tab a new source.
+      const edited = isWorkflowModified(now.workflow, asked.workflow)
+        && !(wasClean && !isWorkflowModified(now.workflow, now.originalWorkflow));
+      dropped = now.activeSessionId !== asked.activeSessionId || now.workflowSource !== asked.workflowSource || edited;
+      return !dropped;
+    };
+    const reload: typeof loadWorkflow = async (data, filename, options) => {
+      const result = await loadWorkflow(data, filename, { ...options, stillWanted });
+      if (dropped) throw new Error(t('Not reloaded: you switched tabs or edited the workflow in the meantime.'));
+      return result;
+    };
     // Reload must replace the CURRENT tab's workflow, not open a new tab —
     // loadWorkflow opens a new tab by default.
     if (!workflowSource) {
       if (originalWorkflow) {
-        loadWorkflow(originalWorkflow, currentFilename ?? undefined, {
+        await reload(originalWorkflow, currentFilename ?? undefined, {
           fresh: true,
           replaceActive: true,
           source: { type: 'other' },
@@ -213,13 +274,13 @@ export function WorkflowTopBarControls() {
 
     if (workflowSource.type === 'user') {
       const data = await loadUserWorkflow(workflowSource.filename);
-      loadWorkflow(data, workflowSource.filename, { fresh: true, replaceActive: true, source: workflowSource });
+      await reload(data, workflowSource.filename, { fresh: true, replaceActive: true, source: workflowSource });
       return;
     }
 
     if (workflowSource.type === 'template') {
       const data = await loadTemplateWorkflow(workflowSource.moduleName, workflowSource.templateName);
-      loadWorkflow(data, `${workflowSource.moduleName}/${workflowSource.templateName}`, {
+      await reload(data, `${workflowSource.moduleName}/${workflowSource.templateName}`, {
         fresh: true,
         replaceActive: true,
         source: workflowSource
@@ -230,7 +291,7 @@ export function WorkflowTopBarControls() {
     if (workflowSource.type === 'history') {
       const historyItem = history.find((h) => h.prompt_id === workflowSource.promptId);
       if (historyItem?.workflow) {
-        loadWorkflow(historyItem.workflow, `history-${workflowSource.promptId}.json`, {
+        await reload(historyItem.workflow, `history-${workflowSource.promptId}.json`, {
           fresh: true,
           replaceActive: true,
           source: workflowSource,
@@ -245,7 +306,7 @@ export function WorkflowTopBarControls() {
         workflowSource.filePath,
         workflowSource.assetSource,
       );
-      loadWorkflow(metadata.workflow, workflowSource.filePath, {
+      await reload(metadata.workflow, workflowSource.filePath, {
         fresh: true,
         replaceActive: true,
         source: workflowSource,
@@ -255,7 +316,7 @@ export function WorkflowTopBarControls() {
     }
 
     if (originalWorkflow) {
-      loadWorkflow(originalWorkflow, currentFilename ?? undefined, {
+      await reload(originalWorkflow, currentFilename ?? undefined, {
         fresh: true,
         replaceActive: true,
         source: workflowSource,
@@ -278,7 +339,9 @@ export function WorkflowTopBarControls() {
     } else if (action === 'clearAllCache') {
       void clearAllCache();
     } else {
-      void reloadFromSource();
+      reloadFromSource().catch((err: unknown) => {
+        setError(err instanceof Error ? err.message : t('Failed to complete action'));
+      });
     }
     setActionsOpen(false);
   };
@@ -366,7 +429,7 @@ export function WorkflowTopBarControls() {
       {actionsOpen && (
         <div
           className="fixed inset-0 z-[1450] bg-black/50 flex items-center justify-center p-4"
-          onClick={() => setActionsOpen(false)}
+          onClick={closeActions}
           role="dialog"
           aria-modal="true"
         >
@@ -439,7 +502,7 @@ export function WorkflowTopBarControls() {
             <div className="border-t border-white/10 p-3">
               <button
                 className="w-full px-4 py-2.5 text-sm font-medium text-slate-300 bg-slate-950/80 rounded-lg hover:bg-white/10"
-                onClick={() => setActionsOpen(false)}
+                onClick={closeActions}
               >
                 {t('Close')}
               </button>
@@ -451,7 +514,7 @@ export function WorkflowTopBarControls() {
       {saveAsOpen && (
         <div
           className="fixed inset-0 z-[1460] bg-black/50 flex items-center justify-center p-4"
-          onClick={() => setSaveAsOpen(false)}
+          onClick={closeSaveAs}
           role="dialog"
           aria-modal="true"
         >
@@ -495,7 +558,7 @@ export function WorkflowTopBarControls() {
               <button
                 type="button"
                 className="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:bg-white/10"
-                onClick={() => setSaveAsOpen(false)}
+                onClick={closeSaveAs}
               >
                 {t('Cancel')}
               </button>
@@ -509,6 +572,30 @@ export function WorkflowTopBarControls() {
             </div>
           </form>
         </div>
+      )}
+
+      {replaceRequest !== null
+        && replaceRequest.sessionId === activeSessionId
+        && replaceRequest.loadedAt === workflowLoadedAt
+        && createPortal(
+        <ReplaceWorkflowDialog
+          filename={replaceRequest.filename}
+          busy={loading}
+          onCancel={() => setReplaceRequest(null)}
+          onReplace={() => { void performSave(replaceRequest.filename, true); }}
+        />,
+        document.body
+      )}
+
+      {/* The actions dialog shows its own errors. A shortcut or the menu has nowhere to. */}
+      {error && (!actionsOpen || saveAsOpen) && createPortal(
+        <Dialog
+          onClose={() => setError(null)}
+          title={t('Something went wrong')}
+          description={error}
+          actions={[{ label: t('OK'), onClick: () => setError(null), variant: 'primary', autoFocus: true }]}
+        />,
+        document.body
       )}
 
       {dirtyConfirmAction && createPortal(

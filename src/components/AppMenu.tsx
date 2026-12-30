@@ -5,6 +5,8 @@ import { useConnectionStatusStore } from '@/hooks/useConnectionStatus';
 import { SlidePanel } from './AppMenu/SlidePanel';
 import { Dialog } from './modals/Dialog';
 import { Z_LAYERS } from './zLayers';
+import { ReplaceWorkflowDialog } from './WorkflowPanel/ReplaceWorkflowDialog';
+import { saveAsInitialName, savedWorkflowPath } from './WorkflowPanel/workflowMenuState';
 import { MenuLegend } from './AppMenu/MenuLegend';
 import { MainMenuPanel } from './AppMenu/MainMenuPanel';
 import { PasteJsonPanel } from './AppMenu/PasteJsonPanel';
@@ -31,6 +33,7 @@ import {
   fetchSystemStats,
   fetchCpuPercent,
   saveUserWorkflow,
+  WorkflowSaveConflictError,
   CORE_TEMPLATE_MODULE,
   getCoreWorkflowTemplates,
   getWorkflowTemplates,
@@ -144,6 +147,9 @@ export function AppMenu({
   const loadWorkflow = useWorkflowStore((s) => s.loadWorkflow);
   const workflow = useWorkflowStore((s) => s.workflow);
   const currentFilename = useWorkflowStore((s) => s.currentFilename);
+  // The saved file Save writes to. A template, a run or a device file has none.
+  const savedPath = useWorkflowStore((s) => savedWorkflowPath(s.currentFilename, s.filenameIsPlaceholder, s.workflowSource?.type));
+  const saveAsName = useWorkflowStore((s) => saveAsInitialName(s.currentFilename, s.filenameIsPlaceholder, s.workflowSource?.type));
   const originalWorkflow = useWorkflowStore((s) => s.originalWorkflow);
   const setSavedWorkflow = useWorkflowStore((s) => s.setSavedWorkflow);
   const pasteTextareaRef = useRef<HTMLTextAreaElement>(null);
@@ -161,7 +167,14 @@ export function AppMenu({
   const [restartConfirmOpen, setRestartConfirmOpen] = useState(false);
   const [systemStats, setSystemStats] = useState<SystemStats | null>(null);
   const [cpuPercent, setCpuPercent] = useState<number | null>(null);
-  const [saveFilenameInput, setSaveFilenameInput] = useState(currentFilename || ''); // Use currentFilename as initial value
+  const [saveFilenameInput, setSaveFilenameInput] = useState(saveAsName);
+  // The existing workflow a save asks about before replacing it, and the tab it
+  // asks for: Replace writes the workflow on screen, so it must still be that one.
+  const [replaceRequest, setReplaceRequest] = useState<
+    { filename: string; sessionId: string | null; loadedAt: number } | null
+  >(null);
+  const activeSessionId = useWorkflowStore((s) => s.activeSessionId);
+  const workflowLoadedAt = useWorkflowStore((s) => s.workflowLoadedAt);
   const [pastedJson, setPastedJson] = useState('');
   const [customNodesOpen, setCustomNodesOpen] = useState(false);
   const [customNodesInitialFilter, setCustomNodesInitialFilter] = useState<CustomNodeFilterValue>('');
@@ -205,7 +218,7 @@ export function AppMenu({
     if (!open) {
       setActiveTab('menu');
       setError(null);
-      setSaveFilenameInput(currentFilename || ''); // Reset save filename input
+      setSaveFilenameInput(saveAsName); // Reset save filename input
       setPastedJson('');
       setCustomNodesOpen(false);
       setMenuSectionsOpen({
@@ -215,7 +228,7 @@ export function AppMenu({
         info: true,
       });
     }
-  }, [open, currentFilename]);
+  }, [open, saveAsName]);
 
   // Fetch templates when tab opens. The two catalogs are independent: the core
   // one resolves to [] on a server without the templates package, and a failed
@@ -380,7 +393,7 @@ export function AppMenu({
   // whether the workflow changed, and before any payload is built.
   useEffect(() => { if (open) flushDomHosts(); }, [open]);
 
-  const performSave = async (filename: string) => {
+  const performSave = async (filename: string, replace = false) => {
     flushDomHosts();
     const workflow = useWorkflowStore.getState().workflow;
     if (!workflow) return;
@@ -391,6 +404,7 @@ export function AppMenu({
 
     const store = useWorkflowStore.getState();
     const savingId = store.activeSessionId;
+    const loadedAt = store.workflowLoadedAt;
     try {
       setLoading(true);
       store.setSavingSessionId(savingId);
@@ -403,12 +417,25 @@ export function AppMenu({
         if (!nodeTypes) throw new Error(t('Unable to hide input paths: node definitions are unavailable.'));
         workflowForPersistence = await obfuscateWorkflowInputPaths(workflowForPersistence, nodeTypes);
       }
-      await saveUserWorkflow(finalFilename, workflowForPersistence);
+      // Only the workflow's own file is written over without asking.
+      const ownFile = savedWorkflowPath(store.currentFilename, store.filenameIsPlaceholder, store.workflowSource?.type);
+      await saveUserWorkflow(finalFilename, workflowForPersistence, replace || finalFilename === ownFile);
       setSavedWorkflow(workflow, finalFilename, savingId, workflow); // Update saved state
       setError(null);
+      setReplaceRequest(null);
       onClose();
       vibrate(10);
     } catch (err) {
+      if (err instanceof WorkflowSaveConflictError) {
+        const now = useWorkflowStore.getState();
+        if (now.activeSessionId === savingId && now.workflowLoadedAt === loadedAt) {
+          setReplaceRequest({ filename: finalFilename, sessionId: savingId, loadedAt });
+        } else {
+          setError(t('"{name}" was not saved: a workflow with this name already exists.', { name: finalFilename }));
+        }
+        return;
+      }
+      setReplaceRequest(null);
       setError(err instanceof Error ? err.message : t('Failed to save workflow'));
     } finally {
       setLoading(false);
@@ -421,15 +448,11 @@ export function AppMenu({
   };
 
   const handleSave = () => {
-    if (currentFilename) {
-      performSave(currentFilename);
-    } else {
-      setActiveTab('save'); // Go to "Save As" if no current filename
-    }
+    if (savedPath) performSave(savedPath);
   };
 
   const handleOpenSaveAs = () => {
-    setSaveFilenameInput(currentFilename || '');
+    setSaveFilenameInput(saveAsName);
     setActiveTab('save');
   };
 
@@ -547,7 +570,7 @@ export function AppMenu({
         <MainMenuPanel
           error={error}
           workflow={workflow}
-          currentFilename={currentFilename}
+          currentFilename={savedPath}
           isDirty={isDirty}
           loading={loading}
           restartingServer={restartingServer}
@@ -659,6 +682,17 @@ export function AppMenu({
           onRestartServer={handleRestartServer}
         />
       </Suspense>
+    )}
+    {replaceRequest !== null
+      && replaceRequest.sessionId === activeSessionId
+      && replaceRequest.loadedAt === workflowLoadedAt && (
+      <ReplaceWorkflowDialog
+        filename={replaceRequest.filename}
+        busy={loading}
+        zIndex={Z_LAYERS.panelDialog}
+        onCancel={() => setReplaceRequest(null)}
+        onReplace={() => { void performSave(replaceRequest.filename, true); }}
+      />
     )}
     {restartConfirmOpen && (
       <Dialog

@@ -3,6 +3,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppMenu } from '@/components/AppMenu';
 import * as api from '@/api/client';
+import { useWorkflowStore } from '@/hooks/useWorkflow';
 
 describe('AppMenu workflow file picker', () => {
   let container: HTMLDivElement;
@@ -79,5 +80,42 @@ describe('AppMenu workflow file picker', () => {
     await act(async () => vi.advanceTimersByTime(5_000));
     expect(stats).toHaveBeenCalledTimes(2);
     expect(cpu).toHaveBeenCalledTimes(2);
+  });
+
+  describe('saving', () => {
+    const workflow = { last_node_id: 0, last_link_id: 0, nodes: [], links: [], groups: [], config: {}, version: 1 };
+    const initial = useWorkflowStore.getState();
+    const button = (label: string) =>
+      [...document.querySelectorAll('button')].find((el) => el.textContent?.trim().startsWith(label));
+    const open = async (state: Partial<ReturnType<typeof useWorkflowStore.getState>>) => {
+      vi.stubGlobal('fetch', vi.fn(async () => Response.json([])));
+      useWorkflowStore.setState({
+        workflow, originalWorkflow: { ...workflow, nodes: [{ id: 1 }] } as never,
+        filenameIsPlaceholder: false, activeSessionId: null, ...state,
+      });
+      await act(async () => root.render(<AppMenu open onClose={vi.fn()} />));
+    };
+    afterEach(() => useWorkflowStore.setState(initial, true));
+
+    it('saves a saved workflow over its own file', async () => {
+      const save = vi.spyOn(api, 'saveUserWorkflow').mockResolvedValue();
+      await open({ currentFilename: 'mine.json', workflowSource: { type: 'user', filename: 'mine.json' } });
+      await act(async () => button('Save mine')!.click());
+      expect(save).toHaveBeenCalledWith('mine.json', expect.anything(), true);
+    });
+
+    it('offers no in-place Save for a template, and asks before Save As replaces a workflow', async () => {
+      const save = vi.spyOn(api, 'saveUserWorkflow')
+        .mockRejectedValueOnce(new api.WorkflowSaveConflictError()).mockResolvedValue();
+      await open({ currentFilename: 'Text to Image', workflowSource: { type: 'template', moduleName: 'core', templateName: 't2i' } });
+      expect(button('Save Text to Image')).toBeUndefined();
+      await act(async () => button('Save As')!.click());
+      await act(async () => button('Save As')!.click());
+      expect(save).toHaveBeenLastCalledWith('Text to Image.json', expect.anything(), false);
+      expect(document.body.textContent).toContain('Replace “Text to Image”?');
+      await act(async () => button('Replace')!.click());
+      expect(save).toHaveBeenLastCalledWith('Text to Image.json', expect.anything(), true);
+      expect(useWorkflowStore.getState().currentFilename).toBe('Text to Image.json');
+    });
   });
 });

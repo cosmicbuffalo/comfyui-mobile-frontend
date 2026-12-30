@@ -634,7 +634,7 @@ describe('extension host', () => {
       // The workflow arrives once the menu is already open, so only the
       // save's own flush can write the normalization.
       await act(async () => {
-        useWorkflowStore.setState({ workflow, originalWorkflow: structuredClone(workflow), currentFilename: 'test.json', nodeTypes, activeSessionId: null });
+        useWorkflowStore.setState({ workflow, originalWorkflow: structuredClone(workflow), currentFilename: 'test.json', workflowSource: { type: 'user', filename: 'test.json' }, nodeTypes, activeSessionId: null });
         await settle();
         // Save is offered for a workflow that differs from the saved file.
         const saved = structuredClone(workflow);
