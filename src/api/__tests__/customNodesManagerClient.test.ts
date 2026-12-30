@@ -5,6 +5,21 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe('manager queue-control request shape', () => {
+  it('declares its POST as JSON, which Manager 3.43.2 requires, and sends the GET without a body', async () => {
+    const calls: RequestInit[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+      calls.push(init);
+      return new Response('', { status: init.method === 'POST' ? 405 : 200 });
+    }));
+    await startManagerQueue();
+    expect(new Headers(calls[0].headers).get('Content-Type')).toBe('application/json');
+    expect(calls[0].body).toBe('{}');
+    expect(calls[1].method).toBe('GET');
+    expect(calls[1].body).toBeUndefined();
+  });
+});
+
 describe('manager queue-control method fallback', () => {
   it('falls back to GET when POST returns 405 (Manager registers it as GET)', async () => {
     const methods: string[] = [];
