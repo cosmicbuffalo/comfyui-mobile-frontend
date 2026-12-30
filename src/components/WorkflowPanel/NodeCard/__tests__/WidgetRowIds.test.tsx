@@ -57,7 +57,7 @@ describe('widget row ids', () => {
     widgets_values: [12, 'euler'],
   } as unknown as WorkflowNode;
 
-  it('gives every drawn row an id naming its node and widget index', async () => {
+  const renderRows = async (locked = false) => {
     await act(async () => {
       root.render(
         <NodeCardParameters
@@ -66,7 +66,9 @@ describe('widget row ids', () => {
           isKSampler={false}
           workflowExists
           nodeTypesExists
+          isPlaceholder={locked}
           visibleInputWidgets={[{
+            disabled: locked,
             widgetIndex: 1,
             name: 'sampler_name',
             inputName: 'sampler_name',
@@ -96,7 +98,18 @@ describe('widget row ids', () => {
         />,
       );
     });
+  };
 
+  it('keeps a locked promoted combo closed on the rendered row', async () => {
+    await renderRows(true);
+    const combo = container.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    expect(combo.disabled).toBe(true);
+    await act(async () => { combo.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
+    expect(document.querySelector('[role="option"]')).toBeNull();
+  });
+
+  it('gives every drawn row an id naming its node and widget index', async () => {
+    await renderRows();
     // The plain widget...
     expect(container.querySelector(`#${widgetRowDomId(7, 0)}`)).toBeTruthy();
     // ...and the combo, which renders down a different path inside the control.

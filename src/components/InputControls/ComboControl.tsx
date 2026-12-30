@@ -573,6 +573,7 @@ export function ComboControl({
   // Everything the open menu depends on is captured once, at open time, and
   // then held. See inlineComboScroll.ts for why nothing re-scrolls afterwards.
   const handleInlineMenuOpen = () => {
+    if (disabled) return;
     setInlineMenuOpen(true);
     setInlineScrimVisible(true);
     cancelInlineScrimLinger.current?.();

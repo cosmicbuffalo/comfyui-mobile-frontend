@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { Workflow, WorkflowNode } from '@/api/types';
+import { getInputWidgetDefinitions } from '@/utils/widgetDefinitions';
+import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
 import { DYNAMIC_COMBO_V3 } from '@/utils/workflowInputs';
 import {
   applyWidgetVariation,
@@ -63,6 +64,19 @@ describe('variationOptionsFor', () => {
     // Changing one restructures the node's input slots, so writing a bare
     // widgets_values entry would desynchronise the widgets from the inputs.
     expect(variationOptionsFor(DYNAMIC_COMBO_V3, { options: ['a', 'b'] })).toEqual([]);
+  });
+
+  it('excludes dynamic selectors from the card and from direct and proxy variations', () => {
+    const mode = [DYNAMIC_COMBO_V3, { options: [{ key: 'a' }, { key: 'b' }] }];
+    const types = { Test: { input: { required: { mode } } } } as unknown as NodeTypes;
+    const inner = node(2, { type: 'Test', widgets_values: ['a'] });
+    const [widget] = getInputWidgetDefinitions(types, inner);
+    expect.soft(variationOptionsFor(widget.type, widget.options)).toEqual([]);
+    const target = { nodeId: 2, subgraphId: null, widgetIndex: widget.widgetIndex };
+    expect.soft(applyWidgetVariation(workflow([inner]), target, 'b', types)).toBeNull();
+    const proxy = { subgraphId: 'sg', innerNodeId: 2, innerWidgetIndex: widget.widgetIndex };
+    const wf = workflow([node(1, { type: 'sg' })], [{ id: 'sg', nodes: [inner] }]);
+    expect(applyWidgetVariation(wf, { ...target, nodeId: 1, proxy }, 'b', types)).toBeNull();
   });
 
   it('refuses a multi-select combo, whose value is a list rather than one option', () => {

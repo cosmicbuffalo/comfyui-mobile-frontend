@@ -1,3 +1,4 @@
+import { lockedGroupIndices } from '@/utils/lockOwnedGroups';
 import { applyNodeSlotEdit } from '@/utils/nodeSlotEdit';
 import { replaceNodesOfType } from '@/utils/nodeReplacement';
 import { noteNodeAdded } from '@/domHost/bridge';
@@ -456,6 +457,8 @@ export function createNodeControlActions(rawSet: WorkflowSet, get: WorkflowGet) 
         const node = resolveNodeByHierarchicalKey(scope.nodes, itemKey);
         if (!node || (nodeTypes && widgetOrderPending(workflow, nodeTypes, node, itemKey))) return;
 
+        if (lockedGroupIndices(node, workflow, nodeTypes)?.has(widgetIndex)) return;
+
         // Resolve nested DynamicCombo children by their fully-qualified name.
         // Bare-name lookup is intentionally limited to top-level inputs so two
         // active branches can safely reuse a child name.
@@ -600,6 +603,11 @@ export function createNodeControlActions(rawSet: WorkflowSet, get: WorkflowGet) 
         const scope = resolveScopeForHierarchicalKey(workflow, itemKey);
         const node = resolveNodeByHierarchicalKey(scope.nodes, itemKey);
         if (!node || (nodeTypes && widgetOrderPending(workflow, nodeTypes, node, itemKey))) return;
+        const locked = lockedGroupIndices(node, workflow, nodeTypes);
+        if (locked?.size) {
+          updates = Object.fromEntries(Object.entries(updates).filter(([index]) => !locked.has(Number(index))));
+          if (!Object.keys(updates).length) return;
+        }
         const nextNodes = scope.nodes.map((n) =>
           n.id === node.id ? updateNodeWidgetsValues(n, updates) : n,
         );

@@ -1,5 +1,6 @@
 import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
 import { findSubgraph } from '@/utils/canonicalWorkflowOps';
+import { lockedGroupIndices } from '@/utils/lockOwnedGroups';
 import { HOST_CHILD_INDEX } from '@/utils/hostGroups';
 import {
   getInputWidgetDefinitions,
@@ -11,7 +12,8 @@ import { updateNodeWidgetValues } from '@/hooks/useWorkflow/layoutOps';
 import { applyPrimitiveToGraph } from '@/utils/primitiveWriteThrough';
 import { insertPickerFor } from '@/utils/wildcardWidgets';
 import type { ProxyWidgetRoute } from '@/utils/widgetDefinitions';
-import { DYNAMIC_COMBO_V3, getComboOptions, isComboType, isMultiSelectCombo } from '@/utils/workflowInputs';
+import { upperTypeName } from '@/utils/workflowInputs/typeName';
+import { DYNAMIC_COMBO_V3, getActiveNodeInputDefinitions, getComboOptions, isComboType, isMultiSelectCombo } from '@/utils/workflowInputs';
 
 /**
  * Which widget a variation run varies, located the same way bulk-process
@@ -49,9 +51,9 @@ export function variationOptionsFor(
   type: string,
   options: Record<string, unknown> | unknown[] | undefined,
 ): unknown[] {
-  if (String(type).toUpperCase() === DYNAMIC_COMBO_V3) return [];
+  if (upperTypeName(type) === DYNAMIC_COMBO_V3) return [];
   const inputOptions = options && !Array.isArray(options) ? options : undefined;
-  if (isMultiSelectCombo(inputOptions)) return [];
+  if (inputOptions?.__dynamicCombo || isMultiSelectCombo(inputOptions)) return [];
   // Nothing to sweep where the value is not sent, or the list only types into another box.
   if (inputOptions?.__hostGroupChildUnsent || insertPickerFor(options)) return [];
   const typeOrOptions = Array.isArray(options) ? options : type;
@@ -118,7 +120,14 @@ export function applyWidgetVariation(
   const at = nodes?.findIndex((n) => n.id === nodeId) ?? -1;
   if (!nodes || at < 0 || !hasWidgetAt(clone, nodes[at]!, widgetIndex, nodeTypes)) return null;
 
-  nodes[at] = updateNodeWidgetValues(nodes[at]!, widgetIndex, value, widgetName, { workflow, nodeTypes });
+  const node = nodes[at]!;
+  if (lockedGroupIndices(node, clone, nodeTypes)?.has(widgetIndex)) return null;
+  const typeDef = nodeTypes?.[node.type];
+  if (typeDef && getActiveNodeInputDefinitions(typeDef, node).some((entry) =>
+    upperTypeName(entry.inputDef[0]) === DYNAMIC_COMBO_V3 &&
+    (entry.widgetIndex === widgetIndex || entry.qualifiedName === widgetName))) return null;
+
+  nodes[at] = updateNodeWidgetValues(node, widgetIndex, value, widgetName, { workflow, nodeTypes });
   // As an edit does: a primitive's value is its targets' value.
   return widgetIndex === 0 ? applyPrimitiveToGraph(clone, subgraphId, nodeId, nodeTypes) : clone;
 }

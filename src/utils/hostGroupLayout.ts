@@ -5,7 +5,8 @@
  * has). The saved input list cannot say: stock's embedded copy of a workflow
  * leaves out every unlinked widget input (compressWidgetInputSlots).
  */
-import type { NodeTypes, Workflow, WorkflowInput, WorkflowNode, WorkflowSubgraphDefinition } from '@/api/types';
+import type { HostGroupNode } from '@/utils/hostGroups';
+import type { NodeTypes, Workflow, WorkflowInput, WorkflowSubgraphDefinition } from '@/api/types';
 import { DYNAMIC_COMBO_V3, getDynamicComboSubInputs } from '@/utils/workflowInputs/comboValues';
 import { getDefaultWidgetValue, isWidgetBackedInput } from '@/utils/workflowInputs/defaultInputs';
 import { upperTypeName } from '@/utils/workflowInputs/typeName';
@@ -60,7 +61,7 @@ function boundaryComboSpec(
 }
 
 export function hostGroupLayout(
-  node: WorkflowNode,
+  node: HostGroupNode,
   definition: WorkflowSubgraphDefinition,
   nodeTypes: NodeTypes,
   definitions: Definitions,
@@ -80,7 +81,8 @@ export function hostGroupLayout(
   if (!specs.size) return null;
 
   const values = Array.isArray(node.widgets_values) ? node.widgets_values : [];
-  const named = namedValuesRestoreEnabled()
+  const split = node.host_group_values;
+  const named = !split && namedValuesRestoreEnabled()
     ? (node as unknown as { widgets_values_named?: Record<string, unknown> }).widgets_values_named
     : undefined;
   // Stock writes a value per widget, children included, and reads a shorter
@@ -94,6 +96,7 @@ export function hostGroupLayout(
   const children: HostGroupChild[] = [];
   let position = 0;
   const take = (name: string) => {
+    if (split) return split[name];
     const at = boundaryOnly ? undefined : values[position++];
     return named && name in named ? named[name] : at;
   };

@@ -1322,7 +1322,7 @@ export function NodeCardParameters({
         value={inputWidget.value}
         options={inputWidget.options}
         onChange={handleInputWidgetChange(inputWidget)}
-        disabled={isBypassed}
+        disabled={isBypassed || inputWidget.disabled === true}
         isPinned={canPinWidget(inputWidget.type, inputWidget.name, inputWidget.options) ? isWidgetPinned(inputWidget.widgetIndex) : false}
         onTogglePin={canPinWidget(inputWidget.type, inputWidget.name, inputWidget.options) ? () => toggleWidgetPin(inputWidget.widgetIndex, inputWidget.name, inputWidget.type, inputWidget.options, inputWidget.inputName) : undefined}
         hasError={hasWidgetError(inputWidget)}
