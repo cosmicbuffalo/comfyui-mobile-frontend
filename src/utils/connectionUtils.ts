@@ -2,7 +2,7 @@ import type { Workflow, WorkflowInput, WorkflowNode, NodeTypes, NodeTypeDefiniti
 import { buildDefaultConnectionInputs } from '@/utils/workflowInputs';
 import { isNodeTypeShownInSearch } from '@/utils/nodeTypeSearch';
 import { matchTypeOutputSearchTypes } from '@/utils/matchType';
-import { primitiveCanFeed } from '@/utils/wiredNumbers';
+import { primitiveCanFeed, primitiveMenuAccepts } from '@/utils/wiredNumbers';
 
 function normalizeTypeTokens(value: unknown): string[] {
   if (value == null) return [];
@@ -285,10 +285,14 @@ export function findCompatibleTargetNodesForOutput(
     // Prevent cycle: candidate target ... -> source, then source -> candidate target.
     if (nodesThatCanReachSource.has(node.id)) continue;
     const materializedNames = new Set<string>();
+    const typeDef = nodeTypes?.[node.type];
+    const inputDefs = { ...typeDef?.input?.required, ...typeDef?.input?.optional };
+    const menuAccepts = (name: string | undefined) => !nodeTypes || !name
+      || primitiveMenuAccepts(workflow, sourceNode, inputDefs[name], nodeTypes);
     for (let i = 0; i < (node.inputs?.length ?? 0); i += 1) {
       const input = node.inputs[i];
       materializedNames.add(input.name);
-      if (sourceNode.type === 'PrimitiveNode' && !primitiveCanFeed(input)) continue;
+      if (sourceNode.type === 'PrimitiveNode' && (!primitiveCanFeed(input) || !menuAccepts(input.widget?.name))) continue;
       if (!isGroupControllerType(input.type) && areTypesCompatible(output.type, input.type)) {
         results.push({ node, inputIndex: i });
       }
@@ -297,15 +301,13 @@ export function findCompatibleTargetNodesForOutput(
     // yet — connecting overrides the widget's current value (the slot is created
     // on connect). Only scalar widget types qualify, so unconnected optional
     // *connection* inputs aren't mistaken for overrideable widgets.
-    const typeDef = nodeTypes?.[node.type];
     if (typeDef?.input) {
-      const inputDefs = { ...typeDef.input.required, ...typeDef.input.optional };
       for (const [name, def] of Object.entries(inputDefs)) {
         if (materializedNames.has(name) || !Array.isArray(def)) continue;
         const [typeOrOptions] = def;
         // Nodes added here have no socket for a menu; a Primitive can still feed one.
         const isCombo = Array.isArray(typeOrOptions) || typeOrOptions === 'COMBO';
-        if (isCombo && sourceNode.type !== 'PrimitiveNode') continue;
+        if (isCombo && (sourceNode.type !== 'PrimitiveNode' || !menuAccepts(name))) continue;
         const type = isCombo ? 'COMBO' : String(typeOrOptions);
         if (!isCombo && !SCALAR_WIDGET_TYPES.has(type.toUpperCase())) continue;
         if (!areTypesCompatible(output.type, type)) continue;

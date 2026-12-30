@@ -16,6 +16,10 @@ const nodeTypes = {
       note: ['STRING', { forceInput: true }],
     } },
   },
+  Menus: {
+    name: 'Menus', display_name: 'Menus', output: [],
+    input: { required: { sampler: [CHOICES, {}], scheduler: [['karras', 'normal'], {}], partly: [['heun', 'lcm'], {}] } },
+  },
   ModelOnly: { name: 'ModelOnly', display_name: 'Model only', output: [], input: { required: { model: ['MODEL', {}] } } },
 } as unknown as NodeTypes;
 
@@ -51,6 +55,22 @@ describe('a new Primitive', () => {
     // The connected one still becomes free again with the node it fed.
     store().deleteNode(node(2).itemKey!, false);
     expect(node(1).widgets_values).toEqual([]);
+  });
+
+  it('feeds a second menu only when the two share a choice, as stock does', () => {
+    store().deleteNode(node(3).itemKey!, false);
+    store().addNode('Menus');
+    const menus = store().workflow!.nodes.find((entry) => entry.type === 'Menus')!.id;
+    connect(2, 'sampler');
+    const offered = () => findCompatibleTargetNodesForOutput(store().workflow!, 1, 0, nodeTypes)
+      .filter((match) => match.node.id === menus).map((match) => match.widgetInputName ?? node(menus).inputs[match.inputIndex].name);
+    expect(offered()).toEqual(['sampler', 'partly']);
+    connect(menus, 'scheduler');
+    expect(offered()).toEqual(['sampler', 'partly']);
+    expect(node(1).outputs[0].links).toHaveLength(1);
+    expect(node(1).widgets_values![0 as never]).toBe('euler');
+    connect(menus, 'partly');
+    expect(node(1).outputs[0].links).toHaveLength(2);
   });
 
   it('starts untyped, with nothing to edit', () => {
