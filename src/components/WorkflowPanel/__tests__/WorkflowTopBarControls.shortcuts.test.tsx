@@ -8,7 +8,8 @@ import { WorkflowTopBarControls } from '../WorkflowTopBarControls';
 const mocks = vi.hoisted(() => ({
   dirty: true,
   isDesktop: true,
-  saveUserWorkflow: vi.fn(async () => undefined),
+  WorkflowSaveConflictError: class extends Error {},
+  saveUserWorkflow: vi.fn(async (): Promise<void> => undefined),
   setSavedWorkflow: vi.fn(),
   setSavingSessionId: vi.fn(),
   state: {} as Record<string, unknown>,
@@ -16,6 +17,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('@/api/client', () => ({
   saveUserWorkflow: mocks.saveUserWorkflow,
+  WorkflowSaveConflictError: mocks.WorkflowSaveConflictError,
   loadTemplateWorkflow: vi.fn(),
   loadUserWorkflow: vi.fn(),
   getFileWorkflowMetadata: vi.fn(),
@@ -105,7 +107,7 @@ describe('WorkflowTopBarControls desktop save shortcuts', () => {
       originalWorkflow: { ...workflow, version: 0 },
       currentFilename: 'saved-workflow.json',
       filenameIsPlaceholder: false,
-      workflowSource: null,
+      workflowSource: { type: 'user', filename: 'saved-workflow.json' },
       loadWorkflow: vi.fn(),
       setSavedWorkflow: mocks.setSavedWorkflow,
       clearWorkflowCache: vi.fn(),
@@ -138,7 +140,7 @@ describe('WorkflowTopBarControls desktop save shortcuts', () => {
     });
 
     expect(event.defaultPrevented).toBe(true);
-    expect(mocks.saveUserWorkflow).toHaveBeenCalledWith('saved-workflow.json', workflow);
+    expect(mocks.saveUserWorkflow).toHaveBeenCalledWith('saved-workflow.json', workflow, true);
   });
 
   it('completes the save on the tab it started from, with the working copy it saved', async () => {
@@ -187,7 +189,28 @@ describe('WorkflowTopBarControls desktop save shortcuts', () => {
       form?.requestSubmit();
     });
 
-    expect(mocks.saveUserWorkflow).toHaveBeenCalledWith('renamed-workflow.json', workflow);
+    expect(mocks.saveUserWorkflow).toHaveBeenCalledWith('renamed-workflow.json', workflow, false);
+  });
+
+  it('asks before Save As replaces another workflow', async () => {
+    const button = (label: string) =>
+      [...document.querySelectorAll('button')].find((el) => el.textContent?.trim() === label);
+    mocks.saveUserWorkflow.mockRejectedValueOnce(new mocks.WorkflowSaveConflictError());
+    mocks.state.currentFilename = 'Text to Image';
+    mocks.state.workflowSource = { type: 'template', moduleName: 'core', templateName: 't2i' };
+    await act(async () => { root.render(<WorkflowTopBarControls />); });
+    // A template's title is no saved file, so Save asks for a name too.
+    await act(async () => { saveShortcut(); });
+    const form = container.querySelector('input[placeholder="workflow.json"]')?.closest('form');
+    await act(async () => { form?.requestSubmit(); });
+    expect(mocks.saveUserWorkflow).toHaveBeenLastCalledWith('Text to Image.json', workflow, false);
+    expect(mocks.setSavedWorkflow).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain('Replace “Text to Image”?');
+
+    await act(async () => { button('Replace')!.click(); });
+    expect(mocks.saveUserWorkflow).toHaveBeenLastCalledWith('Text to Image.json', workflow, true);
+    expect(mocks.setSavedWorkflow).toHaveBeenCalledOnce();
+    expect(document.body.textContent).not.toContain('Replace “Text to Image”?');
   });
 
   it('uses Save As for Command+S when the workflow has no filename', async () => {

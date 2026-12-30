@@ -94,6 +94,8 @@ export interface LoadWorkflowOptions {
    */
   keepViewerOpen?: boolean;
   pathAliasesResolved?: boolean;
+  /** Asked right before the load is applied: false drops it, for a reload whose tab has moved on. */
+  stillWanted?: () => boolean;
   /**
    * The filename is app-generated (a pasted-workflow stamp, a history id, an
    * image path) rather than a name the user chose, so Save must ask for a
