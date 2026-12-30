@@ -676,7 +676,7 @@ export const QueuePanel = memo(function QueuePanel({ visible, onImageClick }: Qu
 
   const handleMenuLoadWorkflow = (workflow: Workflow, promptId: string) => {
     const historyEntry = history.find((entry) => entry.prompt_id === promptId);
-    loadWorkflow(
+    return loadWorkflow(
       workflow,
       `history-${promptId}.json`,
       {
@@ -686,6 +686,7 @@ export const QueuePanel = memo(function QueuePanel({ visible, onImageClick }: Qu
           ...(historyEntry?.hidden ? { hidden: true } : {}),
         },
         navigate: false,
+        onLoadError: (message) => window.alert(message),
       }
     );
   };

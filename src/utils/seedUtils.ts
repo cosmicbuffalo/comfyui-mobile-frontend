@@ -257,7 +257,7 @@ export function findSeedWidgetIndex(
 
   return walkWidgetSlots(node, typeDef, (name, qualifiedName, typeOrOptions, widgetIndex) => {
     // Any INT input with 'seed' in its name (case-insensitive).
-    if (String(typeOrOptions) === 'INT' && mentionsSeed(name)) {
+    if (typeOrOptions === 'INT' && mentionsSeed(name)) {
       return widgetIndexMap?.[qualifiedName] ?? widgetIndexMap?.[name] ?? widgetIndex;
     }
     return undefined;

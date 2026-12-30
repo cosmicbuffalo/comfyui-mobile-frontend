@@ -1,4 +1,4 @@
-import { createIdAllocator, createLinkIdAllocator } from '@/utils/idAllocation';
+import { createIdAllocator, createLinkIdAllocator, createNodeIdAllocator } from '@/utils/idAllocation';
 import type {
   NodeTypes,
   Workflow,
@@ -23,7 +23,6 @@ import {
   getLinkTargetSlot,
   getLinkType,
   makeScopeLink,
-  maxNodeIdAcrossScopes,
 } from '@/utils/canonicalWorkflowOps';
 
 type ScopeLink = WorkflowLink | WorkflowSubgraphLink;
@@ -216,7 +215,7 @@ export function dissolveSubgraph(
     defs.map((sg) => [sg.id, sg]),
   );
 
-  let nextNodeId = maxNodeIdAcrossScopes(workflow) + 1;
+  const nodeIds = createNodeIdAllocator(workflow);
   const linkIds = createLinkIdAllocator(workflow);
   let nextGroupId = Math.max(0, ...parentGroups.map((g) => g.id)) + 1;
 
@@ -274,7 +273,7 @@ export function dissolveSubgraph(
     const clonesById = new Map<number, WorkflowNode>();
 
     for (const inner of target.nodes ?? []) {
-      const mappedId = nextNodeId++;
+      const mappedId = nodeIds.mint();
       nodeIdMap.set(inner.id, mappedId);
       const clone = cloneInnerNode(inner, mappedId, bypass, offset);
       clonesById.set(mappedId, clone);
@@ -612,7 +611,7 @@ export function dissolveSubgraph(
             : {}),
         }
       : {}),
-    last_node_id: Math.max(workflow.last_node_id ?? 0, nextNodeId - 1),
+    last_node_id: nodeIds.last,
     definitions: {
       ...(workflow.definitions ?? {}),
       subgraphs: nextDefs,

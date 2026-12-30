@@ -44,3 +44,11 @@ export function runUndoTransaction<T>(fn: () => T, label?: string): T {
     }
   }
 }
+
+// The undo subscriber can reset history before a replacement finishes loading.
+// Register here to keep the workflow store independent of its subscriber.
+export let snapshotLoadUndo: (() => () => void) | undefined;
+
+export function registerLoadUndoSnapshot(snapshot: () => () => void): void {
+  snapshotLoadUndo = snapshot;
+}

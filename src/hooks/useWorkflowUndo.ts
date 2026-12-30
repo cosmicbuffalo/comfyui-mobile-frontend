@@ -30,6 +30,7 @@ import {
   inUndoTransaction,
   isUndoTransactionRecorded,
   markUndoTransactionRecorded,
+  registerLoadUndoSnapshot,
 } from '@/utils/undoTransaction';
 import { scopeGroups, scopeNodes } from '@/utils/canonicalWorkflowOps';
 import { collectAllWorkflowNodes } from '@/utils/workflowNodes';
@@ -846,6 +847,15 @@ function pruneClosedSessions(activeSessionId: string | null, parkedSessions: Rec
   }
   if (changed) useWorkflowUndoStore.setState({ histories: next });
 }
+
+registerLoadUndoSnapshot(() => {
+  const previous = useWorkflowUndoStore.getState();
+  const record = lastRecord;
+  return () => {
+    lastRecord = record;
+    useWorkflowUndoStore.setState(previous, true);
+  };
+});
 
 // The single capture point. Fires on every store change but early-outs unless the
 // canonical `workflow` actually changed (so it's free during execution).

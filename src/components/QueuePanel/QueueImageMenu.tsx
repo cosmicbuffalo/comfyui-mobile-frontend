@@ -1,3 +1,4 @@
+import type { LoadWorkflowFn } from '@/utils/workflowOperations';
 import { useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { Workflow } from '@/api/types';
@@ -37,7 +38,7 @@ interface QueueImageMenuProps {
   } | null;
   unifiedList: UnifiedItem[];
   onClose: () => void;
-  onLoadWorkflow: (workflow: Workflow, promptId: string) => void;
+  onLoadWorkflow: (workflow: Workflow, promptId: string) => ReturnType<LoadWorkflowFn>;
   onShowWorkflowPanel: () => void;
   onGoToOpenWorkflow: (sessionId: string) => void;
   onCopyWorkflow: (workflow?: Workflow) => void;
@@ -90,7 +91,7 @@ export function QueueImageMenu({
       await waitForPaint();
       setLoadWorkflowProgress(55);
       await waitForPaint();
-      onLoadWorkflow(menuState.workflow, menuState.promptId);
+      if (await onLoadWorkflow(menuState.workflow, menuState.promptId) === false) return;
       setLoadWorkflowProgress(100);
       await waitForPaint();
       await sleep(90);

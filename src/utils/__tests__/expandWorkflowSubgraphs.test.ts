@@ -55,6 +55,15 @@ function makeWorkflow(
 }
 
 describe('expandWorkflowSubgraphs', () => {
+  it('keeps expanded prompt keys distinct above the sequential id range', () => {
+    const def = makeSubgraphDef('sub', 'Sub', [makeNode(2, 'A'), makeNode(3, 'B')]);
+    const file = makeWorkflow([makeNode(1, 'A'), makeNode(Number.MAX_SAFE_INTEGER, 'sub')], [def]);
+    const { workflow, promptKeyMap } = expandWorkflowSubgraphs(file);
+    expect(new Set(workflow.nodes.map(node => node.id)).size).toBe(3);
+    expect(workflow.nodes.every(node => Number.isSafeInteger(node.id))).toBe(true);
+    expect(promptKeyMap.size).toBe(3);
+  });
+
   it.each(['missing node', 'renamed widget', 'nested missing node'])(
     'restores boundary values in live widget order after a %s',
     (scenario) => {

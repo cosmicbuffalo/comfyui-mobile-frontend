@@ -1,4 +1,4 @@
-import { createLinkIdAllocator } from '@/utils/idAllocation';
+import { createLinkIdAllocator, createNodeIdAllocator } from '@/utils/idAllocation';
 import type {
   Workflow,
   WorkflowGroup,
@@ -18,7 +18,6 @@ import {
   getLinkType,
   MOBILE_INSTANCE_NUMBER_PROPERTY,
   makeScopeLink,
-  maxNodeIdAcrossScopes,
   withMobileDefMeta,
 } from '@/utils/canonicalWorkflowOps';
 import { generateUniqueSubgraphId } from '@/utils/duplicateNode';
@@ -144,7 +143,7 @@ export function createSubgraphFromSelection(
 
   const memberById = new Map(members.map((node) => [node.id, node]));
   const newSubgraphId = generateUniqueSubgraphId(defs);
-  const placeholderNodeId = maxNodeIdAcrossScopes(workflow) + 1;
+  const placeholderNodeId = createNodeIdAllocator(workflow).mint();
 
   const allocator = createLinkIdAllocator(workflow);
   const innerLinks: WorkflowSubgraphLink[] = internal.map((link) => ({

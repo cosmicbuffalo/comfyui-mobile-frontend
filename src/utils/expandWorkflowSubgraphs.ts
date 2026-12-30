@@ -1,3 +1,4 @@
+import { createNodeIdAllocator } from '@/utils/idAllocation';
 import type { HostFedNode } from '@/utils/workflowInputs/promptInputs';
 import type { FedGroupNode } from '@/utils/fedGroupSlots';
 import { migrateProxyWidgets } from '@/utils/migrateProxyWidgets';
@@ -360,7 +361,7 @@ function expandWorkflowSubgraphsOnce(
 
   const placeholderIds = new Set(placeholderNodes.map((node) => node.id));
   const keptIds = new Set(placeholderNodes.filter((node) => isInertMode(node.mode)).map((node) => node.id));
-  let nextNodeId = Math.max(0, ...workflow.nodes.map((node) => node.id)) + 1;
+  const nodeIds = createNodeIdAllocator({ nodes: workflow.nodes });
   const newNodes: WorkflowNode[] = [];
   const promptKeyMap = new Map<number, string>();
   const groups = workflow.groups ?? [];
@@ -395,7 +396,7 @@ function expandWorkflowSubgraphsOnce(
     value: unknown,
   ): WorkflowNode => {
     const source: WorkflowNode = {
-      id: nextNodeId++, type: BOUNDARY_VALUE_NODE, pos: [0, 0], size: [0, 0], flags: {}, order: 0, mode: 0,
+      id: nodeIds.mint(), type: BOUNDARY_VALUE_NODE, pos: [0, 0], size: [0, 0], flags: {}, order: 0, mode: 0,
       inputs: [], outputs: [{ name: boundaryInput.name ?? '', type: String(boundaryInput.type ?? ''), links: [] }],
       properties: {}, widgets_values: [value],
     };
@@ -438,7 +439,7 @@ function expandWorkflowSubgraphsOnce(
 
     const clonedById = new Map<number, WorkflowNode>();
     for (const subNode of subgraph.nodes ?? []) {
-      const mappedId = nextNodeId++;
+      const mappedId = nodeIds.mint();
       nodeIdMap.set(subNode.id, mappedId);
       const expandedNode = cloneNode(subNode, mappedId);
       // Here the subgraph node's values arrive in the slots stock leaves out.

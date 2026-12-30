@@ -207,6 +207,23 @@ describe('ShareHandoffController', () => {
     expect(container.textContent).not.toContain('Queue');
   });
 
+  it('reports a malformed workflow once without staging the image on the previous tab', async () => {
+    const postMessage = installQueueBridge();
+    const file = makeWorkflow([makeNode(1, 'LoadImage')]);
+    useWorkflowStore.getState().loadWorkflow(file, 'first.json');
+    const previous = loadImageValue(1);
+    const errors = useWorkflowErrorsStore.getState();
+    loadUserWorkflow.mockResolvedValue({ ...file, links: [null] });
+    setHandoffParams('?loadWorkflow=shared.json&useImage=shared.png&autoQueue=1&enqueueOnly=1');
+    await mountAndSettle();
+    expect(loadImageValue(1)).toBe(previous);
+    expect(postMessage).toHaveBeenCalledTimes(1);
+    expect(postMessage).toHaveBeenCalledWith({
+      status: 'error', code: 'workflow_load_failed', message: expect.stringContaining('shared.json'),
+    });
+    expect(useWorkflowErrorsStore.getState()).toBe(errors);
+  });
+
   it('queues exactly once and reports success for a trusted enqueue-only hand-off', async () => {
     const postMessage = installQueueBridge();
     const queueWorkflow = vi.fn(async () => true);

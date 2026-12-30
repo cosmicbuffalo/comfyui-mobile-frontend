@@ -84,6 +84,15 @@ for (const subgraph of [false, true]) {
       expect(isWorkflowModified(store().workflow!, store().originalWorkflow)).toBe(false);
     });
 
+    it('restores a missing input link before inserting the controller', () => {
+      const file = workflow([[2, 1]], { subgraph });
+      const graph = file.definitions?.subgraphs?.[0] ?? file;
+      graph.nodes[1].inputs[0].link = null;
+      load(file);
+      expect(sources()).toEqual({ 'images.image2': 1 });
+      expect(sent()).toEqual({ 'images.image2': [subgraph ? '50:1' : '1', 0] });
+    });
+
     it('trims spare members past the first free one', () => {
       load(workflow([[0, 1], [1, null], [2, null], [3, null]], { controller: true, subgraph }));
       // The highest saved member is restored, then everything past the spare goes.

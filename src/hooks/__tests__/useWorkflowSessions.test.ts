@@ -6,6 +6,8 @@ import { useWorkflowUndoStore } from '../useWorkflowUndo';
 import { buildPromptFromWorkflow } from '@/utils/buildPromptFromWorkflow';
 import { expandWorkflowSubgraphs } from '@/utils/expandWorkflowSubgraphs';
 import { registerWebcam } from '@/utils/webcamCapture';
+import { usePinnedWidgetStore } from '../usePinnedWidget';
+import { useWorkflowLineageStore } from '../useWorkflowLineage';
 import { useSeedStore } from '../useSeed';
 import { useWorkflowErrorsStore } from '../useWorkflowErrors';
 import { useQueueStore } from '../useQueue';
@@ -245,6 +247,72 @@ describe('preparing a session to queue', () => {
 });
 
 describe('multi-workflow sessions', () => {
+  const rows = (count: number) => {
+    const node = makeNode(2, { widgets_values: [1, 'a'] });
+    Object.assign(node, { widgets_values_named: { rows: count, 'rows.0.text': 'a' } });
+    return makeWorkflow([node]);
+  };
+  const rowTypes: NodeTypes = {
+    Any: { ...anyNodeTypes.Any, input: { required: {
+      rows: ['COMFY_DYNAMICGROUP_V3', { min: 1, max: 4, template: { required: { text: ['STRING', { default: 'b' }] } } }],
+    } } },
+  };
+
+  it('restores a named count above the edit maximum with defaults for missing rows', () => {
+    const store = useWorkflowStore.getState;
+    store().setNodeTypes(rowTypes);
+    store().loadWorkflow(rows(10), 'rows.json');
+    expect(store().workflow!.nodes[0].widgets_values).toEqual([10, 'a', ...Array(9).fill('b')]);
+  });
+
+  it.each([rows(257), { ...makeWorkflow([]), links: [null] }])('leaves the previous tab intact on a failed load %#', file => {
+    const store = useWorkflowStore.getState;
+    store().setNodeTypes(rowTypes);
+    store().loadWorkflow(makeWorkflow([makeNode(1)]), 'first.json');
+    useWorkflowErrorsStore.getState().setNodeErrors({ '1': [{ type: 'test', message: 'missing', details: '' }] }, true);
+    useWorkflowErrorsStore.getState().setError('run failed');
+    useSeedStore.getState().setSeedModes({ 1: 'increment' });
+    usePinnedWidgetStore.getState().setPinnedWidget({
+      nodeId: 1, widgetIndex: 0, widgetName: 'rows', widgetType: 'INT',
+    }, store().currentWorkflowKey);
+    const previous = store();
+    const errors = useWorkflowErrorsStore.getState();
+    const pins = usePinnedWidgetStore.getState();
+    const seeds = useSeedStore.getState();
+
+    expect(store().loadWorkflow(file as Workflow, 'bad.json', { fresh: true })).toBe(false);
+    expect(store()).toBe(previous);
+    expect(usePinnedWidgetStore.getState()).toBe(pins);
+    expect(useSeedStore.getState()).toBe(seeds);
+    expect(useWorkflowErrorsStore.getState()).toEqual({
+      ...errors, error: expect.stringContaining('bad.json'), errorKind: 'workflow-load',
+    });
+  });
+
+  it('keeps undo history when a replacement fails after publishing the workflow', () => {
+    const store = useWorkflowStore.getState;
+    store().setNodeTypes(queueNodeTypes);
+    store().loadWorkflow(makeWorkflow([makeNode(1, { widgets_values: [5] })]), 'first.json');
+    useWorkflowStore.setState({ workflowLoadedAt: 1 });
+    store().updateNodeWidget(store().workflow!.nodes[0].itemKey!, 0, 7, 'amount');
+    const previous = store();
+    const pins = usePinnedWidgetStore.getState();
+    const seeds = useSeedStore.getState();
+    const histories = useWorkflowUndoStore.getState().histories;
+    expect(histories[previous.activeSessionId!].undo).toHaveLength(1);
+    const resolve = vi.spyOn(useWorkflowLineageStore.getState(), 'resolveLineage')
+      .mockImplementationOnce(() => { throw new Error('failed'); });
+    try {
+      store().loadWorkflow(makeWorkflow([makeNode(2)]), 'bad.json', { replaceActive: true });
+    } finally {
+      resolve.mockRestore();
+    }
+    expect(store()).toBe(previous);
+    expect(usePinnedWidgetStore.getState()).toBe(pins);
+    expect(useSeedStore.getState()).toBe(seeds);
+    expect(useWorkflowUndoStore.getState().histories).toBe(histories);
+  });
+
   it('restores loaded-tab scope and scroll state but resets every fresh load', () => {
     const store = useWorkflowStore.getState();
     store.loadWorkflow(makeWorkflow([makeNode(1)]), 'a.json');
@@ -907,6 +975,25 @@ describe('link jump trail across tabs', () => {
     expect(useLinkJumpStore.getState().lastJump).toBeNull();
     expect(useConnectionOverflowStore.getState().revealedByItemKey).toEqual({});
   }
+
+  it('keeps the jump and revealed rows when a load fails after resolving aliases', async () => {
+    const store = useWorkflowStore.getState;
+    store().setNodeTypes({
+      LoadImage: { ...anyNodeTypes.Any, name: 'LoadImage', input: { required: { image: [['a.png']] } } },
+    });
+    store().loadWorkflow(makeWorkflow([makeNode(1), makeNode(2)]), 'a.json');
+    seedJumpTrail();
+    const jump = useLinkJumpStore.getState();
+    const overflow = useConnectionOverflowStore.getState();
+    const resolve = vi.fn(async () => Response.json({ resolved: { '.mi-deadbeef.png': 'a.png' } }));
+    vi.stubGlobal('fetch', resolve);
+    const file = makeWorkflow([makeNode(3, { type: 'LoadImage', widgets_values: ['.mi-deadbeef.png'] })]);
+    Object.assign(file, { links: [null] });
+    expect(await store().loadWorkflow(file, 'bad.json')).toBe(false);
+    expect(resolve).toHaveBeenCalledOnce();
+    expect(useLinkJumpStore.getState()).toBe(jump);
+    expect(useConnectionOverflowStore.getState()).toBe(overflow);
+  });
 
   it('drops the Back pill and revealed rows on switching tabs', () => {
     const store = useWorkflowStore.getState();

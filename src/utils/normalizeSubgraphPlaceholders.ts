@@ -60,20 +60,21 @@ export function normalizeSubgraphPlaceholders(input: Workflow, nodeTypes: NodeTy
   let subgraphsChanged = false;
   const normalized = new Map<string, WorkflowSubgraphDefinition>();
   for (const definition of orderInnermostFirst(definitions)) {
-    const scope = normalizeScope(definition.nodes ?? [], definition.links ?? [], byId, nodeTypes);
+    const scope = normalizeScope(definition.nodes ?? [], definition.links ?? [], byId, nodeTypes, definition.floatingLinks);
     if (!scope.changed) continue;
     subgraphsChanged = true;
     const next = {
       ...definition,
       nodes: scope.nodes,
       links: scope.links as WorkflowSubgraphLink[],
+      ...(scope.floatingLinks ? { floatingLinks: scope.floatingLinks } : {}),
     };
     normalized.set(definition.id, next);
     byId.set(definition.id, next);
   }
   const subgraphs = definitions.map((definition) => normalized.get(definition.id) ?? definition);
 
-  const root = normalizeScope(workflow.nodes, workflow.links ?? [], byId, nodeTypes);
+  const root = normalizeScope(workflow.nodes, workflow.links ?? [], byId, nodeTypes, workflow.floatingLinks);
 
   if (!root.changed && !subgraphsChanged) return workflow;
 
@@ -81,6 +82,7 @@ export function normalizeSubgraphPlaceholders(input: Workflow, nodeTypes: NodeTy
     ...workflow,
     nodes: root.nodes,
     links: root.links as WorkflowLink[],
+    ...(root.floatingLinks ? { floatingLinks: root.floatingLinks } : {}),
     ...(subgraphsChanged
       ? { definitions: { ...workflow.definitions, subgraphs } }
       : {}),
@@ -180,6 +182,7 @@ function withSlots(link: AnyLink, originSlot: number, targetSlot: number): AnyLi
 interface ScopeResult {
   nodes: WorkflowNode[];
   links: AnyLink[];
+  floatingLinks?: WorkflowSubgraphLink[];
   changed: boolean;
 }
 
@@ -188,6 +191,7 @@ function normalizeScope(
   links: AnyLink[],
   byId: Map<string, WorkflowSubgraphDefinition>,
   nodeTypes: NodeTypes | null,
+  floatingLinks?: WorkflowSubgraphLink[],
 ): ScopeResult {
   const placeholders = nodes.filter((node) => byId.has(node.type));
   if (placeholders.length === 0) return { nodes, links, changed: false };
@@ -324,6 +328,10 @@ function normalizeScope(
       remaps.has(node.id) ? reseatSlotLinkCaches(node, nextLinks) : node,
     ),
     links: nextLinks,
+    floatingLinks: floatingLinks?.map(link => {
+      const slot = remaps.get(link.target_id)?.inputs.get(link.target_slot);
+      return slot === undefined || slot === link.target_slot ? link : { ...link, target_slot: slot };
+    }),
     changed: true,
   };
 }

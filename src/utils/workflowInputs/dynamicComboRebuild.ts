@@ -155,8 +155,7 @@ function advancePastSubInputs(
 
 function savedGroupRowCount(node: WorkflowNode, name: string, index: number, options?: Record<string, unknown>) {
   const count = groupRowCount(getWidgetValue(node, name, index), options);
-  const savedValueCount = Array.isArray(node.widgets_values) ? node.widgets_values.length : Object.keys(node.widgets_values ?? {}).length;
-  if (count > Math.max(groupLimits(options).max, savedValueCount)) {
+  if (count === null) {
     throw new RangeError(`Invalid saved row count for DynamicGroup '${name}'`);
   }
   return count;

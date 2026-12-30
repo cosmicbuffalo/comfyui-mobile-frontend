@@ -36,6 +36,9 @@ export function orderSubgraphInputs(workflow: Workflow, nodeTypes: NodeTypes, pr
     ];
     if (ordered.every((input, slot) => input === inputs[slot])) continue;
     moved = true;
+    const moveOrigin = (link: WorkflowSubgraphLink) => link.origin_id !== -10
+      ? link
+      : { ...link, origin_slot: ordered.indexOf(inputs[link.origin_slot]) };
 
     next = {
       ...next,
@@ -44,9 +47,8 @@ export function orderSubgraphInputs(workflow: Workflow, nodeTypes: NodeTypes, pr
         subgraphs: next.definitions!.subgraphs!.map((entry) => entry.id !== definition.id ? entry : {
           ...entry,
           inputs: ordered,
-          links: (entry.links ?? []).map((link: WorkflowSubgraphLink) => link.origin_id !== -10
-            ? link
-            : { ...link, origin_slot: ordered.indexOf(inputs[link.origin_slot]) }),
+          links: (entry.links ?? []).map(moveOrigin),
+          ...(entry.floatingLinks ? { floatingLinks: entry.floatingLinks.map(moveOrigin) } : {}),
         }),
       },
     };

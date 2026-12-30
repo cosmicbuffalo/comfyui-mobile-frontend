@@ -8,7 +8,7 @@ import { upperTypeName } from './typeName';
 import { DYNAMIC_COMBO_V3, getDynamicComboSubInputs, orderedInputNames } from './comboValues';
 import { getDefaultWidgetValue, isViewportWidgetType } from './defaultInputs';
 import { occupiesWidgetSlot } from './dynamicComboRebuild';
-import { getDynamicGroupSubInputs, groupLimits, groupRowCount, isDynamicGroup } from './dynamicGroups';
+import { getDynamicGroupSubInputs, groupRowCount, isDynamicGroup } from './dynamicGroups';
 import { autogrowInputs, isAutogrow } from './autogrow';
 import { defaultValueControlValues, LOAD3D_BUTTON_VALUES, nodeTypeStripsSeedControl } from './widgetSlots';
 
@@ -146,7 +146,8 @@ export function walkWidgetSlots(typeDef: NodeTypeDefinition, file: WorkflowNode,
     const taken = emit({ name: qualified, type, options, fallback, kind: 'input' });
     if (!taken) return;
     if (isDynamicGroup(type)) {
-      const rows = Math.min(groupRowCount(taken.value, options), Math.max(groupLimits(options).max, Array.isArray(node.widgets_values) ? node.widgets_values.length : 0));
+      const rows = groupRowCount(taken.value, options);
+      if (rows === null) return;
       for (const sub of getDynamicGroupSubInputs(options, qualified, rows)) visit(sub.qualifiedName, sub.name, sub.inputDef, inCombo, true);
       return;
     }

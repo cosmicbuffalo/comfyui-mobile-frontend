@@ -1,3 +1,5 @@
+import { upperTypeName } from './typeName';
+
 /**
  * Stock's lib/litegraph/src/utils/restoredWidgetValue.ts (1.61.21), keyed by
  * schema type: an INT or FLOAT is its number, slider, knob, gradientslider or
@@ -24,7 +26,7 @@ export function coerceRestoredWidgetValue(
   value: unknown,
 ): unknown {
   if (typeof value !== 'string') return value;
-  switch (String(type).toUpperCase()) {
+  switch (upperTypeName(type)) {
     case 'BOOLEAN': return coerceBooleanString(value);
     case 'INT':
     case 'FLOAT': return coerceNumericString(value);

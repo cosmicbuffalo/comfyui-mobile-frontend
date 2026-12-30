@@ -1,3 +1,4 @@
+import { createNodeIdAllocator } from '@/utils/idAllocation';
 import type {
   Workflow,
   WorkflowGroup,
@@ -15,7 +16,6 @@ import {
   getLinkType,
   isSubgraphPlaceholder,
   makeScopeLink,
-  maxNodeIdAcrossScopes,
   resolveCurrentScope,
   resolveNodeByHierarchicalKey,
   resolveScopeForHierarchicalKey,
@@ -184,9 +184,9 @@ export function applyClipboardPaste(
   let nextWorkflow = workflow;
 
   // 1. Allocate node ids (workflow-global space).
-  let nextNodeId = maxNodeIdAcrossScopes(nextWorkflow) + 1;
+  const nodeIds = createNodeIdAllocator(nextWorkflow);
   const nodeIdMap = new Map<number, number>();
-  for (const n of payload.nodes) nodeIdMap.set(n.id, nextNodeId++);
+  for (const n of payload.nodes) nodeIdMap.set(n.id, nodeIds.mint());
 
   // 2. Materialize carried subgraph definitions.
   //    A definition already present in the target (matched by id) is the same
@@ -252,9 +252,8 @@ export function applyClipboardPaste(
   const innerIdMapBySgId = new Map<string, Map<number, number>>();
   for (const def of defsToClone) {
     const newSgId = subgraphIdMap.get(def.id) as string;
-    const cloned = cloneSubgraphDefinition(def, newSgId, nextNodeId, subgraphIdMap);
+    const cloned = cloneSubgraphDefinition(def, newSgId, nodeIds, subgraphIdMap);
     innerIdMapBySgId.set(newSgId, cloned.nodeIdMap);
-    nextNodeId = cloned.nextNodeId;
     const forked = stripMobileDefMeta({
       ...cloned.def,
       name: uniquifySubgraphName(cloned.def.name, allDefs),
@@ -423,7 +422,7 @@ export function applyClipboardPaste(
   });
   nextWorkflow = {
     ...nextWorkflow,
-    last_node_id: Math.max(nextWorkflow.last_node_id ?? 0, nextNodeId - 1),
+    last_node_id: nodeIds.last,
   };
 
   return { workflow: nextWorkflow, newNodeIds: newNodes.map((n) => n.id), newGroupId };

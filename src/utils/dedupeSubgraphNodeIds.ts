@@ -1,10 +1,8 @@
+import { createIdAllocator, MAX_NODE_ID } from './idAllocation';
 import type { Workflow, WorkflowNode, WorkflowSubgraphDefinition } from '@/api/types';
 
 /** An inner widget, as older files list them on the definition. */
 interface ExposedWidget { id: number | string }
-
-/** Ids from here up belong to stock's in-app agent; its own counter stays below them. */
-const AGENT_NODE_IDS = 2 ** 40;
 
 /**
  * Stock gives every node in a file its own id: one inside a subgraph that is
@@ -25,17 +23,10 @@ export function dedupeSubgraphNodeIds(workflow: Workflow): Workflow {
 
   const used = new Set((workflow.nodes ?? []).map((node) => node.id));
   const reserved = new Set([...used, ...definitions.flatMap((definition) => (definition.nodes ?? []).map((node) => node.id))]);
-  let last = 0;
-  const observe = (id: number) => {
-    if (Number.isSafeInteger(id) && id > last && id < AGENT_NODE_IDS) last = id;
-  };
-  observe(workflow.last_node_id ?? 0);
-  observe(workflow.state?.lastNodeId ?? 0);
-  const mint = () => {
-    do last = last + 1 < AGENT_NODE_IDS ? last + 1 : 1; while (reserved.has(last));
-    reserved.add(last);
-    return last;
-  };
+  // Reserve the whole file, but advance in definition order during import.
+  const allocator = createIdAllocator(0, MAX_NODE_ID, reserved);
+  allocator.observe(workflow.last_node_id ?? 0);
+  allocator.observe(workflow.state?.lastNodeId ?? 0);
   const reissued = new Map<string, Map<number, number>>();
   for (const definition of definitions) {
     const ids = new Map<number, number>();
@@ -45,10 +36,10 @@ export function dedupeSubgraphNodeIds(workflow: Workflow): Workflow {
       if (own.has(id)) continue;
       own.add(id);
       if (used.has(id)) {
-        ids.set(id, mint());
+        ids.set(id, allocator.mint());
       } else {
         used.add(id);
-        observe(id);
+        allocator.observe(id);
       }
     }
     if (ids.size) reissued.set(definition.id, ids);
@@ -100,7 +91,7 @@ export function dedupeSubgraphNodeIds(workflow: Workflow): Workflow {
   };
   return {
     ...workflow,
-    last_node_id: last,
+    last_node_id: allocator.last,
     nodes: workflow.nodes.map(inHost),
     definitions: { ...workflow.definitions, subgraphs: workflow.definitions!.subgraphs!.map(inDefinition) },
   };

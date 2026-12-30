@@ -78,6 +78,8 @@ export interface PendingWorkflowOpen {
 }
 
 export interface LoadWorkflowOptions {
+  /** Report in the calling UI instead of the workflow panel. */
+  onLoadError?: (message: string) => void;
   fresh?: boolean;
   source?: WorkflowSource;
   replaceActive?: boolean;
@@ -540,11 +542,12 @@ export interface WorkflowState {
   ) => number | null;
   mobileLayout: MobileLayout;
   commitRepositionLayout: (layout: MobileLayout) => void;
+  /** Returns false on failure. Await the result when path aliases may need resolution. */
   loadWorkflow: (
     workflow: Workflow,
     filename?: string,
     options?: LoadWorkflowOptions,
-  ) => void;
+  ) => void | false | Promise<void | false>;
   unloadWorkflow: () => void;
 
   // Tab management

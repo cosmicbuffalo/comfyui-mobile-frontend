@@ -10,9 +10,13 @@ export function groupLimits(options?: Record<string, unknown>) {
   return { min: Number(options?.min ?? 0), max: Number(options?.max ?? 20) };
 }
 
-export function groupRowCount(value: unknown, options?: Record<string, unknown>): number {
+export function groupRowCount(value: unknown, options?: Record<string, unknown>): number | null {
   const { min } = groupLimits(options);
-  return Math.max(min, typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : min);
+  const count = Math.max(min, typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : min);
+  // Stock's max limits editing. Restoration budgets 256 rows and 4096
+  // resources, one header and three resources per field in each row.
+  const fields = Object.keys(groupFields(options)).length;
+  return count <= 256 && count * (1 + 3 * fields) <= 4096 ? count : null;
 }
 
 export function groupFields(options?: Record<string, unknown>) {

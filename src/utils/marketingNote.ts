@@ -1,3 +1,4 @@
+import { createNodeIdAllocator } from "@/utils/idAllocation";
 import type { Workflow, WorkflowNode } from "@/api/types";
 import { REPO_URL } from "@/constants";
 
@@ -49,8 +50,7 @@ export function injectMarketingNote(workflow: Workflow): Workflow {
   const [anchorX, anchorY] = anchor ? anchor.pos : [0, 0];
   const notePos: [number, number] = [anchorX, anchorY - NOTE_HEIGHT - ABOVE_GAP];
 
-  const maxNodeId = nodes.reduce((max, n) => Math.max(max, n.id), 0);
-  const noteId = Math.max(maxNodeId + 1, (workflow.last_node_id ?? 0) + 1);
+  const noteId = createNodeIdAllocator(workflow).mint();
 
   const note: WorkflowNode = {
     id: noteId,
@@ -72,7 +72,7 @@ export function injectMarketingNote(workflow: Workflow): Workflow {
     nodes: [...nodes, note],
     last_node_id:
       typeof workflow.last_node_id === "number"
-        ? Math.max(workflow.last_node_id, noteId)
+        ? noteId
         : workflow.last_node_id,
   };
 }

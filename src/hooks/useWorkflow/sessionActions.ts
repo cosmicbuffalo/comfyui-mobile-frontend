@@ -1,3 +1,4 @@
+import type { StoreApi } from "zustand";
 import { carryExecuted } from '@/utils/controlMode';
 import { syncWiredNumberValues } from '@/utils/wiredNumbers';
 import { restoreSchemaWidgetInputs } from '@/utils/restoreSchemaWidgetInputs';
@@ -33,6 +34,7 @@ import { normalizeConfiguredTopology } from "@/utils/normalizeConfiguredTopology
 import { dedupeSubgraphNodeIds } from "@/utils/dedupeSubgraphNodeIds";
 import { pruneDanglingSubgraphLinks } from "@/utils/pruneDanglingSubgraphLinks";
 import { orderSubgraphInputs } from "@/utils/orderSubgraphInputs";
+import { snapshotLoadUndo } from "@/utils/undoTransaction";
 import {runRecord} from "@/utils/seedBump";
 import {materializeSubgraphTitles} from "@/utils/materializeSubgraphTitles";
 import {annotateWorkflowWithHierarchicalKeys, canonicalizeWorkflowHierarchicalKeys, collectGroupHierarchicalKeys, findSubgraphHierarchicalKey, hasLayoutGroupKeyMismatch, hasMissingHierarchicalKeys, layoutRecordFromPointerRecord, normalizeManuallyHiddenNodeKeys, normalizeMobileLayoutGroupKeys, normalizePointerBooleanRecord, normalizePointerCollapsedRecord, pointerCollapsedRecordFromLayoutRecord, pointerRecordFromLayoutRecord, reconcilePointerRegistry} from "@/utils/workflowHierarchy";
@@ -449,7 +451,32 @@ const cancelCloseForNewWorkflow: WorkflowState["cancelCloseForNewWorkflow"] =
     set({ closeForNewWorkflowRequest: null });
   };
 
-const loadWorkflow: WorkflowState["loadWorkflow"] = (
+function snapshot<T>(store: StoreApi<T>) {
+  const state = store.getState();
+  return () => { if (store.getState() !== state) store.setState(state, true); };
+}
+
+const loadWorkflow: WorkflowState["loadWorkflow"] = (workflow, filename, options) => {
+  const previous = get();
+  const restore = [
+    snapshotLoadUndo?.(),
+    snapshot(useWorkflowErrorsStore), snapshot(usePinnedWidgetStore), snapshot(useSeedStore),
+    snapshot(useLinkJumpStore), snapshot(useConnectionOverflowStore), snapshot(useNavigationStore),
+    snapshot(useImageViewerStore), snapshot(useWorkflowLineageStore), snapshot(useRecentWorkflowsStore),
+  ];
+  try {
+    return openWorkflow(workflow, filename, options);
+  } catch (error) {
+    set(previous, true);
+    for (const reset of restore) reset?.();
+    const message = `Couldn't load${filename ? ` "${filename}"` : " the workflow"}: ${error instanceof Error ? error.message : error}`;
+    if (options?.onLoadError) options.onLoadError(message);
+    else useWorkflowErrorsStore.getState().setError(message, "workflow-load");
+    return false;
+  }
+};
+
+const openWorkflow: WorkflowState["loadWorkflow"] = (
   workflow,
   filename,
   options,
@@ -461,14 +488,7 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
   // park the active session first and strand the user on a broken
   // blank tab with no explanation.
   const shapeProblem = findWorkflowShapeProblem(workflow);
-  if (shapeProblem) {
-    useWorkflowErrorsStore
-      .getState()
-      .setError(
-        `Couldn't load${filename ? ` "${filename}"` : " the workflow"}: the file is ${shapeProblem}.`,
-      );
-    return;
-  }
+  if (shapeProblem) throw new Error(`the file is ${shapeProblem}.`);
   // A saved workflow that is already open: go to its tab instead.
   if (!options?.replaceActive && options?.source?.type === "user") {
     const openTab = findTabForSavedWorkflow(get(), options.source.filename);
@@ -479,7 +499,6 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
       return;
     }
   }
-  dropLinkJumpTrail();
   // The file's saved values as stock would restore them, before anything
   // below reads or writes a node's positional array.
   workflow = restoreWidgetValues(workflow, get().nodeTypes);
@@ -506,9 +525,9 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
     && aliasNodeTypes
     && hasRecognizedPathAliasShape(workflow, aliasNodeTypes)
   ) {
-    void restoreWorkflowPathAliases(workflow, aliasNodeTypes)
+    return restoreWorkflowPathAliases(workflow, aliasNodeTypes)
       .then((resolvedWorkflow) => {
-        get().loadWorkflow(resolvedWorkflow, filename, {
+        return get().loadWorkflow(resolvedWorkflow, filename, {
           ...options,
           pathAliasesResolved: true,
         });
@@ -518,14 +537,14 @@ const loadWorkflow: WorkflowState["loadWorkflow"] = (
         useWorkflowErrorsStore.getState().setError(
           t("Unable to resolve local workflow path aliases. Loading their opaque values instead."),
         );
-        get().loadWorkflow(workflow, filename, {
+        return get().loadWorkflow(workflow, filename, {
           ...options,
           pathAliasesResolved: true,
         });
       });
-    return;
   }
 
+  dropLinkJumpTrail();
   // A controlled promoted value its placeholder does not hold (templates ship
   // widgets_values: []) is filled with the value it runs, so each instance
   // advances its own seed and a queue-time write is never read as an edit.

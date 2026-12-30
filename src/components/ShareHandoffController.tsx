@@ -190,10 +190,12 @@ export function ShareHandoffController() {
     (async () => {
       try {
         const data = await loadUserWorkflow(workflowPath);
-        loadWorkflowAction(data, workflowPath, {
+        const loaded = await loadWorkflowAction(data, workflowPath, {
           fresh: true,
           source: { type: 'user', filename: workflowPath },
+          onLoadError: (message) => failHandoff(message, 'workflow_load_failed', enqueueOnly),
         });
+        if (loaded === false) return;
         setState((prev) => ({ ...prev, phase: 'staging' }));
       } catch {
         // loadUserWorkflow throws untranslated English; the structured code

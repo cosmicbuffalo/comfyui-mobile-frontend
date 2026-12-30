@@ -53,6 +53,12 @@ describe('marketingNote', () => {
     expect(note!.id).toBeGreaterThan(3);
   });
 
+  it('finds a free id below the agent range with an exhausted counter', () => {
+    const file = wf([node(1, [0, 0])]);
+    file.last_node_id = Number.MAX_SAFE_INTEGER;
+    expect(injectMarketingNote(file).nodes.find(isMarketingNote)!.id).toBe(2);
+  });
+
   it('does not duplicate an already-present note', () => {
     const workflow = injectMarketingNote(wf([node(1, [0, 0])]));
     const again = injectMarketingNote(workflow);

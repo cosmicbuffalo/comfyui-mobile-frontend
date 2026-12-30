@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { NodeTypes } from '@/api/types';
 import { cloneWithImage } from '@/utils/bulkProcess';
 import { edit, instance, modified, node, open, promoting, prompt, store, TYPES, values, workflow } from './helpers/savedValues';
@@ -14,6 +14,17 @@ describe('restoring saved widget values by name', () => {
     const types = { CustomCombo: { name: 'CustomCombo', python_module: 'nodes', input: { required: { choice: ['COMBO', { options: [] }] } }, output: ['STRING'] } };
     open({ ...workflow([node(1, 'CustomCombo', saved)]), ...extra }, types as unknown as NodeTypes);
     expect(values(1)).toEqual(saved);
+  });
+
+  it('restores a legacy combo without joining its options', () => {
+    const options = ['a', 'b'];
+    const join = vi.spyOn(options, 'join');
+    const types: NodeTypes = {
+      Choice: { ...TYPES.Record, name: 'Choice', input: { required: { choice: [options] } }, input_order: { required: ['choice'] } },
+    };
+    open(workflow([node(1, 'Choice', ['b'])]), types);
+    expect(values(1)).toEqual(['b']);
+    expect(join).not.toHaveBeenCalled();
   });
 
   it('takes the named value over the positional one, and sends it', () => {

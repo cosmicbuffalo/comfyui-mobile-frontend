@@ -1,4 +1,4 @@
-import { createLinkIdAllocator } from '@/utils/idAllocation';
+import { createLinkIdAllocator, createNodeIdAllocator } from '@/utils/idAllocation';
 import type {
   Workflow,
   WorkflowGroup,
@@ -17,7 +17,6 @@ import {
   getLinkTargetSlot,
   getLinkType,
   makeScopeLink,
-  maxNodeIdAcrossScopes,
 } from '@/utils/canonicalWorkflowOps';
 import { newBoundarySlotId, uniqueBoundaryName } from '@/utils/subgraphBoundaryNames';
 import { normalizeSubgraphPlaceholders } from '@/utils/normalizeSubgraphPlaceholders';
@@ -92,9 +91,9 @@ export function moveNodesIntoSubgraph(
 
   // Fresh ids inside the definition: the moved nodes' ids are unique in the
   // parent scope, which says nothing about the definition they are joining.
-  let nextInnerNodeId = maxNodeIdAcrossScopes(workflow) + 1;
+  const innerNodeIds = createNodeIdAllocator(workflow);
   const innerIdByOuter = new Map<number, number>();
-  for (const node of moving) innerIdByOuter.set(node.id, nextInnerNodeId++);
+  for (const node of moving) innerIdByOuter.set(node.id, innerNodeIds.mint());
 
   const innerLinks: WorkflowSubgraphLink[] = (target.links ?? []).map((link) => ({ ...link }));
   const linkIds = createLinkIdAllocator(workflow);

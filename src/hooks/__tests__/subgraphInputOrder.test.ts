@@ -125,6 +125,30 @@ describe('widgetless-first subgraph inputs', () => {
     expect(state()).toEqual([expected(50, 0), expected(60, 1)]);
   });
 
+  it('keeps floating links on the same boundary input and each instance', () => {
+    const file = workflow();
+    const inner = { id: 120, origin_id: -10, origin_slot: 1, target_id: -1, target_slot: -1, type: 'MODEL', parentId: 7 };
+    file.definitions!.subgraphs![0].floatingLinks = [inner];
+    file.floatingLinks = HOSTS.map(id => ({
+      id: id + 100, origin_id: -1, origin_slot: -1, target_id: id, target_slot: 0, type: 'FLOAT',
+    }));
+    load(file);
+    const saved = getWorkflowForPersistence(store().workflow)!;
+    expect(saved.definitions!.subgraphs![0].floatingLinks).toEqual([{ ...inner, origin_slot: 0 }]);
+    expect(saved.floatingLinks).toEqual(file.floatingLinks.map(link => ({ ...link, target_slot: 2 })));
+  });
+
+  it('moves floating links with a manually reordered input', () => {
+    const file = workflow();
+    file.definitions!.subgraphs![0].floatingLinks = [{ id: 120, origin_id: -10, origin_slot: 0, target_id: -1, target_slot: -1, type: 'FLOAT' }];
+    file.floatingLinks = [{ id: 121, origin_id: -1, origin_slot: -1, target_id: 50, target_slot: 0, type: 'FLOAT' }];
+    load(file);
+    enter();
+    store().moveBoundarySlot('input', 2, 3);
+    expect(definition().floatingLinks![0].origin_slot).toBe(3);
+    expect(store().workflow!.floatingLinks![0].target_slot).toBe(3);
+  });
+
   it('orders a tab loaded before its definitions arrived', () => {
     useWorkflowStore.setState({ nodeTypes: null });
     load(workflow());
