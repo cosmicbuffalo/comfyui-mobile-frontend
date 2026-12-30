@@ -111,6 +111,29 @@ def test_frontend_only_types_come_from_the_scripts_that_register_them(tmp_path):
     }
 
 
+def test_only_names_a_script_really_registers_are_found():
+    text = (
+        '// LiteGraph.registerNodeType("Old Constant", Constant)\n'
+        ' * LiteGraph.registerNodeType("Documented", X)\n'
+        'Base.type = "__NEED_CLASS_TYPE__";\n'
+        'Base.setUp = function () { LiteGraph.registerNodeType(this.type, this); };\n'
+        'Collector.title = "Collector";\nOther.title = "A title";\n'
+        'LiteGraph.registerNodeType(Collector.title, Collector);\n'
+    )
+    assert packs.registered_types_in(text) == ["Collector"]
+
+
+def test_rgthree_names_come_from_its_table():
+    text = 'const T = { FAST: addRgthree("Fast Groups Bypasser"), SEED: addRgthree("Seed") };'
+    assert packs.registered_types_in(text) == ["Fast Groups Bypasser (rgthree)"]
+
+
+def test_listing_leaves_out_types_the_server_defines(server_nodes, monkeypatch):
+    monkeypatch.setattr(packs, "_frontend", {"FrontendNode": "RoutePack", "RouteNode": "RoutePack"})
+    response = asyncio.run(packs.api_frontend_node_types(None))
+    assert json.loads(response.body) == {"types": {"FrontendNode": "RoutePack"}}
+
+
 def test_route_answers_a_frontend_only_type(server_nodes, monkeypatch):
     monkeypatch.setattr(packs, "_frontend", {"Sticky Note (notes)": "RoutePack"})
     _, body = _call({"types": ["Sticky Note (notes)", "RouteNode"]})

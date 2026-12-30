@@ -1,9 +1,10 @@
-import type { NodeInputEntry, NodeTypes, Workflow, WorkflowNode, WorkflowSubgraphDefinition } from '@/api/types';
+import type { NodeInputEntry, NodeTypes, Workflow, WorkflowInput, WorkflowNode, WorkflowSubgraphDefinition } from '@/api/types';
 import { getLinkId, getLinkTargetId, getLinkTargetSlot } from './canonicalWorkflowOps';
 import { getPlaceholderWidgetIndexForInput, getWidgetDefinitions } from './widgetDefinitions';
 import { getActiveNodeInputDefinitions } from './workflowInputs/dynamicComboRebuild';
 import { roundStockFloat, snapStockInt, stockNumberWidgetOptions } from './workflowInputs/numberWidgetOptions';
-import { getNodeWidgetIndexMap, getWidgetValue } from './workflowInputs/widgetSlots';
+import { getComboOptions, isMultiSelectCombo } from './workflowInputs/comboValues';
+import { defaultValueControlValues, getNodeWidgetIndexMap, getWidgetValue } from './workflowInputs/widgetSlots';
 
 const PRIMITIVE = 'PrimitiveNode';
 const OUTPUT_WIDGET = 'value';
@@ -11,7 +12,7 @@ const OUTPUT_WIDGET = 'value';
 const isNumber = (type: unknown) => type === 'INT' || type === 'FLOAT';
 type Graph = Workflow | WorkflowSubgraphDefinition;
 type Range = { min: number; max: number };
-type Target = { spec: NodeInputEntry; value: unknown; linkId: number; widget?: false };
+type Target = { spec: NodeInputEntry; value: unknown; linkId: number; name?: string; widget?: false };
 
 function widgetTargets(workflow: Workflow, node: WorkflowNode, types: NodeTypes, graph?: Graph) {
   const subgraphs = workflow.definitions?.subgraphs ?? [];
@@ -38,16 +39,16 @@ function widgetTargets(workflow: Workflow, node: WorkflowNode, types: NodeTypes,
       const def = types[target.type];
       const field = def && name && getActiveNodeInputDefinitions(def, target, getNodeWidgetIndexMap(workflow, target))
         .find(d => d.qualifiedName === name);
-      if (field) return { spec: field.inputDef, value: field.value ?? field.inputDef[1]?.default, linkId: id };
+      if (field) return { spec: field.inputDef, value: field.value ?? field.inputDef[1]?.default, linkId: id, name };
       // Stock SubgraphNode promotes the first linked widget and inherits its GET_CONFIG.
       if (subgraph && name) {
         const index = getPlaceholderWidgetIndexForInput(target, slot, workflow, types);
         for (const innerId of innerLinks) {
           const inner = follow(subgraph, innerId, depth + 1);
-          if (inner) return { ...inner, value: getWidgetValue(target, name, index ?? undefined) ?? inner.value, linkId: id };
+          if (inner) return { ...inner, value: getWidgetValue(target, name, index ?? undefined) ?? inner.value, linkId: id, name };
         }
       }
-      if (!depth && !name && input && isNumber(input.type)) return { spec: [input.type, {}], value: 0, linkId: id, widget: false };
+      if (!depth && !name && input && primitiveCanFeed(input)) return { spec: [input.type, {}], value: undefined, linkId: id, name: input.name, widget: false };
       return;
     }
     if (target.type === 'Reroute') {
@@ -125,39 +126,61 @@ export function primitiveWidgetSpec(workflow: Workflow, node: WorkflowNode, type
   return targets.length < 2 ? targets[0]?.spec : primitiveWidgetConfigs(targets).at(-1);
 }
 
-function configurePrimitive(node: WorkflowNode, target: Target): WorkflowNode {
-  const [type, input] = target.spec;
-  if (type !== 'INT' && type !== 'FLOAT') return node;
-  const control = input?.control_after_generate;
-  const mode = type === 'INT' && control ? (typeof control === 'string' ? control : 'randomize') : 'fixed';
-  const outputs = [...node.outputs];
-  outputs[0] = { ...outputs[0], type, name: type };
-  return { ...node, outputs, widgets_values: [target.value ?? input?.default ?? 0, mode] };
+// widgetInputs.canDriveFromPrimitive: these stay with the node that shows them.
+// A dynamic combo's choice also decides which inputs its node has.
+const HOST_BOUND_WIDGET_TYPES = new Set(['AUDIOUPLOAD', 'IMAGEUPLOAD', 'WEBCAM', 'COMFY_DYNAMICCOMBO_V3']);
+/** The defaults ComfyWidgets gives a value whose input has no widget to copy from. */
+const SOCKET_DEFAULTS: Record<string, unknown> = { INT: 0, FLOAT: 0, STRING: '', BOOLEAN: false };
+
+/** PrimitiveNode.onConnectOutput: it feeds widgets, and plain sockets of a widget's type. */
+export function primitiveCanFeed(input: Pick<WorkflowInput, 'type' | 'widget'> | undefined): boolean {
+  if (!input) return false;
+  const type = String(input.type);
+  return input.widget ? !HOST_BOUND_WIDGET_TYPES.has(type) : Object.hasOwn(SOCKET_DEFAULTS, type);
 }
 
-export function updateWiredNumberConnection(before: WorkflowNode, after: WorkflowNode, workflow: Workflow, types: NodeTypes | null): WorkflowNode | null {
+/** _onFirstConnection: the output and widgets take the type, name and value of what it feeds. */
+function configurePrimitive(node: WorkflowNode, target: Target): WorkflowNode {
+  const [typeOrOptions, input] = target.spec;
+  const type = Array.isArray(typeOrOptions) ? 'COMBO' : String(typeOrOptions);
+  const control = input?.control_after_generate;
+  let controls: unknown[] = [];
+  if (isNumber(type)) controls = [type === 'INT' && control ? (typeof control === 'string' ? control : 'randomize') : 'fixed'];
+  else if (type === 'COMBO' && !isMultiSelectCombo(input)) controls = control ? defaultValueControlValues(type, input) : ['fixed', ''];
+  const value = target.value ?? input?.default ?? (type === 'COMBO' ? getComboOptions(typeOrOptions, input)[0] : SOCKET_DEFAULTS[type] ?? null);
+  const outputs = [...node.outputs];
+  outputs[0] = { ...outputs[0], type, name: type, ...(target.name && { widget: { name: target.name } }) };
+  return { ...node, outputs, widgets_values: [value, ...controls] };
+}
+
+/** The Primitive after gaining a link, or null when stock refuses the link. */
+export function updatePrimitiveConnection(before: WorkflowNode, after: WorkflowNode, workflow: Workflow, types: NodeTypes | null): WorkflowNode | null {
   const links = after.outputs[0]?.links;
   if (before.type !== PRIMITIVE || !types || !links?.length) return after;
   const targets = widgetTargets(workflow, after, types);
   const target = targets.find(t => t.linkId === links.at(-1));
   const output = before.outputs[0];
-  if (output?.links?.length && isNumber(output.type) && (!target || target.widget === false)) return null;
-  if (!target || !isNumber(target.spec[0])) return after;
-  if (output?.links?.length && links.length > 1) {
+  const typed = output?.links?.length && output.type !== '*';
+  if (typed && (!target || target.widget === false)) return null;
+  if (!target) return after;
+  if (!typed) return configurePrimitive(after, target);
+  if (links.length > 1 && isNumber(target.spec[0])) {
     const current = primitiveWidgetConfigs(targets.filter(t => t !== target)).at(-1);
-    const merged = current && target.widget !== false && mergeNumericInputSpec(current, target.spec);
+    const merged = current && mergeNumericInputSpec(current, target.spec);
     if (!merged || !Array.isArray(after.widgets_values)) return after;
     const [value, ...controls] = after.widgets_values;
     return { ...after, widgets_values: [clampPrimitiveValue(value, merged), ...controls] };
   }
-  return output?.links?.length && output.type === target.spec[0] ? after : configurePrimitive(after, target);
+  return after;
 }
 
-export function resetDisconnectedPrimitiveNumber(node: WorkflowNode): WorkflowNode {
+/** onLastDisconnect: it is untyped again, ready to take another. */
+export function resetDisconnectedPrimitive(node: WorkflowNode): WorkflowNode {
   const output = node.outputs[0];
-  return node.type === PRIMITIVE && isNumber(output?.type) && !output.links?.length
-    ? { ...node, outputs: [{ ...output, type: '*', name: 'connect to widget input' }, ...node.outputs.slice(1)], widgets_values: [] }
-    : node;
+  if (node.type !== PRIMITIVE || !output || output.type === '*' || output.links?.length) return node;
+  const untyped = { ...output, type: '*', name: 'connect to widget input' };
+  delete untyped.widget;
+  return { ...node, outputs: [untyped, ...node.outputs.slice(1)], widgets_values: [] };
 }
 
 function clampPrimitiveValue(value: unknown, [type, config]: NodeInputEntry): unknown {

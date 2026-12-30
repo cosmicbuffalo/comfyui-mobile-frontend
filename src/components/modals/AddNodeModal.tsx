@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { CORE_FRONTEND_TYPES, listFrontendNodeTypes, newFrontendNode, type FrontendNodeType, type NewNodeState } from '@/domHost/frontendNodes';
 import { useWorkflowStore } from '@/hooks/useWorkflow';
 import { useConnectionSectionFoldsStore } from '@/hooks/useConnectionSectionFolds';
 import { prettyPackName } from '@/utils/search';
@@ -23,6 +24,18 @@ export function AddNodeModal({ isOpen, onClose, addInGroupId = null, addInSubgra
   const scrollToNode = useWorkflowStore((s) => s.scrollToNode);
   const expandConnectionsSection = useConnectionSectionFoldsStore((s) => s.expand);
   const [searchQuery, setSearchQuery] = useState('');
+  const [frontendTypes, setFrontendTypes] = useState<readonly FrontendNodeType[]>(CORE_FRONTEND_TYPES);
+  const [loadingType, setLoadingType] = useState<string | null>(null);
+  const [failedType, setFailedType] = useState<string | null>(null);
+  // Counts up when the menu closes, so a pack still loading then adds nothing.
+  const closes = useRef(0);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let live = true;
+    void listFrontendNodeTypes().then((types) => { if (live) setFrontendTypes(types); });
+    return () => { live = false; };
+  }, [isOpen]);
 
   const allTypes = useMemo(() => {
     if (!nodeTypes) return [];
@@ -32,9 +45,18 @@ export function AddNodeModal({ isOpen, onClose, addInGroupId = null, addInSubgra
       displayName: resolveNodeTypeDisplayName(def, name),
       pack: prettyPackName(String(def.python_module ?? def.category?.split('/')[0] ?? 'Core')),
       category: String(def.category ?? 'Other'),
-      description: String(def.description ?? '')
-    }));
-  }, [nodeTypes]);
+      description: String(def.description ?? ''),
+      frontend: undefined as FrontendNodeType | undefined
+    })).concat(frontendTypes.filter(({ type }) => !nodeTypes[type]).map((frontend, index) => ({
+      index: Object.keys(nodeTypes).length + index,
+      name: frontend.type,
+      displayName: frontend.displayName,
+      pack: frontend.pack ? prettyPackName(frontend.pack) : 'Core',
+      category: frontend.category,
+      description: '',
+      frontend
+    })));
+  }, [nodeTypes, frontendTypes]);
 
   const filteredTypes = useMemo(() => {
     return searchAndSortNodeTypes(
@@ -50,11 +72,34 @@ export function AddNodeModal({ isOpen, onClose, addInGroupId = null, addInSubgra
     );
   }, [allTypes, searchQuery]);
 
-  const handleSelectType = (typeName: string) => {
+  // A pack's own node: its scripts have to run before its class can build one.
+  const handleSelectFrontendType = async (frontend: FrontendNodeType) => {
+    if (loadingType) return;
+    const { activeSessionId } = useWorkflowStore.getState();
+    const opened = closes.current;
+    setFailedType(null);
+    setLoadingType(frontend.type);
+    let state: NewNodeState | null = null;
+    try {
+      state = await newFrontendNode(frontend);
+    } catch (error) {
+      console.error(`Could not build ${frontend.type}`, error);
+    }
+    if (closes.current !== opened) return;
+    setLoadingType(null);
+    if (useWorkflowStore.getState().activeSessionId !== activeSessionId) return;
+    if (state) handleSelectType(frontend.type, state);
+    else setFailedType(frontend.type);
+  };
+
+  const handleSelectType = (typeName: string, newNodeState?: NewNodeState) => {
+    // A pack still loading for an earlier tap must not add its node too.
+    closes.current += 1;
+    setLoadingType(null);
     const options =
-      addInGroupId == null && addInSubgraphId == null
+      addInGroupId == null && addInSubgraphId == null && !newNodeState
         ? undefined
-        : { ...(addInGroupId == null ? {} : { inGroupId: addInGroupId }), ...(addInSubgraphId == null ? {} : { inSubgraphId: addInSubgraphId }) };
+        : { ...(newNodeState && { newNodeState }), ...(addInGroupId == null ? {} : { inGroupId: addInGroupId }), ...(addInSubgraphId == null ? {} : { inSubgraphId: addInSubgraphId }) };
     const newId = addNode(typeName, options);
     onClose();
     // Clear the search so the menu opens fresh next time.
@@ -76,13 +121,18 @@ export function AddNodeModal({ isOpen, onClose, addInGroupId = null, addInSubgra
   return (
     <SearchActionModal
       isOpen={isOpen}
-      onClose={onClose}
+      onClose={() => { closes.current += 1; setLoadingType(null); setFailedType(null); onClose(); }}
       title={t('Add node')}
       searchQuery={searchQuery}
       onSearchQueryChange={setSearchQuery}
       searchPlaceholder={t('Search node types...')}
     >
       <div className="flex-1 overflow-auto bg-slate-950/88">
+        {failedType && (
+          <p role="alert" className="add-node-error px-4 pt-3 text-sm text-red-300">
+            {t("{name} could not be added: its pack's scripts did not load.", { name: failedType })}
+          </p>
+        )}
         {filteredTypes.length === 0 && (
           <SearchEmptyState query={searchQuery} message={t('No matching node types found')} />
         )}
@@ -91,8 +141,8 @@ export function AddNodeModal({ isOpen, onClose, addInGroupId = null, addInSubgra
             <NodeTypeSearchResult
               key={item.name}
               title={item.displayName}
-              subtitle={item.pack || t('Core')}
-              onSelect={() => handleSelectType(item.name)}
+              subtitle={loadingType === item.name ? t('Loading…') : item.pack || t('Core')}
+              onSelect={() => { if (item.frontend) void handleSelectFrontendType(item.frontend); else handleSelectType(item.name); }}
             />
           ))}
         </div>

@@ -19,6 +19,8 @@ export interface WorkflowOutput {
   slot_index?: number;
   label?: string;
   localized_name?: string;
+  /** On a PrimitiveNode, the widget its value was taken from. */
+  widget?: { name: string };
 }
 
 export interface WorkflowNode {

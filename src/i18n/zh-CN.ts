@@ -1614,4 +1614,6 @@ export const zhCN: Record<string, string> = {
   'Install these nodes to run this workflow, or replace them with installed alternatives. Missing nodes are highlighted in red.':
     '安装这些节点即可运行此工作流，或用已安装的替代节点替换。缺失的节点会以红色高亮显示。',
   'Install missing nodes': '安装缺失的节点',
+  "{name} could not be added: its pack's scripts did not load.": '无法添加 {name}：其节点包的脚本未能加载。',
+  'Filter choices': '筛选选项',
 };

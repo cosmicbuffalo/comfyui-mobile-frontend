@@ -1,7 +1,8 @@
-import type { Workflow, WorkflowNode, NodeTypes, NodeTypeDefinition } from '@/api/types';
+import type { Workflow, WorkflowInput, WorkflowNode, NodeTypes, NodeTypeDefinition } from '@/api/types';
 import { buildDefaultConnectionInputs } from '@/utils/workflowInputs';
 import { isNodeTypeShownInSearch } from '@/utils/nodeTypeSearch';
 import { matchTypeOutputSearchTypes } from '@/utils/matchType';
+import { primitiveCanFeed } from '@/utils/wiredNumbers';
 
 function normalizeTypeTokens(value: unknown): string[] {
   if (value == null) return [];
@@ -162,6 +163,7 @@ export function findCompatibleSourceNodes(
     // Prevent cycle: target ... -> candidate, then candidate -> target.
     if (nodesReachableFromTarget.has(node.id)) continue;
 
+    if (node.type === 'PrimitiveNode' && !primitiveCanFeed(input)) continue;
     for (let i = 0; i < node.outputs.length; i++) {
       const output = node.outputs[i];
       if (areTypesCompatible(output.type, input.type)) {
@@ -202,13 +204,14 @@ export function findCompatibleNodeTypesForInput(
 
 function getConnectableInputSlots(
   def: NodeTypeDefinition
-): Array<{ inputIndex: number; inputName: string; inputType: string }> {
+): Array<{ inputIndex: number; inputName: string; inputType: string; widget?: WorkflowInput['widget'] }> {
   // Use the same active-default schema walk as addNode so DynamicCombo child
   // sockets occupy exactly the indices that the newly-created node receives.
   return buildDefaultConnectionInputs(def).map((input, inputIndex) => ({
     inputIndex,
     inputName: input.name,
     inputType: input.type,
+    widget: input.widget,
   })).filter((input) => !isGroupControllerType(input.inputType));
 }
 
@@ -217,7 +220,8 @@ function getConnectableInputSlots(
  */
 export function findCompatibleNodeTypesForOutput(
   nodeTypes: NodeTypes,
-  outputType: string
+  outputType: string,
+  sourceType?: string,
 ): Array<{ typeName: string; def: NodeTypeDefinition; inputIndex: number; inputName: string; inputType: string }> {
   const results: Array<{ typeName: string; def: NodeTypeDefinition; inputIndex: number; inputName: string; inputType: string }> = [];
 
@@ -225,6 +229,7 @@ export function findCompatibleNodeTypesForOutput(
     if (!isNodeTypeShownInSearch(def)) continue;
     const connectableInputs = getConnectableInputSlots(def);
     for (const input of connectableInputs) {
+      if (sourceType === 'PrimitiveNode' && !primitiveCanFeed({ type: input.inputType, widget: input.widget })) continue;
       if (areTypesCompatible(outputType, input.inputType)) {
         results.push({
           typeName,
@@ -283,6 +288,7 @@ export function findCompatibleTargetNodesForOutput(
     for (let i = 0; i < (node.inputs?.length ?? 0); i += 1) {
       const input = node.inputs[i];
       materializedNames.add(input.name);
+      if (sourceNode.type === 'PrimitiveNode' && !primitiveCanFeed(input)) continue;
       if (!isGroupControllerType(input.type) && areTypesCompatible(output.type, input.type)) {
         results.push({ node, inputIndex: i });
       }
@@ -297,9 +303,11 @@ export function findCompatibleTargetNodesForOutput(
       for (const [name, def] of Object.entries(inputDefs)) {
         if (materializedNames.has(name) || !Array.isArray(def)) continue;
         const [typeOrOptions] = def;
-        if (Array.isArray(typeOrOptions)) continue; // combo
-        const type = String(typeOrOptions);
-        if (!SCALAR_WIDGET_TYPES.has(type.toUpperCase())) continue;
+        // Nodes added here have no socket for a menu; a Primitive can still feed one.
+        const isCombo = Array.isArray(typeOrOptions) || typeOrOptions === 'COMBO';
+        if (isCombo && sourceNode.type !== 'PrimitiveNode') continue;
+        const type = isCombo ? 'COMBO' : String(typeOrOptions);
+        if (!isCombo && !SCALAR_WIDGET_TYPES.has(type.toUpperCase())) continue;
         if (!areTypesCompatible(output.type, type)) continue;
         results.push({ node, inputIndex: -1, widgetInputName: name, widgetInputType: type });
       }

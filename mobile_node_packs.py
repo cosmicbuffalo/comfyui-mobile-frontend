@@ -117,6 +117,16 @@ _REGISTER = re.compile(r"registerNodeType\(\s*(?:([\"'`])((?:(?!\1).){1,200})\1|
 _MAX_SCRIPT_BYTES = 4 * 1024 * 1024
 
 
+_COMMENT_LINE = re.compile(r"^[ \t]*(?://|\*).*$", re.M)
+# rgthree's nodes take their names from a table its scripts compute, and one
+# base class registers them all. These are the ones with no Python class.
+_RGTHREE_NAMES = (
+    "Bookmark", "Fast Actions Button", "Fast Bypasser", "Fast Groups Bypasser",
+    "Fast Groups Muter", "Fast Muter", "Label", "Mute / Bypass Relay",
+    "Mute / Bypass Repeater", "Node Collector", "Random Unmuter", "Reroute",
+)
+
+
 def _string_assigned(text, name):
     """The string literal a script declares ``name`` as, if it does."""
     match = re.search(r"(?:const|let|var)\s+" + re.escape(name) + r"\s*=\s*([\"'`])((?:(?!\1).){1,200})\1", text)
@@ -125,7 +135,8 @@ def _string_assigned(text, name):
 
 def registered_types_in(text):
     """Node types a script registers: literals, and names it assigns a literal to."""
-    found = []
+    text = _COMMENT_LINE.sub("", text)
+    found = [f"{name} (rgthree)" for name in _RGTHREE_NAMES if f'addRgthree("{name}")' in text]
     for match in _REGISTER.finditer(text):
         if match.group(2):
             found.append(match.group(2))
@@ -134,15 +145,18 @@ def registered_types_in(text):
         if "." in name:
             # Cls.type / this.type (a base class registering its subclasses):
             # every class's static field of that name, or `Cls.type = "..."`.
-            field = re.escape(name.split(".")[1])
+            owner, field = (re.escape(part) for part in name.split("."))
             literal = r"\s*=\s*([\"'`])((?:(?!\1).){1,200})\1"
             found += [m.group(2) for m in re.finditer(r"static\s+" + field + literal, text)]
-            found += [m.group(2) for m in re.finditer(r"\b[A-Z][\w$]*\." + field + literal, text)]
+            # A named class registers under its own field, `this` under any.
+            owner = r"[A-Z][\w$]*" if owner == "this" else owner
+            found += [m.group(2) for m in re.finditer(r"\b" + owner + r"\." + field + literal, text)]
         else:
             value = _string_assigned(text, name)
             if value:
                 found.append(value)
-    return found
+    # `__NAME__` is a base class's placeholder.
+    return [name for name in found if not (name.startswith("__") and name.endswith("__"))]
 
 
 def frontend_node_types(extension_web_dirs):
@@ -162,7 +176,7 @@ def frontend_node_types(extension_web_dirs):
                         text = handle.read()
                 except OSError:
                     continue
-                if "registerNodeType" not in text:
+                if "registerNodeType" not in text and "addRgthree(" not in text:
                     continue
                 for node_type in registered_types_in(text):
                     out.setdefault(node_type, key)
@@ -233,5 +247,14 @@ async def api_node_packs(request):
     return web.json_response({"packs": {t: _cache[t] for t in types}})
 
 
+async def api_frontend_node_types(_request):
+    """{node type: web key} of every node packs define in their scripts alone,
+    which ``object_info`` does not list."""
+    mappings, _, web_dirs = _server_tables()
+    frontend = await _frontend_types(web_dirs)
+    return web.json_response({"types": {t: pack for t, pack in frontend.items() if t not in mappings}})
+
+
 def register_routes(mobile_app):
+    mobile_app.router.add_get('/api/node-packs', api_frontend_node_types)
     mobile_app.router.add_post('/api/node-packs', api_node_packs)

@@ -1613,4 +1613,6 @@ export const ja: Record<string, string> = {
   'Install these nodes to run this workflow, or replace them with installed alternatives. Missing nodes are highlighted in red.':
     'このワークフローを実行するにはノードをインストールするか、インストール済みの代替ノードに置き換えてください。不明なノードは赤で強調表示されます。',
   'Install missing nodes': '不明なノードをインストール',
+  "{name} could not be added: its pack's scripts did not load.": 'パックのスクリプトを読み込めなかったため、{name} を追加できませんでした。',
+  'Filter choices': '選択肢を絞り込む',
 };

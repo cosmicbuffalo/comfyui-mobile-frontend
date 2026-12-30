@@ -195,13 +195,14 @@ function collectWidgetDefinitions(
     // Handle PrimitiveNode specially - it's a frontend-only node type
     if (node.type === 'PrimitiveNode') {
       const outputType = node.outputs?.[0]?.type;
-      if (!outputType) return [];
+      // Until it feeds something it has no value to show.
+      if (!outputType || outputType === '*') return [];
 
       const normalizedType = String(outputType).toUpperCase();
       const value = Array.isArray(node.widgets_values) ? node.widgets_values[0] : undefined;
-      const spec = workflow && nodeTypes && (normalizedType === 'INT' || normalizedType === 'FLOAT')
-        ? primitiveWidgetSpec(workflow, node, nodeTypes)
-        : undefined;
+      const spec = workflow && nodeTypes ? primitiveWidgetSpec(workflow, node, nodeTypes) : undefined;
+      const isNumber = normalizedType === 'INT' || normalizedType === 'FLOAT';
+      const specType = spec && (isComboType(spec[0]) ? 'COMBO' : spec[0]);
 
       // Determine widget name from the output name or connected target
       const outputName = node.outputs?.[0]?.name || 'value';
@@ -209,7 +210,9 @@ function collectWidgetDefinitions(
       return [{
         name: outputName,
         type: normalizedType,
-        options: spec?.[0] === normalizedType ? stockNumberWidgetOptions(normalizedType, spec[1]) : undefined,
+        options: !spec || specType !== normalizedType ? undefined
+          : isNumber ? stockNumberWidgetOptions(normalizedType, spec[1])
+            : normalizedType === 'COMBO' ? getComboEntryOptions(spec) : spec[1],
         value,
         widgetIndex: 0,
         isCombo: false,

@@ -1400,6 +1400,28 @@ describe('extension host', () => {
     useDomHostStore.setState({ virtualTypes: {} });
   });
 
+  it('builds a new node of a type a pack registers, for the app to add', async () => {
+    const { LiteGraph } = await import('../runtime/app');
+    const { LGraphNode } = await import('../runtime/litegraph');
+    class Switcher extends LGraphNode {
+      constructor(title?: string) {
+        super(title);
+        (this as any).isVirtualNode = true;
+        this.properties.sort = 'position';
+        this.addOutput('OPT_CONNECTION', '*');
+      }
+    }
+    LiteGraph.registerNodeType('Switcher (test)', Switcher as any);
+    useWorkflowStore.setState({ workflow: workflowWith([panelNode()]), nodeTypes, activeSessionId: null });
+    const state = await domHost.newNodeState('Switcher (test)', 'PanelPack');
+    expect(state).toMatchObject({ inputs: [], outputs: [{ name: 'OPT_CONNECTION', type: '*' }], properties: { sort: 'position' } });
+    // Stock saves no values for a node without widgets.
+    expect(state).not.toHaveProperty('widgets_values');
+    expect(useDomHostStore.getState().virtualTypes['Switcher (test)']).toBe(true);
+    expect(await domHost.newNodeState('Not registered', 'PanelPack')).toBeNull();
+    useDomHostStore.setState({ virtualTypes: {} });
+  });
+
   describe('waiting for the host to read the saved order', () => {
     const swap = (): WorkflowNode => ({ ...panelNode(), id: 8, itemKey: 'root/node:8', type: 'SwapNode', widgets_values: ['js', 'print(1)'] } as WorkflowNode);
     const pending = () => { const { workflow, nodeTypes: types } = useWorkflowStore.getState(); return widgetOrderPending(workflow!, types!, workflow!.nodes.find((n) => n.id === 8)!); };

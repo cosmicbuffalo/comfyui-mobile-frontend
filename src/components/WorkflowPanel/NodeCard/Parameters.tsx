@@ -1475,7 +1475,7 @@ export function NodeCardParameters({
     // list. This is mostly defensive for unusual serialized primitives.
     if (node.type === 'PrimitiveNode' && widgetValues.length >= 2) {
       const outputType = String(node.outputs?.[0]?.type).toUpperCase();
-      return outputType === 'INT' || outputType === 'FLOAT';
+      return outputType === 'INT' || outputType === 'FLOAT' || outputType === 'COMBO';
     }
     return false;
   })();
@@ -1550,10 +1550,11 @@ export function NodeCardParameters({
           {node.type === 'PrimitiveNode' && (() => {
             const outputType = node.outputs?.[0]?.type;
             const normalizedType = String(outputType).toUpperCase();
-            if (normalizedType !== 'INT' && normalizedType !== 'FLOAT') return null;
+            const isCombo = normalizedType === 'COMBO';
+            if (normalizedType !== 'INT' && normalizedType !== 'FLOAT' && !isCombo) return null;
             if (widgetValues.length < 2) return null;
             const controlValue = widgetValues[1];
-            const controlChoices = ['fixed', 'increment', 'decrement', 'randomize'];
+            const controlChoices = ['fixed', 'increment', 'decrement', 'randomize', ...(isCombo ? ['increment-wrap'] : [])];
             return (
               <div className="primitive-control-mode-widget mb-3">
                 <WidgetControl
@@ -1574,6 +1575,15 @@ export function NodeCardParameters({
                     options: controlChoices,
                   }))}
                 />
+                {isCombo && widgetValues.length > 2 && (
+                  <WidgetControl
+                    name={t('Filter choices')}
+                    type="STRING"
+                    value={widgetValues[2]}
+                    onChange={(newValue) => onUpdateNodeWidget(2, newValue)}
+                    disabled={isBypassed}
+                  />
+                )}
               </div>
             );
           })()}
