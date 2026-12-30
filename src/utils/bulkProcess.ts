@@ -1,6 +1,10 @@
 import type { AssetSource } from '@/api/client';
 import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
+import { scopeNodes } from '@/utils/canonicalWorkflowOps';
 import { getWidgetIndexForInput } from '@/utils/seedUtils';
+import { fileWidgetSources } from '@/utils/fileWidgetSources';
+import { restoreSchemaWidgetInputs } from '@/utils/restoreSchemaWidgetInputs';
+import { syncWiredNumberValues } from '@/utils/wiredNumbers';
 import { restoreWidgetValues } from '@/utils/restoreWidgetValues';
 
 // A LoadImage node together with the scope it lives in (null = root, otherwise
@@ -37,20 +41,20 @@ export function cloneWithImage(
   imageValue: string,
 ): Workflow | null {
   // A file's saved values are restored before the image goes into one.
-  const clone = structuredClone(restoreWidgetValues(workflow, nodeTypes));
-  const node =
-    target.subgraphId == null
-      ? clone.nodes.find((n) => n.id === target.node.id)
-      : clone.definitions?.subgraphs
-          ?.find((sg) => sg.id === target.subgraphId)
-          ?.nodes.find((n) => n.id === target.node.id);
+  const clone = structuredClone(restoreSchemaWidgetInputs(restoreWidgetValues(workflow, nodeTypes), nodeTypes));
+  const node = scopeNodes(clone, target.subgraphId).find(n => n.id === target.node.id);
   if (!node) return null;
 
   const widgetIndex = getWidgetIndexForInput(clone, nodeTypes, node, 'image');
   if (widgetIndex == null) return null;
 
-  const values = Array.isArray(node.widgets_values) ? [...node.widgets_values] : [];
-  values[widgetIndex] = imageValue;
-  node.widgets_values = values;
-  return clone;
+  // The picker names one loader in a definition, so the choice applies to
+  // every instance, including those that fall back to the interior widget.
+  for (const slot of fileWidgetSources(clone, nodeTypes, { ...target, node }, 'image', widgetIndex)) {
+    const values = slot.node.widgets_values ?? [];
+    if (Array.isArray(values)) values[slot.widgetIndex] = imageValue;
+    else values[slot.name] = imageValue;
+    slot.node.widgets_values = values;
+  }
+  return syncWiredNumberValues(clone, nodeTypes, node => node.type === 'PrimitiveNode');
 }

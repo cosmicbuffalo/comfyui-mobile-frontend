@@ -44,7 +44,7 @@ function typesConnect(a: string, b: string): boolean {
  * Choose the slot independently of its connection; resolving an empty chosen
  * slot yields nothing, as stock does.
  */
-function findBypassInputSlot(
+export function findBypassInputSlot(
   sourceNode: WorkflowNode,
   outputSlotIndex: number,
   outputType: string,

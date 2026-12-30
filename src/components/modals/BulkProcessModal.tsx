@@ -6,14 +6,17 @@ import {
   queuePrompt,
 } from '@/api/client';
 import type { Workflow } from '@/api/types';
+import { useGenerationSettingsStore } from '@/hooks/useGenerationSettings';
 import { useWorkflowStore } from '@/hooks/useWorkflow';
 import { useUserWorkflowList } from '@/hooks/useUserWorkflowList';
 import { useQueueStore } from '@/hooks/useQueue';
 import { useWorkflowHiddenStore } from '@/hooks/useWorkflowHidden';
 import { resolveInputPathForFile } from '@/utils/filesystem';
-import { buildPromptFromWorkflow } from '@/utils/buildPromptFromWorkflow';
-import { applyViewportValues } from '@/utils/load3dPrompt';
-import { writeNamedWidgetValues } from '@/utils/restoreWidgetValues';
+import { dedupeSubgraphNodeIds } from '@/utils/dedupeSubgraphNodeIds';
+import { restoreWorkflowFilePrefixes } from '@/utils/inputPathAliases';
+import { restoreWidgetValues } from '@/utils/restoreWidgetValues';
+import { normalizeConfiguredTopology } from '@/utils/normalizeConfiguredTopology';
+import { prepareQueuePayload, prepareQueuePrompt } from '@/hooks/useWorkflow/queuePreparation';
 import { collectScopedWorkflowNodes } from '@/utils/workflowNodes';
 import {
   cloneWithImage,
@@ -94,7 +97,7 @@ export function BulkProcessModal({ open, items, onClose, onComplete }: BulkProce
       // file.path carries a "workflows/" prefix; loadUserWorkflow re-adds it, so
       // pass the prefix-stripped relative path (same as the workflows panel).
       const relativePath = getRelativePath(file);
-      const workflow = await loadUserWorkflow(relativePath);
+      const workflow = normalizeConfiguredTopology(dedupeSubgraphNodeIds(await loadUserWorkflow(relativePath)));
       const targets = collectScopedWorkflowNodes(workflow)
         .filter(({ node }) => isLoadImageType(node.type) && node.mode !== 4)
         .map(({ node, subgraphId }) => ({ node, subgraphId }));
@@ -138,19 +141,24 @@ export function BulkProcessModal({ open, items, onClose, onComplete }: BulkProce
         || isManuallyHiddenWorkflowPath(selectedWorkflowPath, hiddenWorkflowPaths)
       : false;
 
+    let workflow: Workflow | undefined;
     for (const item of items) {
       try {
+        // A saved hidden workflow holds aliases even for the output destination.
+        workflow ??= useGenerationSettingsStore.getState().obfuscateSharedInputPaths
+          ? await restoreWorkflowFilePrefixes(restoreWidgetValues(selectedWorkflow, nodeTypes), nodeTypes)
+          : selectedWorkflow;
         const source = sourceFromId(item.id);
         const hideCopiedInput = Boolean(item.hidden || selectedWorkflowHidden);
         const imageValue = await resolveInputPathForFile(item, source, { hideCopiedInput });
-        const clone = cloneWithImage(selectedWorkflow, nodeTypes, selectedTarget, imageValue);
+        const clone = cloneWithImage(workflow, nodeTypes, selectedTarget, imageValue);
         if (!clone) throw new Error(t('Could not set the image on the chosen node.'));
-        const prompt = buildPromptFromWorkflow(clone, nodeTypes);
-        await applyViewportValues(prompt, clone, nodeTypes);
+        const { prompt } = await prepareQueuePrompt(clone, nodeTypes);
+        const payload = await prepareQueuePayload(prompt, clone, nodeTypes);
         const response = await queuePrompt({
-          prompt,
+          prompt: payload.prompt,
           client_id: clientId,
-          extra_data: { extra_pnginfo: { workflow: writeNamedWidgetValues(clone, nodeTypes) } },
+          extra_data: { extra_pnginfo: { workflow: payload.workflow } },
         });
         if (response.prompt_id) registerLocalPrompt(response.prompt_id);
         queued += 1;
