@@ -5,6 +5,7 @@ import {
   createFilePrefixAliases,
   createInputAliases,
   InputFileNotFoundError,
+  NotAnInputFileError,
   resolveFilePrefixAliases,
   resolveInputAliases,
 } from "@/api/client";
@@ -245,16 +246,26 @@ function replacePath(value: string, aliases: Record<string, string>): string {
 function mapPromptPaths(
   prompt: Record<string, unknown>,
   sourceKeys: Map<number, Set<string>>,
+  nodeTypes: NodeTypes,
   replace: (value: string) => string,
 ): Record<string, unknown> {
   let result: Record<string, unknown> | null = null;
+  // A name or a text made from the value must come out as it was written.
+  const readAsText = new Set<string>();
+  for (const entry of Object.values(prompt)) {
+    const { class_type: type, inputs } = (entry ?? {}) as { class_type?: unknown; inputs?: Record<string, unknown> };
+    for (const [key, value] of Object.entries(inputs ?? {})) {
+      if (Array.isArray(value) && !inputFileKeys(String(type), nodeTypes).includes(key)) readAsText.add(String(value[0]));
+    }
+  }
   for (const [nodeId, value] of Object.entries(prompt)) {
     if (!value || typeof value !== "object" || Array.isArray(value)) continue;
     const node = value as Record<string, unknown>;
     const inputs = node.inputs;
     if (!inputs || typeof inputs !== "object" || Array.isArray(inputs)) continue;
+    const loader = isLoadImageType(node.class_type) || inputFileKeys(String(node.class_type), nodeTypes).length > 0;
     const keys = isLoadImageType(node.class_type) ? INPUT_KEYS : sourceKeys.get(Number(nodeId.split(":").at(-1)));
-    if (!keys) continue;
+    if (!keys || (!loader && readAsText.has(nodeId))) continue;
     let nextInputs: Record<string, unknown> | null = null;
     for (const key of keys) {
       const value = (inputs as Record<string, unknown>)[key];
@@ -285,61 +296,79 @@ export async function obfuscateQueuedInputPaths(
   nodeTypes: NodeTypes,
 ): Promise<{ prompt: Record<string, unknown>; workflow: Workflow }> {
   const images = fileWidgets(workflow, nodeTypes, "input");
-  const activePaths = new Set<string>();
-  const inactive = new Set<string>();
-  const collect = (value: string, into = activePaths) => {
-    const split = aliasablePath(value);
-    if (split && !isAliasPath(split.path)) into.add(split.path);
-    return value;
+  const pathOf = (value: unknown) => {
+    const path = typeof value === "string" ? aliasablePath(value)?.path : undefined;
+    return path === undefined || isAliasPath(path) ? undefined : path;
   };
+  const activePaths = new Set<string>();
+  const kept = new Set<string>();
+  const inactive = new Set<string>();
   const sourceKeys = new Map<number, Set<string>>();
   for (const { node, name } of images) {
     const keys = sourceKeys.get(node.id) ?? new Set<string>();
     keys.add(name);
     sourceKeys.set(node.id, keys);
   }
-  for (const { value, replacement, active } of images) {
-    if (typeof value === "string" && replacement === undefined) collect(value, active ? activePaths : inactive);
+  for (const slot of images) {
+    const path = pathOf(slot.value);
+    if (path !== undefined) (slot.active ? activePaths : slot.kept ? kept : inactive).add(path);
   }
   // A value node that nothing running reads is in the prompt all the same.
-  mapPromptPaths(prompt, sourceKeys, value => {
-    const path = aliasablePath(value)?.path;
-    return path !== undefined && inactive.has(path) ? value : collect(value);
+  mapPromptPaths(prompt, sourceKeys, nodeTypes, value => {
+    const path = pathOf(value);
+    if (path !== undefined && !kept.has(path) && !inactive.has(path)) activePaths.add(path);
+    return value;
   });
   const aliases = activePaths.size === 0 ? {} : await createInputAliases(Array.from(activePaths));
-  // A missing file rejects the entire request. Only an inactive file may
-  // be omitted, so keep each such lookup independent of all other paths.
+  // A missing file rejects the entire request. Only a file no run loads may be
+  // omitted, so when one is missing each is looked up on its own.
   const missing = new Set<string>();
-  for (const path of inactive) {
-    if (activePaths.has(path)) continue;
+  const unused = [...new Set([...kept, ...inactive])].filter(path => !activePaths.has(path));
+  const isMissing = (error: unknown, path?: string) => error instanceof InputFileNotFoundError
+    || (error instanceof NotAnInputFileError && (path === undefined || kept.has(path)));
+  if (unused.length > 1) {
+    try {
+      Object.assign(aliases, await createInputAliases(unused));
+    } catch (error) {
+      if (!isMissing(error)) throw error;
+    }
+  }
+  for (const path of unused) {
+    if (aliases[path]) continue;
     try {
       aliases[path] = (await createInputAliases([path]))[path];
     } catch (error) {
-      if (!(error instanceof InputFileNotFoundError)) throw error;
+      if (!isMissing(error, path)) throw error;
       missing.add(path);
     }
   }
-  for (const path of [...activePaths, ...inactive]) {
+  for (const path of [...activePaths, ...unused]) {
     if (!missing.has(path) && (!aliases[path] || aliases[path] === path)) throw new Error("Failed to create input aliases");
   }
-  const hidden = replaceWidgets(workflow, images, (value, { replacement }) => {
-    const split = aliasablePath(value);
-    if (!split || isAliasPath(split.path)) return value;
-    const source = replacement ?? value;
-    return missing.has(splitPathAnnotation(source).path) ? "" : replacePath(source, aliases);
+  // Each value only ever becomes its own alias. One that names no file is
+  // cleared when nothing reads it, and otherwise left as it is.
+  const hidden = replaceWidgets(workflow, images, (value, slot) => {
+    const path = pathOf(value);
+    if (path === undefined) return value;
+    if (missing.has(path)) return slot.kept ? value : "";
+    return replacePath(value, aliases);
   });
 
   // The executable prefix is the server's destination. Only alias the embedded copy.
   const outputs = fileWidgets(hidden, nodeTypes, "prefix");
   const prefixes = new Set<string>();
   for (const { value } of outputs) {
-    if (typeof value === "string" && value && !isFilePrefixAlias(value)) prefixes.add(value);
+    // A value that is also an input file already has its alias.
+    if (typeof value === "string" && value && !isFilePrefixAlias(value)
+      && !isAliasPath(splitPathAnnotation(value).path)) prefixes.add(value);
   }
   const prefixAliases = prefixes.size === 0 ? {} : await createFilePrefixAliases(Array.from(prefixes));
   return {
-    prompt: mapPromptPaths(prompt, sourceKeys, value => {
-      const path = aliasablePath(value)?.path;
-      return path !== undefined && missing.has(path) ? "" : replacePath(value, aliases);
+    prompt: mapPromptPaths(prompt, sourceKeys, nodeTypes, value => {
+      const path = pathOf(value);
+      if (path === undefined) return value;
+      if (missing.has(path)) return kept.has(path) ? value : "";
+      return replacePath(value, aliases);
     }),
     workflow: replaceWidgets(hidden, outputs, value => prefixAliases[value] ?? value),
   };
