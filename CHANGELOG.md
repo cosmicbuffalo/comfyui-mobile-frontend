@@ -1,5 +1,31 @@
 # Changelog
 
+## 3.5.7 - 2026-12-29
+
+### Fixed
+
+- **Installing and updating node packs works again** with ComfyUI-Manager 3.43.2
+  and later.
+- **Add node search finds custom nodes it was missing from some packs**, such as
+  rgthree's Fast Groups Bypasser.
+- **Add node offers ComfyUI's own Note, Markdown Note, Reroute and Primitive.**
+- **A Primitive works with text, switches and menus**, not only numbers.
+- **Save as asks before it replaces another workflow** of the same name, and
+  Save no longer writes a template over a saved workflow that shares its name.
+- **Using an output as an input no longer replaces an input file of the same
+  name.** The copy gets a free name, such as `image_1.png`.
+- Closed a couple of gaps in how the "Hide input paths" setting is handled.
+- Improved handling of hidden images in various edge cases.
+- Selected nodes are deselected when you switch tabs or reload.
+- A file that can't be opened leaves your open tabs as they were and says why.
+- More reliable saving and reloading when you switch tabs or the server is slow.
+- Clearer results when saving, deleting files or clearing history fails.
+- More reliable Stop and Skip.
+- Various fixes for 3D nodes, and for options, numbers and variations on subgraph
+  nodes.
+- Better handling of unusual or large workflow files.
+- Minor changes to the APIs used by the iOS app.
+
 ## 3.5.6 - 2026-12-27
 
 ### Changed
