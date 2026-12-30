@@ -13,6 +13,7 @@ import { useNavigationStore } from '@/hooks/useNavigation';
 import { useDismissOnOutsideClick } from '@/hooks/useDismissOnOutsideClick';
 import { useHistoryStore } from '@/hooks/useHistory';
 import { Dialog } from '@/components/modals/Dialog';
+import { releaseReplacedTabs } from './workflowSaveDestination';
 import { ReplaceWorkflowDialog } from './ReplaceWorkflowDialog';
 import { saveAsInitialName, savedWorkflowPath } from './workflowMenuState';
 import { WorkflowTopBarMenu } from './WorkflowTopBarControls/WorkflowTopBarMenu';
@@ -178,7 +179,10 @@ export function WorkflowTopBarControls() {
       const ownFile = savedWorkflowPath(store.currentFilename, store.filenameIsPlaceholder, store.workflowSource?.type);
       // Cancelled while the paths were being hidden: nothing is written yet.
       if (cancelled !== cancelledSaves.current) return;
+      // From here Cancel could no longer stop the write.
+      if (replace) setReplaceRequest(null);
       await saveUserWorkflow(finalFilename, workflowForPersistence, replace || finalFilename === ownFile);
+      releaseReplacedTabs(finalFilename, savingId);
       setSavedWorkflow(workflowToSave, finalFilename, savingId, workflow);
       setError(null);
       setReplaceRequest(null);
@@ -581,7 +585,7 @@ export function WorkflowTopBarControls() {
         <ReplaceWorkflowDialog
           filename={replaceRequest.filename}
           busy={loading}
-          onCancel={() => setReplaceRequest(null)}
+          onCancel={() => { cancelledSaves.current += 1; setReplaceRequest(null); }}
           onReplace={() => { void performSave(replaceRequest.filename, true); }}
         />,
         document.body

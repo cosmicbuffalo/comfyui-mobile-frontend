@@ -431,6 +431,18 @@ export type { WorkflowSessionMeta } from "./state";
 const sameSavedFile = (source: WorkflowSource | null | undefined, filename: string): boolean =>
   source?.type === "user" && source.filename.replace(/\\/g, "/") === filename.replace(/\\/g, "/");
 
+type SavedWorkflowTabs = Pick<WorkflowState, "activeSessionId" | "workflow" | "workflowSource" | "parkedSessions">;
+
+/** Every tab holding the saved workflow `filename`, the active one first. */
+export function* tabsForSavedWorkflow(state: SavedWorkflowTabs, filename: string): Generator<string, void> {
+  if (state.activeSessionId && state.workflow && sameSavedFile(state.workflowSource, filename)) {
+    yield state.activeSessionId;
+  }
+  for (const [id, snapshot] of Object.entries(state.parkedSessions)) {
+    if (snapshot.workflow && sameSavedFile(snapshot.workflowSource, filename)) yield id;
+  }
+}
+
 /**
  * The tab that already holds the saved workflow `filename`, or null. Opening a
  * saved workflow that is open goes to that tab, as stock does, rather than
@@ -439,14 +451,8 @@ const sameSavedFile = (source: WorkflowSource | null | undefined, filename: stri
  * a rename holds the file it was saved to.
  */
 export function findTabForSavedWorkflow(
-  state: Pick<WorkflowState, "activeSessionId" | "workflow" | "workflowSource" | "parkedSessions">,
+  state: SavedWorkflowTabs,
   filename: string,
 ): string | null {
-  if (state.activeSessionId && state.workflow && sameSavedFile(state.workflowSource, filename)) {
-    return state.activeSessionId;
-  }
-  for (const [id, snapshot] of Object.entries(state.parkedSessions)) {
-    if (snapshot.workflow && sameSavedFile(snapshot.workflowSource, filename)) return id;
-  }
-  return null;
+  return tabsForSavedWorkflow(state, filename).next().value ?? null;
 }

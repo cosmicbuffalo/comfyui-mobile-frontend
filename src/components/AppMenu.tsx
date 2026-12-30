@@ -6,6 +6,7 @@ import { SlidePanel } from './AppMenu/SlidePanel';
 import { Dialog } from './modals/Dialog';
 import { Z_LAYERS } from './zLayers';
 import { ReplaceWorkflowDialog } from './WorkflowPanel/ReplaceWorkflowDialog';
+import { releaseReplacedTabs } from '@/components/WorkflowPanel/workflowSaveDestination';
 import { saveAsInitialName, savedWorkflowPath } from './WorkflowPanel/workflowMenuState';
 import { MenuLegend } from './AppMenu/MenuLegend';
 import { MainMenuPanel } from './AppMenu/MainMenuPanel';
@@ -170,6 +171,7 @@ export function AppMenu({
   const [saveFilenameInput, setSaveFilenameInput] = useState(saveAsName);
   // The existing workflow a save asks about before replacing it, and the tab it
   // asks for: Replace writes the workflow on screen, so it must still be that one.
+  const cancelledSaves = useRef(0);
   const [replaceRequest, setReplaceRequest] = useState<
     { filename: string; sessionId: string | null; loadedAt: number } | null
   >(null);
@@ -405,6 +407,7 @@ export function AppMenu({
     const store = useWorkflowStore.getState();
     const savingId = store.activeSessionId;
     const loadedAt = store.workflowLoadedAt;
+    const cancelled = cancelledSaves.current;
     try {
       setLoading(true);
       store.setSavingSessionId(savingId);
@@ -419,13 +422,19 @@ export function AppMenu({
       }
       // Only the workflow's own file is written over without asking.
       const ownFile = savedWorkflowPath(store.currentFilename, store.filenameIsPlaceholder, store.workflowSource?.type);
+      // Cancelled while the paths were being hidden: nothing is written yet.
+      if (cancelled !== cancelledSaves.current) return;
+      // From here Cancel could no longer stop the write.
+      if (replace) setReplaceRequest(null);
       await saveUserWorkflow(finalFilename, workflowForPersistence, replace || finalFilename === ownFile);
+      releaseReplacedTabs(finalFilename, savingId);
       setSavedWorkflow(workflow, finalFilename, savingId, workflow); // Update saved state
       setError(null);
       setReplaceRequest(null);
       onClose();
       vibrate(10);
     } catch (err) {
+      if (cancelled !== cancelledSaves.current) return;
       if (err instanceof WorkflowSaveConflictError) {
         const now = useWorkflowStore.getState();
         if (now.activeSessionId === savingId && now.workflowLoadedAt === loadedAt) {
@@ -690,7 +699,7 @@ export function AppMenu({
         filename={replaceRequest.filename}
         busy={loading}
         zIndex={Z_LAYERS.panelDialog}
-        onCancel={() => setReplaceRequest(null)}
+        onCancel={() => { cancelledSaves.current += 1; setReplaceRequest(null); }}
         onReplace={() => { void performSave(replaceRequest.filename, true); }}
       />
     )}
