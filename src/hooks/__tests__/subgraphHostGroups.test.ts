@@ -7,8 +7,8 @@ import { getWorkflowForPersistence } from '@/utils/workflowPersistence';
 import { buildPromptFromWorkflow } from '@/utils/buildPromptFromWorkflow';
 import { queueAndGetPromptRequest } from './helpers/queueAndGetEmbeddedWorkflow';
 import { lockOwnedGroups } from '@/utils/lockOwnedGroups';
-import { variationOptionsFor, type WidgetVariationSpec } from '@/utils/widgetVariations';
-import { getWidgetDefinitions, resolveSubgraphPlaceholderWidgetDefs } from '@/utils/widgetDefinitions';
+import { applyWidgetVariation, variationOptionsFor, type WidgetVariationSpec } from '@/utils/widgetVariations';
+import { getInputWidgetDefinitions, getWidgetDefinitions, resolveSubgraphPlaceholderInputWidgetDefs, resolveSubgraphPlaceholderWidgetDefs } from '@/utils/widgetDefinitions';
 import * as stockSettings from '@/utils/stockSettings';
 import { supportsPinnedWidgetEditor } from '@/utils/pinnedWidgetSupport';
 import { findIntegrityProblems, summarizeProblems } from '@/utils/__tests__/helpers/linkIntegrity';
@@ -442,6 +442,20 @@ describe('promoted dynamic groups', () => {
     expect(lockOwnedGroups(widgets, host(50), store().workflow!, nodeTypes)).toEqual([{ widgetIndex: 0, disabled: true }, { widgetIndex: 1 }]);
   });
 
+  it('refuses selector writes and keeps the linked branch on reopen', () => {
+    load(workflow());
+    const inner = store().workflow!.definitions!.subgraphs![0].nodes[0];
+    expect.soft(getInputWidgetDefinitions(nodeTypes, inner)[0]).toMatchObject({ disabled: true });
+    const key = host(60).itemKey!;
+    store().updateNodeWidget(key, 0, 'a');
+    expect.soft(host(60).widgets_values).toEqual(['b', 30]);
+    store().updateNodeWidgets(key, { 0: 'a' });
+    expect.soft(applyWidgetVariation(store().workflow!, { nodeId: 60, subgraphId: null, widgetIndex: 0 }, 'a', nodeTypes)).toBeNull();
+    load(structuredClone(getWorkflowForPersistence(store().workflow)!));
+    expect(sent(store().workflow!)).toEqual(PROMPT);
+    sound();
+  });
+
   it('will not switch the promotion to a socket or move its node out', () => {
     load(workflow());
     store().enterSubgraph(50);
@@ -460,5 +474,66 @@ describe('promoted dynamic groups', () => {
     sound();
     const written = getWorkflowForPersistence(store().workflow)!;
     expect(saved(written)[1]!.inputs).toEqual([['videos', null], ['videos.video0', 4], ['steps', null]]);
+  });
+});
+
+describe('nested promoted selectors', () => {
+  const dynamic = 'COMFY_DYNAMICCOMBO_V3';
+  const combo = (key: string, required: object) => [dynamic, { options: [
+    { key: 'auto', inputs: {} }, { key, inputs: { required } },
+  ] }];
+  const encoding = combo('custom', { quality: ['INT', { default: 24 }] });
+  const format = combo('video', { codec: combo('h264', { encoding }) });
+  const types = { ...nodeTypes, Video: { ...nodeTypes.Video,
+    input: { required: { format, fps: ['INT', { default: 24 }], camera: ['BOOLEAN', {}], track: ['INT', {}], image: ['IMAGE', {}] } },
+    input_order: { required: ['format', 'fps', 'camera', 'track', 'image'] },
+  } } as unknown as NodeTypes;
+
+  const open = (branch: string[]) => {
+    const selector = { name: 'format', type: dynamic, widget: { name: 'format' } };
+    const base = { pos: [0, 0], size: [100, 60], flags: {}, order: 0, mode: 0, properties: {} };
+    const source = { ...base, id: 2, type: 'Source', inputs: [], widgets_values: [], outputs: [{ name: 'IMAGE', type: 'IMAGE', links: [2] }] };
+    const inner = { ...base, id: 1, type: 'Video', outputs: [], widgets_values: [...branch, 60, true, 3],
+      inputs: [{ ...selector, link: 1 }, { name: 'image', type: 'IMAGE', link: 2 }] };
+    const instance = { ...base, id: 50, type: 'sg', outputs: [],
+      inputs: [{ ...selector, link: null }, { name: 'format.codec', type: 'COMBO', widget: { name: 'format.codec' }, link: null }],
+      widgets_values: ['video', 'h264', 'custom', 17] };
+    store().setNodeTypes(types);
+    load({ nodes: [instance], links: [], groups: [], config: {}, version: 0.4, last_node_id: 50, last_link_id: 2,
+      definitions: { subgraphs: [{ id: 'sg', name: 'Sub', nodes: [inner, source], outputs: [],
+        inputs: [{ name: 'format', type: dynamic, linkIds: [1] }],
+        links: [
+          { id: 1, origin_id: -10, origin_slot: 0, target_id: 1, target_slot: 0, type: dynamic },
+          { id: 2, origin_id: 2, origin_slot: 0, target_id: 1, target_slot: 1, type: 'IMAGE' },
+        ],
+      }] },
+    } as unknown as Workflow);
+  };
+
+  const prompt = () => buildPromptFromWorkflow(store().workflow!, types)['50:1'];
+
+  it.each([['video', 'auto'], ['auto']])('keeps later values and links when rebuilding from %s', (...branch) => {
+    open(branch);
+    expect(prompt()).toMatchObject({ inputs: {
+      format: 'video', 'format.codec': 'h264', 'format.codec.encoding': 'custom', 'format.codec.encoding.quality': 17,
+      fps: 60, camera: true, track: 3, image: ['50:2', 0],
+    } });
+  });
+
+  it('edits the selected leaf while the selectors stay locked', () => {
+    open(['auto']);
+    const wf = store().workflow!;
+    const selectors = lockOwnedGroups(resolveSubgraphPlaceholderInputWidgetDefs(host(50), wf, types), host(50), wf, types);
+    expect(selectors.map(w => w.value)).toEqual(['video', 'h264', 'custom']);
+    for (const selector of selectors) {
+      expect(selector).toMatchObject({ disabled: true });
+      store().updateNodeWidget(host(50).itemKey!, selector.widgetIndex, 'auto');
+      expect(applyWidgetVariation(wf, { nodeId: 50, subgraphId: null, widgetIndex: selector.widgetIndex }, 'auto', types)).toBeNull();
+    }
+    const [leaf] = resolveSubgraphPlaceholderWidgetDefs(host(50), wf, types);
+    expect(leaf).toMatchObject({ inputName: 'format.codec.encoding.quality', value: 17 });
+    store().updateNodeWidget(host(50).itemKey!, leaf.widgetIndex, 18);
+    load(structuredClone(getWorkflowForPersistence(store().workflow)!));
+    expect(prompt()).toMatchObject({ inputs: { 'format.codec.encoding.quality': 18 } });
   });
 });

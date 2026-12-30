@@ -1,4 +1,5 @@
-import { snapStockFloatStep, stockNumberWidgetOptions } from '@/utils/workflowInputs/numberWidgetOptions';
+import { nextStockNumber } from '@/utils/valueControls';
+import { valueControlSlotCount } from '@/utils/workflowInputs/widgetSlots';
 import type { NodeInputEntry, NodeTypes, Workflow, WorkflowNode, WorkflowSubgraphDefinition } from '@/api/types';
 import { mapScopeNodes } from '@/utils/workflowNodes';
 import type { SeedMode } from '@/utils/seedUtils';
@@ -31,7 +32,7 @@ export interface PromotedSeedControl {
   seedWidgetIndex: number;
   /** That node's control_after_generate slot. */
   controlWidgetIndex: number;
-  mode: SeedMode;
+  mode: SeedMode | 'increment-wrap';
   /** The concrete numeric input this control belongs to. */
   widgetName: string;
   numericType: 'INT' | 'FLOAT';
@@ -68,59 +69,12 @@ function inputDefinition(
   return input?.required?.[name] ?? input?.optional?.[name];
 }
 
-const SAFE_NUMERIC_MAX = 1125899906842624;
-const SAFE_NUMERIC_MIN = -SAFE_NUMERIC_MAX;
-
-function finiteOption(
-  options: Record<string, unknown>,
-  name: string,
-  fallback: number,
-): number {
-  const value = options[name];
-  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
-}
-
-/**
- * Stock's numeric control-after-generate calculation, using the concrete
- * input's own range and step rather than seed defaults. object_info normally
- * exposes `step`; LiteGraph calls the effective increment `step2`, so accept
- * either representation.
- */
 export function nextPromotedNumericValue(
   control: Pick<PromotedSeedControl, 'mode' | 'numericType' | 'numericOptions'>,
   current: number,
   random: () => number = Math.random,
 ): number | undefined {
-  if (!Number.isFinite(current) || control.mode === 'fixed') return undefined;
-  const options = stockNumberWidgetOptions(control.numericType, control.numericOptions) as Record<string, unknown>;
-  const rawMin = finiteOption(options, 'min', 0);
-  const rawMax = finiteOption(options, 'max', 1);
-  const min = Math.max(SAFE_NUMERIC_MIN, Math.min(rawMin, rawMax));
-  const max = Math.min(SAFE_NUMERIC_MAX, Math.max(rawMin, rawMax));
-  const rawStep = finiteOption(
-    options,
-    'step2',
-    finiteOption(options, 'step', 1),
-  );
-  const step = rawStep > 0 ? rawStep : 1;
-  let next = current;
-  switch (control.mode) {
-    case 'increment':
-      next += step;
-      break;
-    case 'decrement':
-      next -= step;
-      break;
-    case 'randomize': {
-      const steps = Math.max(0, (max - min) / step);
-      next = Math.floor(random() * steps) * step + min;
-      break;
-    }
-    default:
-      return undefined;
-  }
-  if (control.numericType === 'FLOAT') next = snapStockFloatStep(next, control.numericOptions);
-  return Math.min(Math.max(next, min), max);
+  return nextStockNumber(control.numericType, control.numericOptions, control.mode, current, random);
 }
 
 /**
@@ -260,15 +214,12 @@ export function resolvePromotedSeedControls(
     const numericType = String(definitionEntry?.[0]).toUpperCase();
     if (numericType !== 'INT' && numericType !== 'FLOAT') return;
     const isSeed = isSeedInputName(widgetName);
-    const declaresControl = definitionEntry?.[1]?.control_after_generate;
-    // Seeds receive the stock control implicitly unless a node opts out.
-    // Other numbers only receive it when object_info explicitly requests one;
-    // otherwise a following combo whose value happens to be "fixed" would be
-    // mistaken for a control widget.
-    if (isSeed ? declaresControl === false : declaresControl !== true) return;
-    if ((isSeed && nodeTypeStripsSeedControl(node.type)) || !Array.isArray(node.widgets_values)) return;
+    if (!Array.isArray(node.widgets_values)) return;
+    if (isSeed) {
+      if (definitionEntry?.[1]?.control_after_generate === false || nodeTypeStripsSeedControl(node.type)) return;
+    } else if (!valueControlSlotCount(node, widgetName, numericType, definitionEntry?.[1], widgetIndex + 1)) return;
     const mode = node.widgets_values[widgetIndex + 1];
-    if (typeof mode !== 'string' || !SEED_MODES.has(mode)) return;
+    if (typeof mode !== 'string' || (!SEED_MODES.has(mode) && (isSeed || mode !== 'increment-wrap'))) return;
     controls.push({
       inputSlot,
       valueIndex,
@@ -276,7 +227,7 @@ export function resolvePromotedSeedControls(
       node,
       seedWidgetIndex: widgetIndex,
       controlWidgetIndex: widgetIndex + 1,
-      mode: mode as SeedMode,
+      mode: mode as PromotedSeedControl['mode'],
       widgetName,
       numericType,
       numericOptions: definitionEntry?.[1] ?? {},

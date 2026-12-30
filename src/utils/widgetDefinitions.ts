@@ -49,7 +49,7 @@ export function getDynamicGroupFieldDefinitions(nodeTypes: NodeTypes | null, nod
   return active.filter(def => def.widgetIndex !== null && !isDynamicGroup(def.inputDef[0])
     && groups.some(prefix => def.qualifiedName.startsWith(prefix))).map(def => ({
     name: def.qualifiedName, inputName: def.qualifiedName, type: isComboType(def.inputDef[0]) ? 'COMBO' : String(def.inputDef[0]),
-    options: isComboType(def.inputDef[0]) ? { ...def.inputDef[1], options: getComboOptions(...def.inputDef) } : stockNumberWidgetOptions(def.inputDef[0], def.inputDef[1]),
+    options: isComboType(def.inputDef[0]) ? getComboEntryOptions(def.inputDef) : stockNumberWidgetOptions(def.inputDef[0], def.inputDef[1]),
     value: def.value, widgetIndex: def.widgetIndex!, isCombo: isComboType(def.inputDef[0]), connected: def.connected, inputIndex: def.inputIndex,
   }));
 }
@@ -420,9 +420,9 @@ function collectWidgetDefinitions(
       const resolvedWidgetIndex = propertyWidgetIndexMap?.[qualifiedName]
         ?? (qualifiedName === name ? propertyWidgetIndexMap?.[name] : undefined)
         ?? widgetIndex;
-      const comboOptions: Record<string, unknown> = isCombo
-        ? { ...(inputOptions ?? {}), options: isBranchSelector ? branchInputNames(node) : getComboOptions(typeOrOptions, inputOptions) }
-        : { ...stockNumberWidgetOptions(normalizedType, inputOptions) };
+      const comboOptions: Record<string, unknown> = isBranchSelector
+        ? { ...inputOptions, options: branchInputNames(node) }
+        : isCombo ? getComboEntryOptions(input)! : { ...stockNumberWidgetOptions(normalizedType, inputOptions) };
       // PrimitiveString holds free text (often popped out of a multiline widget
       // like CLIP text) — render it as a multiline textarea, not a one-line box.
       const isPrimitiveStringValue =
@@ -553,6 +553,8 @@ export function getInputWidgetDefinitions(
       type: def.type,
       value: def.value,
       options: def.options as Record<string, unknown> | unknown[],
+      // A promoted selector is also drawn inside the subgraph, routed back to its host.
+      ...(def.connected && !Array.isArray(def.options) && def.options?.__dynamicCombo ? { disabled: true } : {}),
       widgetIndex: def.widgetIndex,
       connected: def.connected,
       inputIndex: def.inputIndex
@@ -1020,6 +1022,7 @@ function getComboEntryOptions(
   return {
     ...(inputOptions ?? {}),
     options: getComboOptions(typeOrOptions, inputOptions),
+    ...(upperTypeName(typeOrOptions) === DYNAMIC_COMBO_V3 ? { __dynamicCombo: true } : {}),
   };
 }
 
@@ -1088,9 +1091,7 @@ function hostChildWidget(
   nodeTypes: NodeTypes | null,
 ): HostChildWidget | null {
   if (!nodeTypes) return null;
-  // The branch is the one the host's own selector holds now, not a saved name map's.
-  const layout = hostGroupLayout({ ...host, widgets_values_named: undefined } as WorkflowNode, definition,
-    nodeTypes, getSubgraphDefinitionsMap(canonical));
+  const layout = hostGroupLayout(host, definition, nodeTypes, getSubgraphDefinitionsMap(canonical));
   const spec = layout?.children.find((child) => child.name === input.name)?.spec;
   if (!spec) return null;
   const [typeOrOptions, inputOptions] = spec;

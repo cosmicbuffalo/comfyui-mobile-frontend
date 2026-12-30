@@ -10,7 +10,7 @@ import type {
   WorkflowSubgraphDefinition,
   WorkflowSubgraphLink
 } from '@/api/types';
-import { getNodePropertyWidgetIndexMap } from '@/utils/workflowInputs';
+import { DYNAMIC_COMBO_V3, getNodePropertyWidgetIndexMap } from '@/utils/workflowInputs';
 import { BOUNDARY_VALUE_NODE, getBoundaryLinkType, setBoundaryLinkType } from '@/utils/boundaryLinkTypes';
 import {
   getWidgetDefinitions,
@@ -19,6 +19,7 @@ import {
   getPlaceholderValueIndexForBoundarySlot,
   resolveInnerBoundaryValue,
 } from '@/utils/widgetDefinitions';
+import { hostGroupLayout } from '@/utils/hostGroupLayout';
 import { groupOwnerName, type HostGroupNode, type SuppressedGroupNode } from '@/utils/hostGroups';
 import { getActiveNodeInputDefinitions, rebuildDynamicComboNode } from '@/utils/workflowInputs/dynamicComboRebuild';
 
@@ -96,27 +97,30 @@ function findWidgetDefinition<T extends { name: string; inputName?: string }>(de
 function selectHostBranch(
   inner: WorkflowNode,
   targetSlot: number,
-  value: unknown,
+  selections: [suffix: string, value: unknown][],
   links: RawLink[],
   nodeTypes: NodeTypes | null,
 ): WorkflowNode | undefined {
   const typeDef = nodeTypes?.[inner.type];
   const name = inner.inputs?.[targetSlot]?.widget?.name;
   if (!typeDef || !name) return;
-  const definition = getActiveNodeInputDefinitions(typeDef, inner).find((entry) => entry.qualifiedName === name);
-  if (definition?.inputDef[0] !== 'COMFY_DYNAMICCOMBO_V3') return;
-  const index = getInputWidgetDefinitions(nodeTypes, inner).find((widget) => (widget.inputName ?? widget.name) === name)?.widgetIndex;
-  if (index === undefined || !Array.isArray(inner.widgets_values) || inner.widgets_values[index] === value) return;
-  const rebuilt = rebuildDynamicComboNode(inner, typeDef, name, definition.inputDef, index, value);
-  if (!rebuilt) return;
+  let next = inner;
+  for (const [suffix, value] of selections) {
+    const qualifiedName = name + suffix;
+    const definition = getActiveNodeInputDefinitions(typeDef, next).find((entry) => entry.qualifiedName === qualifiedName);
+    if (definition?.inputDef[0] !== DYNAMIC_COMBO_V3 || definition.widgetIndex === null) continue;
+    const rebuilt = rebuildDynamicComboNode(next, typeDef, qualifiedName, definition.inputDef, definition.widgetIndex, value);
+    if (rebuilt) next = rebuilt.node;
+  }
+  if (next === inner) return;
   const names = inner.inputs.map((input) => input.name);
   for (const link of links) {
     if (link.target_id !== inner.id) continue;
     // A link into an input the branch does not have points at no slot.
-    link.target_slot = rebuilt.node.inputs.findIndex((input) => input.name === names[link.target_slot]);
+    link.target_slot = next.inputs.findIndex((input) => input.name === names[link.target_slot]);
   }
   // A new object: widget definitions are cached per node.
-  return rebuilt.node;
+  return next;
 }
 
 /**
@@ -512,14 +516,28 @@ function expandWorkflowSubgraphsOnce(
 
     const valueSlots = (subgraph.inputs ?? []).map((_input, boundarySlot) =>
       getPlaceholderValueIndexForBoundarySlot(node, subgraph, boundarySlot, nodeTypes, subgraphMap));
+    const layout = nodeTypes && (node as HostGroupNode).host_group_values
+      ? hostGroupLayout(node, subgraph, nodeTypes, subgraphMap)
+      : null;
+    const selectors = layout?.children.filter((child) => child.spec[0] === DYNAMIC_COMBO_V3 && child.value != null
+      && !node.inputs.some((input) => input.name === child.name && input.link != null)) ?? [];
     valueSlots.forEach((widgetIndex, boundarySlot) => {
       const value = widgetIndex === null || !Array.isArray(node.widgets_values) ? undefined : node.widgets_values[widgetIndex];
-      // A null on a host is the pad under a later value, not a selection.
-      if (value === undefined || value === null) return;
+      const owner = subgraph.inputs![boundarySlot].name;
+      // The layout walks parents before children. Each selector's index
+      // depends on the branch its parent just created.
+      const selections: [string, unknown][] = [];
+      if (value != null) selections.push(['', value]);
+      for (const child of selectors) {
+        if (owner && groupOwnerName(child.name, subgraph) === owner) {
+          selections.push([child.name.slice(owner.length), child.value]);
+        }
+      }
+      if (!selections.length) return;
       for (const target of inputTargets.get(boundarySlot) ?? []) {
         const inner = clonedById.get(target.target_id);
         if (!inner) continue;
-        const rebuilt = selectHostBranch(inner, target.target_slot, value, [...internalLinks, ...[...inputTargets.values()].flat()], nodeTypes);
+        const rebuilt = selectHostBranch(inner, target.target_slot, selections, [...internalLinks, ...[...inputTargets.values()].flat()], nodeTypes);
         if (!rebuilt) continue;
         clonedById.set(rebuilt.id, rebuilt);
         newNodes[newNodes.indexOf(inner)] = rebuilt;

@@ -164,7 +164,7 @@ function flatWorkflow(controlA: Control, controlB: Control): Workflow {
 function numericControlWorkflow(
   type: 'BoundedInt' | 'BoundedFloat',
   value: number,
-  control: Control,
+  control: Control | 'increment-wrap',
 ): Workflow {
   const valueType = type === 'BoundedInt' ? 'INT' : 'FLOAT';
   const placeholder = {
@@ -527,6 +527,26 @@ describe('promoted non-seed numeric controls', () => {
   const placeholderValue = () => (
     useWorkflowStore.getState().workflow!.nodes[0].widgets_values as unknown[]
   )[0];
+
+  it.each([
+    ['BoundedInt', 41, 42],
+    ['BoundedFloat', 0.5, 0.75],
+  ] as const)('uses the saved mode over a string default for %s', async (type, value, next) => {
+    const types = structuredClone(NODE_TYPES);
+    types[type].input.required!.value = [type === 'BoundedInt' ? 'INT' : 'FLOAT', {
+      control_after_generate: 'fixed', step: type === 'BoundedInt' ? 1 : 0.25,
+    }];
+    load(numericControlWorkflow(type, value, 'increment'));
+    useWorkflowStore.setState({ nodeTypes: types });
+    expect((await queueOnce())['300:20'].value).toBe(value);
+    expect((await queueOnce())['300:20'].value).toBe(next);
+  });
+
+  it.each(['increment', 'increment-wrap'] as const)('snaps a promoted INT to its step grid for %s', async (mode) => {
+    load(numericControlWorkflow('BoundedInt', 11, mode));
+    expect((await queueOnce())['300:20'].value).toBe(11);
+    expect((await queueOnce())['300:20'].value).toBe(15);
+  });
 
   it('uses the concrete INT step and clamps at its maximum', async () => {
     load(numericControlWorkflow('BoundedInt', 20, 'increment'));
