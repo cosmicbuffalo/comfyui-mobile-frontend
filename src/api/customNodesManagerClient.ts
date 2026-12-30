@@ -158,7 +158,13 @@ export async function fetchManagerQueueStatus(): Promise<ManagerQueueStatus> {
 // on a 405 so install/update works across Manager versions. A 405 is rejected by
 // the router before the handler runs, so the retry has no side effects.
 async function managerQueueControl(path: string, fallbackMessage: string): Promise<void> {
-  let response = await fetch(path, { method: 'POST', cache: 'no-store' });
+  // Manager 3.43.2 and later refuse a POST that isn't declared as JSON.
+  let response = await fetch(path, {
+    method: 'POST',
+    cache: 'no-store',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
   if (response.status === 405) {
     response = await fetch(path, { method: 'GET', cache: 'no-store' });
   }
