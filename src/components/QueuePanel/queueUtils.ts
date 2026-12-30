@@ -3,6 +3,7 @@ import type { HistoryOutputImage } from '@/api/types';
 import { isHistoryEntryData, type QueueItemData, type UnifiedItem } from './types';
 import { isVideoFilename } from '@/utils/media';
 import { isHiddenPromptExtraData } from '@/utils/workflowHidden';
+import { hasHiddenOutput, type HistoryImageItem } from '@/utils/viewerImages';
 import { REMOTE_WIDGET_PLACEHOLDER } from '@/utils/workflowInputs/comboValues';
 
 interface QueueOutputDisplayOptions {
@@ -41,6 +42,24 @@ export function compareUnifiedQueueItems(a: UnifiedItem, b: UnifiedItem): number
 export function isQueueItemHidden(item: UnifiedItem): boolean {
   if (isHistoryEntryData(item.data)) return Boolean(item.data.hidden);
   return isHiddenPromptExtraData(item.data.extra);
+}
+
+/**
+ * Whether the queue treats this job as hidden: a run of a hidden workflow, or
+ * a finished run with any output the user has since hidden — one hidden output
+ * hides the whole run.
+ */
+export function isQueueItemHiddenInView(item: UnifiedItem, hiddenOutputIds: ReadonlySet<string>): boolean {
+  return isHistoryEntryData(item.data)
+    ? isHiddenQueueHistoryItem(item.data, hiddenOutputIds)
+    : isQueueItemHidden(item);
+}
+
+export function isHiddenQueueHistoryItem(
+  item: Pick<HistoryImageItem, 'hidden' | 'hiddenOutput' | 'outputs'>, hiddenOutputIds: ReadonlySet<string>,
+): boolean {
+  return Boolean(item.hidden || item.hiddenOutput)
+    || hasHiddenOutput(item.outputs?.images ?? [], hiddenOutputIds);
 }
 
 // Above this many queued jobs the Pending block is taller than the screen on a

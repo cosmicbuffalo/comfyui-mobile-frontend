@@ -77,6 +77,14 @@ describe('visibleRunCount', () => {
     ).toBe(4);
   });
 
+  it('leaves out loaded runs hidden only by an output', () => {
+    const image = { filename: 'a.png', subfolder: '', type: 'output' };
+    const history = [{ hidden: true, outputs: { images: [image] } }, { outputs: { images: [image] } }, { hiddenOutput: true }, {}];
+    const counts = { history, historyTotal: 120, historyHiddenTotal: 40, hiddenOutputIds: new Set(['output/a.png']) };
+    expect(visibleRunCount({ ...counts, showHidden: false })).toBe(78);
+    expect(visibleRunCount({ ...counts, showHidden: true })).toBe(120);
+  });
+
   it('never reports a negative count when the tally outruns the total', () => {
     expect(
       visibleRunCount({

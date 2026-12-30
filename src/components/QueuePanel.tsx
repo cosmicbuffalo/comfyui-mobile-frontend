@@ -17,7 +17,7 @@ import { QueueToast } from './QueuePanel/QueueToast';
 import {
   compareUnifiedQueueItems,
   getBatchSources,
-  isQueueItemHidden,
+  isQueueItemHiddenInView,
   isPendingSectionCollapsed,
   shouldLatchPendingAutoCollapse,
 } from './QueuePanel/queueUtils';
@@ -69,6 +69,8 @@ export const QueuePanel = memo(function QueuePanel({ visible, onImageClick }: Qu
   const discardRecoverableJobs = useQueueStore((s) => s.discardRecoverableJobs);
   const fetchQueueMetadata = useQueueStore((s) => s.fetchQueueMetadata);
   const hydrateFileState = useOutputsStore((s) => s.hydrateFileState);
+  const hiddenOutputs = useOutputsStore((s) => s.hiddenIds);
+  const hiddenOutputIds = useMemo(() => new Set(hiddenOutputs), [hiddenOutputs]);
   const pendingCollapsedOverride = useQueueStore((s) => s.pendingCollapsedOverride);
   const setPendingCollapsed = useQueueStore((s) => s.setPendingCollapsed);
   const clearPendingCollapsedOverride = useQueueStore((s) => s.clearPendingCollapsedOverride);
@@ -374,8 +376,8 @@ export const QueuePanel = memo(function QueuePanel({ visible, onImageClick }: Qu
   const unifiedList = useMemo(
     () => showHidden
       ? allUnifiedList
-      : allUnifiedList.filter((item) => !isQueueItemHidden(item)),
-    [allUnifiedList, showHidden],
+      : allUnifiedList.filter((item) => !isQueueItemHiddenInView(item, hiddenOutputIds)),
+    [allUnifiedList, showHidden, hiddenOutputIds],
   );
 
   const pendingCount = useMemo(

@@ -5,6 +5,7 @@ import { ImageViewer } from '@/components/ImageViewer';
 import { deleteFile } from '@/api/client';
 import type { HistoryEntry } from '@/hooks/useHistory';
 import { useShowHiddenStore } from '@/hooks/useShowHidden';
+import { buildViewerImages, type ViewerImage } from '@/utils/viewerImages';
 import { HIDDEN_WORKFLOW_EXTRA_DATA_KEY } from '@/utils/workflowHidden';
 
 const mocks = vi.hoisted(() => {
@@ -62,6 +63,7 @@ const mocks = vi.hoisted(() => {
     },
     outputsState: {
       favorites: [] as string[],
+      hiddenIds: [] as string[],
       toggleFavorite: vi.fn(),
     },
     navigationState: {
@@ -1025,5 +1027,78 @@ describe('follow queue and hidden workflows', () => {
     await render();
 
     expect(filenamesOffered().has('secret.png')).toBe(true);
+  });
+
+  describe('switching hidden files off with the viewer open', () => {
+    const openOn = (index: number) => {
+      const secret = makeHistoryEntry('hidden-run', 'secret.png');
+      secret.hidden = true;
+      const entries = [makeHistoryEntry('run-a', 'a.png'), secret, makeHistoryEntry('run-b', 'b.png')];
+      mocks.historyState.history = entries;
+      mocks.workflowState.followQueue = false;
+      mocks.viewerState.viewerImages = buildViewerImages(entries);
+      mocks.viewerState.viewerIndex = index;
+      useShowHiddenStore.setState({ showHidden: true });
+    };
+    const shown = () => (mocks.viewerState.viewerImages as ViewerImage[]).map((i) => i.filename);
+
+    it('drops a hidden image that was on screen', async () => {
+      openOn(1);
+      await render();
+      expect(shown()).toEqual(['a.png', 'secret.png', 'b.png']);
+
+      await act(async () => { useShowHiddenStore.setState({ showHidden: false }); });
+      expect(shown()).toEqual(['a.png', 'b.png']);
+      expect(mocks.viewerState.viewerIndex).toBe(1);
+    });
+
+    it('stays on a visible image when a hidden one before it goes', async () => {
+      openOn(2);
+      await render();
+      await act(async () => { useShowHiddenStore.setState({ showHidden: false }); });
+      expect(shown()[mocks.viewerState.viewerIndex]).toBe('b.png');
+    });
+
+    it('drops a hidden file opened from the input picker', async () => {
+      openOn(0);
+      mocks.historyState.history = [];
+      mocks.viewerState.viewerImages = ['open.png', 'secret.png'].map((name) => ({
+        src: name,
+        filename: name,
+        file: { id: `input/${name}`, name, type: 'image', hidden: name === 'secret.png' },
+      }));
+      await render();
+      await act(async () => { useShowHiddenStore.setState({ showHidden: false }); });
+      expect(shown()).toEqual(['open.png']);
+    });
+
+    it('drops a run whose output or folder was hidden after it finished', async () => {
+      openOn(0);
+      mocks.historyState.history = [makeHistoryEntry('run-a', 'a.png'), makeHistoryEntry('run-b', 'b.png')];
+      mocks.viewerState.viewerImages = buildViewerImages(mocks.historyState.history as HistoryEntry[]);
+      mocks.outputsState.hiddenIds = ['output/a.png'];
+      try {
+        await render();
+        expect(shown()).toEqual(['a.png', 'b.png']);
+        await act(async () => { useShowHiddenStore.setState({ showHidden: false }); });
+        expect(shown()).toEqual(['b.png']);
+      } finally {
+        mocks.outputsState.hiddenIds = [];
+      }
+    });
+
+    it('closes when nothing is left to show', async () => {
+      openOn(1);
+      mocks.viewerState.viewerImages = [mocks.viewerState.viewerImages[1]];
+      mocks.viewerState.viewerIndex = 0;
+      // Older visible runs would otherwise be appended after it.
+      mocks.historyState.history = [mocks.historyState.history[1]];
+      const onClose = vi.fn();
+      await act(async () => { root.render(<ImageViewer onClose={onClose} />); });
+      expect(onClose).not.toHaveBeenCalled();
+      await act(async () => { useShowHiddenStore.setState({ showHidden: false }); });
+      expect(onClose).toHaveBeenCalled();
+      expect(shown()).toEqual([]);
+    });
   });
 });

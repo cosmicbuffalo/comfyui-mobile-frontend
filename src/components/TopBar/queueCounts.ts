@@ -1,13 +1,17 @@
+import { isHiddenQueueHistoryItem } from '@/components/QueuePanel/queueUtils';
+import type { HistoryImageItem } from '@/utils/viewerImages';
 
 interface RunCountInputs {
   showHidden: boolean;
   /** The loaded page of history — a window onto the server-side total. */
-  history: readonly { hidden?: boolean }[];
+  history: readonly Pick<HistoryImageItem, 'hidden' | 'hiddenOutput' | 'outputs'>[];
   /** Server-side total across all of history; null when unavailable. */
   historyTotal: number | null;
   /** How many of `historyTotal` are runs of a hidden workflow; null when the
    *  server doesn't report it. */
   historyHiddenTotal: number | null;
+  /** Files and folders marked hidden in Outputs. */
+  hiddenOutputIds?: ReadonlySet<string>;
 }
 
 /**
@@ -24,16 +28,23 @@ interface RunCountInputs {
  * So it's the server's tally or nothing. Without one — an older server, or one
  * not yet restarted onto this version — fall back to counting the loaded page,
  * which is the population the list is drawn from anyway.
+ *
+ * The tally leaves out runs hidden only by an output, so those are taken off
+ * for the loaded page, and the rest as their pages load.
  */
 export function visibleRunCount({
   showHidden,
   history,
   historyTotal,
   historyHiddenTotal,
+  hiddenOutputIds = new Set(),
 }: RunCountInputs): number {
   if (showHidden) return historyTotal ?? history.length;
   if (historyTotal == null || historyHiddenTotal == null) {
-    return history.filter((entry) => !entry.hidden).length;
+    return history.filter((entry) => !isHiddenQueueHistoryItem(entry, hiddenOutputIds)).length;
   }
-  return Math.max(0, historyTotal - historyHiddenTotal);
+  const hiddenByOutput = history.filter(
+    (entry) => !entry.hidden && isHiddenQueueHistoryItem(entry, hiddenOutputIds),
+  ).length;
+  return Math.max(0, historyTotal - historyHiddenTotal - hiddenByOutput);
 }

@@ -11,7 +11,8 @@ import { useShowHiddenStore } from '@/hooks/useShowHidden';
 import { HIDDEN_WORKFLOW_EXTRA_DATA_KEY } from '@/utils/workflowHidden';
 import { useOverallProgress } from '@/hooks/useOverallProgress';
 import { useHistoryWorkflowByFileId } from '@/hooks/useHistoryWorkflowByFileId';
-import { getHistoryImageFileId, type ViewerImage } from '@/utils/viewerImages';
+import { getHistoryImageFileId, hasHiddenOutput, type ViewerImage } from '@/utils/viewerImages';
+import { isHiddenQueueHistoryItem } from '@/components/QueuePanel/queueUtils';
 import { buildQueueViewerImages } from '@/components/QueuePanel/queueViewerImages';
 import { deleteFile, type FileItem } from '@/api/client';
 import { shareOrDownloadFile } from '@/utils/downloads';
@@ -78,6 +79,8 @@ export function ImageViewer({ onClose }: ImageViewerProps) {
   const removeOutputImages = useHistoryStore((s) => s.removeOutputImages);
   const favorites = useOutputsStore((s) => s.favorites);
   const rejected = useOutputsStore((s) => s.rejected);
+  const hiddenOutputs = useOutputsStore((s) => s.hiddenIds);
+  const hiddenOutputIds = useMemo(() => new Set(hiddenOutputs), [hiddenOutputs]);
   const showHidden = useShowHiddenStore((s) => s.showHidden);
   const favoriteItem = useOutputsStore((s) => s.favoriteItem);
   const unfavoriteItem = useOutputsStore((s) => s.unfavoriteItem);
@@ -207,7 +210,7 @@ export function ImageViewer({ onClose }: ImageViewerProps) {
   }, [followQueueActive, open, history, livePromptOutputs, running, pending, promptToSession, activeSessionId]);
 
   /**
-   * Prompts belonging to a hidden workflow.
+   * Prompts belonging to a hidden workflow, or with an output hidden since.
    *
    * Follow mode and the history gallery are built straight from the history and
    * live-output stores, not from the queue panel's list — so the panel filtering
@@ -223,15 +226,19 @@ export function ImageViewer({ onClose }: ImageViewerProps) {
       if (entry.extra?.[HIDDEN_WORKFLOW_EXTRA_DATA_KEY] === true) ids.add(entry.prompt_id);
     }
     for (const item of history) {
-      if (item.hidden && item.prompt_id) ids.add(item.prompt_id);
+      if (isHiddenQueueHistoryItem(item, hiddenOutputIds) && item.prompt_id) ids.add(item.prompt_id);
+    }
+    // A run that has just finished is not in the history yet.
+    for (const [promptId, outputs] of Object.entries(livePromptOutputs)) {
+      if (hasHiddenOutput(outputs, hiddenOutputIds)) ids.add(promptId);
     }
     return ids;
-  }, [showHidden, running, pending, history]);
+  }, [showHidden, running, pending, history, livePromptOutputs, hiddenOutputIds]);
 
   /** The history this viewer may browse, with hidden runs left out. */
   const visibleHistory = useMemo(
-    () => (showHidden ? history : history.filter((item) => !item.hidden)),
-    [showHidden, history],
+    () => (showHidden ? history : history.filter((item) => !hiddenPromptIds.has(item.prompt_id))),
+    [showHidden, history, hiddenPromptIds],
   );
 
   // The active session's just-finished outputs (newest first), built from the
@@ -410,6 +417,33 @@ export function ImageViewer({ onClose }: ImageViewerProps) {
     setLoadNodeTarget(null);
     setLoadNodeOpen(false);
   }, [open]);
+
+  // The list on screen was built when the viewer opened, so hidden files being
+  // switched off (by hand, or by the wait running out while the app was away)
+  // has to take the hidden ones out of it, the way the outputs panel does for
+  // its own viewer. Runs before the follow-queue jump below, whose list is
+  // already filtered and wins when both apply.
+  useEffect(() => {
+    if (!open || showHidden) return;
+    const survives = (item: ViewerImage) => (
+      !item.file?.hidden && !(item.promptId && hiddenPromptIds.has(item.promptId))
+    );
+    if (images.every(survives)) return;
+    const next = images.filter(survives);
+    if (next.length === 0) {
+      setViewerState({ viewerImages: [], viewerIndex: 0 });
+      onClose();
+      return;
+    }
+    const survivedBefore = images.slice(0, Math.max(0, index)).filter(survives).length;
+    const currentSurvives = index >= 0 && images[index] !== undefined && survives(images[index]);
+    setViewerState({
+      viewerImages: next,
+      viewerIndex: Math.min(survivedBefore, next.length - 1),
+      // Zoom belongs to the image that was being looked at.
+      ...(currentSurvives ? {} : { viewerScale: 1, viewerTranslate: { x: 0, y: 0 } }),
+    });
+  }, [open, showHidden, hiddenPromptIds, images, index, onClose, setViewerState]);
 
   // Auto-jump to this tab's newest output as the queue progresses. On the
   // !active → active transition we only seed the ref (don't yank to whatever is

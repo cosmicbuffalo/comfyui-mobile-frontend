@@ -15,6 +15,7 @@ import { useNavigationStore } from './hooks/useNavigation';
 import { useAppMenuStore } from './hooks/useAppMenu';
 import { useImageViewerStore } from './hooks/useImageViewer';
 import { useQueueStore } from './hooks/useQueue';
+import { isHiddenQueueHistoryItem } from '@/components/QueuePanel/queueUtils';
 import { useHistoryStore } from './hooks/useHistory';
 import { useSwipeNavigation } from './hooks/useSwipeNavigation';
 import { useTrackpadSwipeNavigation } from './hooks/useTrackpadSwipeNavigation';
@@ -379,10 +380,11 @@ function App() {
     // pressing Follow Queue landed on the newest generation whether or not its
     // workflow was one the user had tucked away.
     const showHiddenNow = useShowHiddenStore.getState().showHidden;
+    const hiddenOutputIds = new Set(useOutputsStore.getState().hiddenIds);
     const { previewVisibility, previewVisibilityDefault } = useQueueStore.getState();
     const allImages = buildQueueViewerImages(
       useHistoryStore.getState().history.filter(
-        (item) => showHiddenNow || !item.hidden,
+        (item) => showHiddenNow || !isHiddenQueueHistoryItem(item, hiddenOutputIds),
       ),
       { previewVisibility, previewVisibilityDefault, alt: 'Generation' },
     );

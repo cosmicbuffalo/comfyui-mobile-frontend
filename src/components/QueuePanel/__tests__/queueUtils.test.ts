@@ -6,6 +6,7 @@ import {
   getDisplayableQueueOutputs,
   getPromptInputImages,
   isQueueItemHidden,
+  isQueueItemHiddenInView,
   isPendingSectionCollapsed,
   shouldLatchPendingAutoCollapse,
   preserveQueueImageOrder,
@@ -55,6 +56,25 @@ describe('queueUtils', () => {
     expect(isQueueItemHidden(hiddenHistory)).toBe(true);
     expect(isQueueItemHidden(hiddenPending)).toBe(true);
     expect(isQueueItemHidden(visiblePending)).toBe(false);
+  });
+
+  it('hides a finished run once any of its outputs is hidden, directly or by folder', () => {
+    const run: UnifiedItem = {
+      id: 'done-run',
+      status: 'done',
+      data: {
+        prompt_id: 'done-run',
+        timestamp: 1,
+        outputs: { images: [output('a.png', 'output', 'batch'), output('b.png', 'output', 'batch'), output('p.png', 'temp')] },
+        prompt: {},
+      },
+    };
+
+    expect(isQueueItemHiddenInView(run, new Set())).toBe(false);
+    expect(isQueueItemHiddenInView(run, new Set(['output/batch/b.png']))).toBe(true);
+    expect(isQueueItemHiddenInView(run, new Set(['output/batch']))).toBe(true);
+    expect(isQueueItemHiddenInView(run, new Set(['output/batc', 'output/other/a.png', 'temp/p.png']))).toBe(false);
+    expect(isQueueItemHiddenInView({ ...run, data: { ...run.data, hiddenOutput: true } } as UnifiedItem, new Set())).toBe(true);
   });
 
   it('shows pending above running with the next-to-run prompt at the pending bottom', () => {
