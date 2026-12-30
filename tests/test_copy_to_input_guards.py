@@ -115,7 +115,7 @@ async def test_overwrite_cannot_clobber_another_accounts_input(
 
 
 @pytest.mark.asyncio
-async def test_overwriting_your_own_earlier_copy_still_works(copy_env, monkeypatch):
+async def test_your_own_earlier_copy_is_kept_beside_the_new_one(copy_env, monkeypatch):
     out_dir, in_dir, _ = copy_env
     (out_dir / "again.png").write_bytes(b"v2")
     (in_dir / "again.png").write_bytes(b"v1")
@@ -127,7 +127,9 @@ async def test_overwriting_your_own_earlier_copy_still_works(copy_env, monkeypat
     response = await aliases.api_copy_file_to_input(
         _request(path="again.png", overwrite=True))
     assert response.status == 200
-    assert (in_dir / "again.png").read_bytes() == b"v2"
+    assert json.loads(response.body)["name"] == "again_1.png"
+    assert (in_dir / "again.png").read_bytes() == b"v1"
+    assert (in_dir / "again_1.png").read_bytes() == b"v2"
 
 
 @pytest.mark.asyncio
