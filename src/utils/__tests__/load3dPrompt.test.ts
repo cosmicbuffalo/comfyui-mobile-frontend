@@ -151,6 +151,21 @@ describe('3D viewport prompt values', () => {
     expect(value).toBe('');
   });
 
+  it('only replaces an authored camera when all instances agree, including cached captures', async () => {
+    vi.mocked(capture.createCaptureRenderer).mockReturnValue({ dispose() {}, forceContextLoss() {} } as never);
+    vi.mocked(capture.captureViews).mockResolvedValue({ scene: 'data:,s', mask: 'data:,m', normal: 'data:,n' });
+    const inner = node(2, 'Load3D', { 'Camera Config': { fov: 45, state: SAVED } });
+    const nested = { ...workflow(node(5, 'sg'), node(6, 'sg'), node(7, 'sg')),
+      definitions: { subgraphs: [{ id: 'sg', nodes: [inner] }] } } as unknown as Workflow;
+    const view = (width: number) => entry('Load3D', { image: '', model_file: '3d/a.stl', width });
+    for (const width of [512, 512, 256]) {
+      const prompt = { '5:2': view(256), '6:2': view(width), '7:2': view(256) };
+      const writes = await applyViewportValues(prompt, nested, nodeTypes);
+      if (width === 512) expect(writeCameraConfigs(nested, writes)).toBe(nested);
+      else expect(writes.get('sg|2')).toMatchObject({ state: { aspect: 0.25 } });
+    }
+  });
+
   it('records the camera on a node inside a subgraph', async () => {
     const inner = node(2, 'Preview3DAdvanced');
     const nested = { ...workflow(node(5, 'sg')), definitions: { subgraphs: [{ id: 'sg', nodes: [inner] }] } } as unknown as Workflow;

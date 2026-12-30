@@ -1359,7 +1359,7 @@ describe('orphaned closed-tab run routing', () => {
       originalWorkflow: viewer(),
       activeSessionId: 'active',
       parkedSessions: { parked: { ...state, workflow: viewer(), originalWorkflow: viewer(), expandedNodeIdMap: {}, expandedNodePathMap: {} } as never },
-      promptToSession: { mine: 'active', theirs: 'parked' },
+      promptToSession: { mine: 'active', theirs: 'parked', varied: 'active' },
     }));
     await mount();
     const output = { '3d': [{ filename: 'm.glb', subfolder: '', type: 'temp' }] };
@@ -1367,6 +1367,11 @@ describe('orphaned closed-tab run routing', () => {
 
     await fire({ type: 'executed', data: { node: '9', prompt_id: 'desktop', output } });
     expect(file(useWorkflowStore.getState())).toBeUndefined();
+
+    useQueueStore.getState().recordQueuedPrompt('varied', { prompt: {}, client_id: 'test' }, { variation: true });
+    await fire({ type: 'executed', data: { node: '9', prompt_id: 'varied', output } });
+    expect(file(useWorkflowStore.getState())).toBeUndefined();
+    expect(useWorkflowStore.getState().originalWorkflow).toEqual(viewer());
 
     await fire({ type: 'executed', data: { node: '9', prompt_id: 'theirs', output } });
     expect(file(useWorkflowStore.getState().parkedSessions.parked)).toBe('m.glb');

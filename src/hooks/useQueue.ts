@@ -61,6 +61,7 @@ export interface ShadowQueueJob {
   status: 'pending' | 'running';
   queuedAt: number;
   sessionId?: string | null;
+  variation?: boolean;
 }
 
 export interface QueueState {
@@ -161,7 +162,7 @@ export interface QueueState {
   recordQueuedPrompt: (
     promptId: string,
     request: api.PromptQueueRequest,
-    options?: { number?: number; outputsToExecute?: string[]; sessionId?: string | null },
+    options?: { number?: number; outputsToExecute?: string[]; sessionId?: string | null; variation?: boolean },
   ) => void;
   markPromptCompleted: (promptId: string) => void;
   detectRecoverableJobs: (completedPromptIds?: Iterable<string>) => string[];
