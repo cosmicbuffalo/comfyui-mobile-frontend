@@ -93,5 +93,17 @@ describe('deleting an Outputs selection', () => {
     expect(useOutputsStore.getState().getDisplayedFiles().map((item) => item.name)).not.toContain('keepsakes');
     await openConfirmation(['output/keepsakes', 'output/a.png']);
     expect(document.body.textContent).toContain('including all contents of the selected folder');
+    await act(async () => button('Delete').click());
+    expect(vi.mocked(deleteFile).mock.calls).toEqual([['keepsakes', 'output', false], ['a.png', 'output', true]]);
+  });
+
+  it('lets no folder be deleted that the confirmation did not know of', async () => {
+    vi.mocked(deleteFile).mockImplementation(async (path, _source, fileOnly) => {
+      if (path === 'tucked-away' && fileOnly) throw new Error('This is a folder');
+    });
+    await openConfirmation(['output/tucked-away', 'output/a.png']);
+    await act(async () => button('Delete').click());
+    expect(vi.mocked(deleteFile).mock.calls).toEqual([['tucked-away', 'output', true], ['a.png', 'output', true]]);
+    expect(useOutputsStore.getState().selectedIds).toEqual(['output/tucked-away']);
   });
 });

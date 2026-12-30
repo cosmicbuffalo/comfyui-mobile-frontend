@@ -85,9 +85,9 @@ def install(monkeypatch, node):
     monkeypatch.setattr(mobile_auth, '_resolve', lambda: api)
 
 
-def delete(path):
+def delete(path, **options):
     async def body():
-        return {'path': path, 'source': 'output'}
+        return {'path': path, 'source': 'output', **options}
     return asyncio.run(routes.api_delete_file(SimpleNamespace(json=body))).status
 
 
@@ -145,3 +145,12 @@ def test_a_disabled_gate_releases_nothing(output, monkeypatch):
     install(monkeypatch, node)
     assert delete('one.png') == 200
     assert node.released == []
+
+
+def test_a_folder_is_refused_when_only_a_file_was_confirmed(output, monkeypatch):
+    node = FakeNode()
+    install(monkeypatch, node)
+    assert delete('batch', fileOnly=True) == 409
+    assert (output / 'batch' / 'deep' / 'b.png').exists()
+    assert node.released == []
+    assert delete('one.png', fileOnly=True) == 200

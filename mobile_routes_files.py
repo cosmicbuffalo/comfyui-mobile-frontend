@@ -158,6 +158,8 @@ async def api_delete_file(request):
         # (including generation progress websockets).
         if not os.path.exists(target_path):
             return False
+        if data.get('fileOnly') and os.path.isdir(target_path):
+            return None
         removal_plan = _mobile_file_state.plan_remove_path(
             _delete_state_path,
             source,
@@ -206,6 +208,8 @@ async def api_delete_file(request):
         return True
 
     deleted = await loop.run_in_executor(None, _delete_target)
+    if deleted is None:
+        return web.json_response({"error": "This is a folder"}, status=409)
     if deleted:
         return web.json_response({"success": True})
     return web.json_response({"error": "File not found"}, status=404)

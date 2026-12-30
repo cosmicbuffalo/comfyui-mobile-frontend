@@ -896,7 +896,9 @@ export const OutputsPanel = memo(function OutputsPanel({ visible }: { visible: b
       const ids = [...selectedIds];
       const pathOf = (id: string) => (id.startsWith(prefix) ? id.slice(prefix.length) : id);
       // Settled, so one refused file does not hide what the others did.
-      const results = await settleWithConcurrency(ids, BULK_DELETE_CONCURRENCY, (id) => deleteFile(pathOf(id), source));
+      const results = await settleWithConcurrency(ids, BULK_DELETE_CONCURRENCY, (id) =>
+        // The dialog warned about the folders it knew of, so no other may go.
+        deleteFile(pathOf(id), source, !selectionDeleteCounts.folderIds.has(id)));
       const deletedIds = ids.filter((_, i) => results[i].status === 'fulfilled');
       const failed = ids.length - deletedIds.length;
       if (deletedIds.length > 0) {
@@ -962,11 +964,11 @@ export const OutputsPanel = memo(function OutputsPanel({ visible }: { visible: b
   const selectionDeleteCounts = useMemo(() => {
     const byId = new Map(files.map((f) => [f.id, f]));
     displayedFiles.forEach((f) => byId.set(f.id, f));
-    let folders = 0;
+    const folderIds = new Set<string>();
     for (const id of selectedIds) {
-      if (byId.get(id)?.type === 'folder') folders += 1;
+      if (byId.get(id)?.type === 'folder') folderIds.add(id);
     }
-    return { folders, files: selectedIds.length - folders };
+    return { folderIds, folders: folderIds.size, files: selectedIds.length - folderIds.size };
   }, [displayedFiles, files, selectedIds]);
 
   const handleHideSelection = () => {
