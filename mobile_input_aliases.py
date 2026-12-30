@@ -158,54 +158,57 @@ def ensure_aliases(
                     raise PermissionError("Input file not found")
         result: dict[str, str] = {}
         changed = False
-        for relative_path in normalized_paths:
-            if "/" not in relative_path and relative_path.startswith(ALIAS_PREFIX):
-                result[relative_path] = relative_path
-                continue
-
-            source_path = _resolve_input_path(input_dir, relative_path)
-            if not os.path.isfile(source_path):
-                previous = _existing_alias_for_previous_path(aliases, input_dir, relative_path)
-                if previous:
-                    result[relative_path] = previous
+        try:
+            for relative_path in normalized_paths:
+                if "/" not in relative_path and relative_path.startswith(ALIAS_PREFIX):
+                    result[relative_path] = relative_path
                     continue
-                raise FileNotFoundError(f"Input file not found: {relative_path}")
-            source_stat = os.stat(source_path)
-            existing, repoint = _existing_alias_for_source(
-                aliases, input_dir, relative_path, source_path, source_stat
-            )
-            if existing:
-                if repoint:
-                    aliases[existing]["sourcePath"] = relative_path
-                    changed = True
-                result[relative_path] = existing
-                continue
 
-            extension = os.path.splitext(relative_path)[1].lower()
-            while True:
-                alias = f"{ALIAS_PREFIX}{secrets.token_hex(8)}{extension}"
-                alias_path = _resolve_input_path(input_dir, alias)
-                if not os.path.exists(alias_path):
-                    break
-            try:
-                os.link(source_path, alias_path)
-            except OSError as error:
-                raise OSError(
-                    f"Unable to create a hard-link input alias for {relative_path}: {error.strerror}"
-                ) from error
-            aliases[alias] = {
-                "sourcePath": relative_path,
-                "device": source_stat.st_dev,
-                "inode": source_stat.st_ino,
-                "createdAt": _now_ms(),
-            }
-            result[relative_path] = alias
-            changed = True
+                source_path = _resolve_input_path(input_dir, relative_path)
+                if not os.path.isfile(source_path):
+                    previous = _existing_alias_for_previous_path(aliases, input_dir, relative_path)
+                    if previous:
+                        result[relative_path] = previous
+                        continue
+                    raise FileNotFoundError(f"Input file not found: {relative_path}")
+                source_stat = os.stat(source_path)
+                existing, repoint = _existing_alias_for_source(
+                    aliases, input_dir, relative_path, source_path, source_stat
+                )
+                if existing:
+                    if repoint:
+                        aliases[existing]["sourcePath"] = relative_path
+                        changed = True
+                    result[relative_path] = existing
+                    continue
 
-        if changed:
-            cache["updatedAt"] = _now_ms()
-            _save(cache_path, cache)
-        return result
+                extension = os.path.splitext(relative_path)[1].lower()
+                while True:
+                    alias = f"{ALIAS_PREFIX}{secrets.token_hex(8)}{extension}"
+                    alias_path = _resolve_input_path(input_dir, alias)
+                    if not os.path.exists(alias_path):
+                        break
+                try:
+                    os.link(source_path, alias_path)
+                except OSError as error:
+                    raise OSError(
+                        f"Unable to create a hard-link input alias for {relative_path}: {error.strerror}"
+                    ) from error
+                aliases[alias] = {
+                    "sourcePath": relative_path,
+                    "device": source_stat.st_dev,
+                    "inode": source_stat.st_ino,
+                    "createdAt": _now_ms(),
+                }
+                result[relative_path] = alias
+                changed = True
+        finally:
+            # A missing file ends the batch, but the links made so far exist.
+            if changed:
+                cache["updatedAt"] = _now_ms()
+                _save(cache_path, cache)
+        # Answer in the spelling asked for, such as one with Windows separators.
+        return {raw: result[normalize_rel_path(raw)] for raw in paths}
 
 
 def known_aliases(cache_path: str) -> set[str]:

@@ -140,7 +140,9 @@ export async function copyFileToInput(
   return response.json();
 }
 
-export class InputFileNotFoundError extends Error {}
+/** The server's answer to a value that names no input file. */
+export class NotAnInputFileError extends Error {}
+export class InputFileNotFoundError extends NotAnInputFileError {}
 
 export async function createInputAliases(paths: string[]): Promise<Record<string, string>> {
   if (paths.length === 0) return {};
@@ -158,6 +160,7 @@ export async function createInputAliases(paths: string[]): Promise<Record<string
       || (response.status === 400 && message.startsWith('Input file not found: '))) {
       throw new InputFileNotFoundError(message);
     }
+    if (response.status === 400) throw new NotAnInputFileError(message);
     throw new Error(message);
   }
   const data = await response.json() as { aliases?: Record<string, string> };
@@ -592,11 +595,12 @@ export class FileStateError extends Error {
   }
 }
 
-export async function deleteFile(path: string, source: AssetSource = 'output'): Promise<void> {
+/** With `fileOnly` the server refuses a path that turns out to be a folder. */
+export async function deleteFile(path: string, source: AssetSource = 'output', fileOnly = false): Promise<void> {
   const response = await fetch(`/mobile/api/files`, {
     method: 'DELETE',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path, source })
+    body: JSON.stringify({ path, source, ...(fileOnly && { fileOnly }) })
   });
   if (response.ok) return;
   const error = await response.json().catch(() => ({}));

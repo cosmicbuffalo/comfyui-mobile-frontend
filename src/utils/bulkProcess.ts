@@ -51,6 +51,8 @@ export function cloneWithImage(
   // The picker names one loader in a definition, so the choice applies to
   // every instance, including those that fall back to the interior widget.
   for (const slot of fileWidgetSources(clone, nodeTypes, { ...target, node }, 'image', widgetIndex)) {
+    // Hiding paths also visits values that never reach this loader.
+    if (!slot.feeds) continue;
     const values = slot.node.widgets_values ?? [];
     if (Array.isArray(values)) values[slot.widgetIndex] = imageValue;
     else values[slot.name] = imageValue;

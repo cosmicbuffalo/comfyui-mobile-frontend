@@ -5,6 +5,8 @@ import { BulkProcessModal } from '@/components/modals/BulkProcessModal';
 import { loadUserWorkflow, type FileItem } from '@/api/client';
 import { useGenerationSettingsStore } from '@/hooks/useGenerationSettings';
 import { useWorkflowStore } from '@/hooks/useWorkflow';
+import { buildPromptFromWorkflow } from '../buildPromptFromWorkflow';
+import { fileWidgetSources } from '../fileWidgetSources';
 import { node, workflow } from './helpers/savedValues';
 import type { NodeTypes, Workflow, WorkflowNode } from '@/api/types';
 import {
@@ -240,4 +242,132 @@ it('uses the renumbered inner id for the bulk viewport and embedded workflow', a
   const inner = request.extra_data.extra_pnginfo.workflow.definitions.subgraphs[0].nodes[0];
   expect.soft(inner.id).toBe(101);
   expect(request.prompt['2:101'].inputs.viewport_state.camera_info).toBeDefined();
+});
+
+it('changes only the chosen loader when another shares its Primitive', () => {
+  const types = {
+    LoadImage: { name: 'LoadImage', input: { required: { image: [['own.png', 'reference.png', 'batch.png'], { image_upload: true }] } }, output: ['IMAGE'] },
+  } as unknown as NodeTypes;
+  const at = (id: number, type: string, rest: object) => ({ id, type, pos: [0, 0], size: [1, 1], flags: {}, order: 0, mode: 0, properties: {}, inputs: [], outputs: [], widgets_values: [], ...rest });
+  const loader = (id: number, image: string, link: number) => at(id, 'LoadImage', {
+    widgets_values: [image, 'image'], inputs: [{ name: 'image', type: 'COMBO', link, widget: { name: 'image' } }],
+  });
+  // A Primitive's value does not cross the reroute, so node 3 runs its own image.
+  const graph = {
+    last_node_id: 4, last_link_id: 3, groups: [], config: {}, version: 0.4,
+    nodes: [
+      at(1, 'PrimitiveNode', { widgets_values: ['reference.png', 'fixed', ''], outputs: [{ name: 'COMBO', type: 'COMBO', links: [1, 2] }] }),
+      at(2, 'Reroute', { inputs: [{ name: '', type: '*', link: 1 }], outputs: [{ name: '', type: 'COMBO', links: [3] }] }),
+      loader(3, 'own.png', 3), loader(4, 'reference.png', 2),
+    ],
+    links: [[1, 1, 0, 2, 0, 'COMBO'], [2, 1, 0, 4, 0, 'COMBO'], [3, 2, 0, 3, 0, 'COMBO']],
+  } as unknown as Workflow;
+  const clone = cloneWithImage(graph, types, { node: graph.nodes[2], subgraphId: null }, 'batch.png')!;
+  expect(buildPromptFromWorkflow(clone, types)).toMatchObject({
+    3: { inputs: { image: 'batch.png' } }, 4: { inputs: { image: 'reference.png' } },
+  });
+});
+
+describe('a loader fed through a subgraph', () => {
+  const types = {
+    LoadImage: { name: 'LoadImage', input: { required: { image: [['own.png', 'reference.png', 'batch.png'], { image_upload: true }] } }, output: ['IMAGE'] },
+    Value: { name: 'Value', input: { required: { value: ['STRING', {}] } }, output: ['STRING'], output_name: ['value'] },
+  } as unknown as NodeTypes;
+  const at = (id: number, type: string, values: unknown[], rest: object = {}) => ({ ...makeNode(id, type, values), ...rest });
+  const loader = (id: number, image: string, link: number) => at(id, 'LoadImage', [image, 'image'], {
+    inputs: [{ name: 'image', type: 'COMBO', link, widget: { name: 'image' } }],
+  });
+  const link = (id: number, from: number, to: number, type = 'COMBO') => ({ id, origin_id: from, origin_slot: 0, target_id: to, target_slot: 0, type });
+  const file = (nodes: object[], links: unknown[], definition: object) => ({
+    last_node_id: 9, last_link_id: 9, groups: [], config: {}, version: 0.4, nodes, links, definitions: { subgraphs: [definition] },
+  }) as unknown as Workflow;
+
+  it('leaves the outside loader alone when a reroute inside cuts the Primitive off', () => {
+    const graph = file([
+      at(1, 'PrimitiveNode', ['reference.png', 'fixed', ''], { outputs: [{ name: 'COMBO', type: 'COMBO', links: [1, 2] }] }),
+      at(2, 'inner', [], { inputs: [{ name: 'image', type: 'COMBO', link: 1 }] }),
+      loader(4, 'reference.png', 2),
+    ], [[1, 1, 0, 2, 0, 'COMBO'], [2, 1, 0, 4, 0, 'COMBO']], {
+      id: 'inner', name: 'inner', inputs: [{ id: 'i', name: 'image', type: 'COMBO', linkIds: [3] }], outputs: [],
+      nodes: [
+        at(5, 'Reroute', [], { inputs: [{ name: '', type: '*', link: 3 }], outputs: [{ name: '', type: 'COMBO', links: [4] }] }),
+        loader(3, 'own.png', 4),
+      ],
+      links: [link(3, -10, 5), link(4, 5, 3)],
+    });
+    const target = { node: graph.definitions!.subgraphs![0].nodes[1], subgraphId: 'inner' };
+    expect(buildPromptFromWorkflow(cloneWithImage(graph, types, target, 'batch.png')!, types)).toMatchObject({
+      '2:3': { inputs: { image: 'batch.png' } }, 4: { inputs: { image: 'reference.png' } },
+    });
+  });
+
+  it('does not change what a muted subgraph shares with a running loader', () => {
+    const graph = file([
+      at(1, 'Value', ['reference.png'], { outputs: [{ name: 'value', type: 'STRING', links: [1, 2] }] }),
+      at(2, 'inner', ['own.png'], { mode: 2, inputs: [{ name: 'image', type: 'COMBO', link: 1, widget: { name: 'image' } }] }),
+      loader(4, 'x.png', 2),
+    ], [[1, 1, 0, 2, 0, 'STRING'], [2, 1, 0, 4, 0, 'STRING']], {
+      id: 'inner', name: 'inner', inputs: [{ id: 'i', name: 'image', type: 'COMBO', linkIds: [3] }], outputs: [],
+      nodes: [loader(7, 'own.png', 3)], links: [link(3, -10, 7)],
+    });
+    const target = { node: graph.definitions!.subgraphs![0].nodes[0], subgraphId: 'inner' };
+    expect(buildPromptFromWorkflow(cloneWithImage(graph, types, target, 'batch.png')!, types)).toMatchObject({
+      1: { inputs: { value: 'reference.png' } },
+    });
+  });
+
+  const textGraph = (nodes: object[], links: unknown[], extra: object[] = []) => {
+    const graph = file(nodes, links, {
+      id: 'text', name: 'text',
+      inputs: [{ id: 'i', name: 'value', type: 'STRING', linkIds: [5] }], outputs: [{ id: 'o', name: 'value', type: 'STRING', linkIds: [6] }],
+      nodes: [at(7, 'Value', ['inner.png'], {
+        inputs: [{ name: 'value', type: 'STRING', link: 5, widget: { name: 'value' } }], outputs: [{ name: 'value', type: 'STRING', links: [6] }],
+      })],
+      links: [link(5, -10, 7, 'STRING'), link(6, 7, -20, 'STRING')],
+    });
+    graph.definitions!.subgraphs!.push(...extra as never[]);
+    return graph;
+  };
+  const textHost = (id: number, value: string, into: number | null, out: number[]) => at(id, 'text', [value], {
+    inputs: [{ name: 'value', type: 'STRING', link: into, widget: { name: 'value' } }],
+    outputs: [{ name: 'value', type: 'STRING', links: out }],
+  });
+
+  it('finds the text through two copies of one subgraph in a row', () => {
+    const graph = textGraph([textHost(1, 'own.png', null, [1]), textHost(2, 'unused.png', 1, [2]), loader(3, 'x.png', 2)],
+      [[1, 1, 0, 2, 0, 'STRING'], [2, 2, 0, 3, 0, 'STRING']]);
+    expect(buildPromptFromWorkflow(cloneWithImage(graph, types, { node: graph.nodes[2], subgraphId: null }, 'batch.png')!, types))
+      .toMatchObject({ '1:7': { inputs: { value: 'batch.png' } } });
+  });
+
+  it.each([2, 4])('does not change shared text through a rerouted subgraph with mode %s', (mode) => {
+    const graph = textGraph([
+      textHost(1, 'reference.png', null, [1, 2]),
+      at(2, 'inner', [], { mode, inputs: [{ name: 'image', type: 'COMBO', link: 1 }] }), loader(4, 'x.png', 2),
+    ], [[1, 1, 0, 2, 0, 'STRING'], [2, 1, 0, 4, 0, 'STRING']], [{
+      id: 'inner', name: 'inner', inputs: [{ id: 'i', name: 'image', type: 'COMBO', linkIds: [3] }], outputs: [],
+      nodes: [
+        at(5, 'Reroute', [], { inputs: [{ name: '', type: '*', link: 3 }], outputs: [{ name: '', type: 'COMBO', links: [4] }] }),
+        loader(3, 'own.png', 4),
+      ],
+      links: [link(3, -10, 5), link(4, 5, 3)],
+    }]);
+    const target = { node: graph.definitions!.subgraphs![1].nodes[1], subgraphId: 'inner' };
+    expect(buildPromptFromWorkflow(cloneWithImage(graph, types, target, 'batch.png')!, types))
+      .toMatchObject({ '1:7': { inputs: { value: 'reference.png' } } });
+  });
+
+  it('stops at a subgraph that holds itself', () => {
+    const graph = textGraph([textHost(1, 'own.png', null, [1]), loader(3, 'x.png', 1)], [[1, 1, 0, 3, 0, 'STRING']]);
+    graph.definitions!.subgraphs![0].nodes[0].type = 'text';
+    expect(fileWidgetSources(graph, types, { node: graph.nodes[1], subgraphId: null }, 'image', 0).length).toBeGreaterThan(0);
+  });
+
+  it("sets the subgraph's own text when that is what it passes on, and no other copy's", () => {
+    const graph = textGraph([textHost(1, 'own.png', null, [1]), textHost(2, 'reference.png', null, [2]), loader(3, 'x.png', 1), loader(4, 'y.png', 2)],
+      [[1, 1, 0, 3, 0, 'STRING'], [2, 2, 0, 4, 0, 'STRING']]);
+    expect(buildPromptFromWorkflow(cloneWithImage(graph, types, { node: graph.nodes[2], subgraphId: null }, 'batch.png')!, types)).toMatchObject({
+      '1:7': { inputs: { value: 'batch.png' } }, '2:7': { inputs: { value: 'reference.png' } },
+    });
+  });
 });

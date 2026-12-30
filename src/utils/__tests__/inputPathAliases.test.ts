@@ -3,6 +3,8 @@ import type { NodeTypes, Workflow } from "@/api/types";
 import {
   createFilePrefixAliases,
   createInputAliases,
+  InputFileNotFoundError,
+  NotAnInputFileError,
   resolveFilePrefixAliases,
   resolveInputAliases,
 } from "@/api/client";
@@ -88,10 +90,14 @@ const aliasesFor = (table: Record<string, string>) => async (paths: string[]) =>
 
 beforeEach(() => {
   vi.clearAllMocks();
-  vi.mocked(createInputAliases).mockImplementation(aliasesFor({
-    "private/photo.png": ".mi-deadbeef.png",
-    "private/fallthrough.png": ".mi-abcd.png",
-  }));
+  vi.mocked(createInputAliases).mockImplementation(async paths => {
+    // A promoted loader's leftover value often names a file that is gone.
+    if (paths.some(path => path.includes("stale"))) throw new InputFileNotFoundError("Input file not found");
+    return aliasesFor({
+      "private/photo.png": ".mi-deadbeef.png",
+      "private/fallthrough.png": ".mi-abcd.png",
+    })(paths);
+  });
   vi.mocked(createFilePrefixAliases).mockImplementation(aliasesFor({ "private/client/portrait": "mp-deadbeef" }));
   vi.mocked(resolveInputAliases).mockImplementation(aliasesFor({ ".mi-deadbeef.png": "private/photo.png" }));
   vi.mocked(resolveFilePrefixAliases).mockImplementation(aliasesFor({ "mp-deadbeef": "private/client/portrait" }));
@@ -326,7 +332,73 @@ describe("an image loader fed by another node", () => {
       [value("private/gone.png", [1, 2]), loader(1, 4), at(5, "ShowText", [""], { inputs: [{ name: "text", type: "STRING", widget: { name: "text" }, link: 2 }] })],
       [...direct, [2, 1, 0, 5, 0, "STRING"]],
     );
-    await expect(obfuscateWorkflowInputPaths(shared, types)).rejects.toThrow("Input file not found");
+    const saved = await obfuscateWorkflowInputPaths(shared, types);
+    expect(valuesOf(saved)).toMatchObject({ 1: "private/gone.png", 4: ".mi-aa.png" });
+  });
+
+  it.each([2, 4])("saves when a wired copy of a nested subgraph has mode %s and the inner leftover is gone", async mode => {
+    const input = (link: number | null) => [{ name: "image", type: "COMBO", link, widget: { name: "image" } }];
+    const nested = (id: string, node: object) => ({
+      id, name: id, inputs: [{ id: "i", name: "image", type: "COMBO", linkIds: [5] }], outputs: [], nodes: [node],
+      links: [{ id: 5, origin_id: -10, origin_slot: 0, target_id: 7, target_slot: 0, type: "COMBO" }],
+    });
+    const graph = file([
+      value("private/fed.png", [1]),
+      at(2, "Outer", ["private/fed.png"], { mode, inputs: input(1) }),
+      at(3, "Outer", ["private/own.png"], { inputs: input(null) }),
+    ], [[1, 1, 0, 2, 0, "STRING"]]);
+    graph.definitions = { subgraphs: [
+      nested("Outer", at(7, "Inner", ["private/own.png"], { inputs: input(5) })),
+      nested("Inner", at(7, "LoadImage", ["private/gone.png", "image"], { inputs: input(5) })),
+    ] } as unknown as Workflow["definitions"];
+    const saved = await obfuscateWorkflowInputPaths(graph, types);
+    expect(valuesOf(saved)).toMatchObject({ 1: ".mi-bb.png", 3: ".mi-aa.png" });
+  });
+
+  describe("by a node that is not a plain file name", () => {
+    const more = {
+      ...types,
+      LatestFile: { ...nodeTypes.LoadImage, name: "LatestFile", input: { required: { folder: ["STRING", {}] } }, input_order: { required: ["folder"] }, output: ["STRING"], output_name: ["path"] },
+    } as unknown as NodeTypes;
+    const latest = (folder: string) => file([at(1, "LatestFile", [folder], { outputs: [{ name: "path", type: "STRING", links: [1] }] }), loader(1)], direct);
+    const prompt = (folder: string) => ({
+      "1": { class_type: "LatestFile", inputs: { folder } }, "4": { class_type: "LoadImage", inputs: { image: ["1", 0] } },
+    });
+
+    it.each([
+      ["names no file", new InputFileNotFoundError("Input file not found")],
+      ["is no input path", new NotAnInputFileError("Input path escapes the input directory")],
+    ])("queues and saves when its one setting %s", async (_label, error) => {
+      vi.mocked(createInputAliases).mockImplementation(async paths => {
+        if (paths.includes("/renders")) throw error;
+        return { "private/own.png": ".mi-aa.png" };
+      });
+      expect((await obfuscateQueuedInputPaths(prompt("/renders"), latest("/renders"), more)).prompt).toEqual(prompt("/renders"));
+      expect(valuesOf(await obfuscateWorkflowInputPaths(latest("/renders"), more))).toEqual({ 1: "/renders", 4: ".mi-aa.png" });
+    });
+
+    it("still fails when the server does", async () => {
+      vi.mocked(createInputAliases).mockRejectedValue(new Error("offline"));
+      await expect(obfuscateWorkflowInputPaths(latest("renders"), more)).rejects.toThrow("offline");
+    });
+  });
+
+  it("leaves a value that also names the output as written in the run, and restores it in the file", async () => {
+    vi.mocked(createFilePrefixAliases).mockImplementation(async names => Object.fromEntries(names.map(name => [name, "mp-cc"])));
+    vi.mocked(resolveInputAliases).mockImplementation(aliasesFor({ ".mi-aa.png": "private/own.png", ".mi-bb.png": "private/fed.png" }));
+    vi.mocked(resolveFilePrefixAliases).mockImplementation(async names => Object.fromEntries(names.map(name => [name, "wrong"])));
+    const save = at(5, "SaveImage", ["out"], { inputs: [{ name: "filename_prefix", type: "STRING", widget: { name: "filename_prefix" }, link: 2 }] });
+    const graph = file([value("private/fed.png", [1, 2]), loader(1), save], [...direct, [2, 1, 0, 5, 0, "STRING"]]);
+    const prompt = {
+      "1": { class_type: "Value", inputs: { value: "private/fed.png" } },
+      "4": { class_type: "LoadImage", inputs: { image: ["1", 0] } },
+      "5": { class_type: "SaveImage", inputs: { filename_prefix: ["1", 0] } },
+    };
+    const queued = await obfuscateQueuedInputPaths(prompt, graph, types);
+    expect(queued.prompt).toEqual(prompt);
+    expect(valuesOf(queued.workflow)).toMatchObject({ 1: ".mi-bb.png" });
+    const saved = await obfuscateWorkflowInputPaths(graph, types);
+    expect(valuesOf(await restoreWorkflowPathAliases(saved, types))).toMatchObject({ 1: "private/fed.png" });
   });
 });
 
@@ -641,11 +713,10 @@ describe("a LoadImage widget promoted to a subgraph boundary", () => {
     expect(placeholderValue(restored)).toBe(annotated);
   });
 
-  it("keeps a bypassed host's image and skips the overridden interior file", async () => {
+  it("keeps a bypassed host's image and clears the overridden interior file that is gone", async () => {
     const wf = makePromotedWorkflow("private/photo.png");
     wf.nodes[0].mode = 4;
     const result = await obfuscateWorkflowInputPaths(wf, nodeTypes);
-    expect(createInputAliases).toHaveBeenCalledExactlyOnceWith(["private/photo.png"]);
     expect(placeholderValue(result)).toBe(".mi-deadbeef.png");
     expect(JSON.stringify(result)).not.toContain("private/");
   });
@@ -699,13 +770,11 @@ describe("a LoadImage widget promoted to a subgraph boundary", () => {
   });
 
   /**
-   * The stale inner copy is not just skipped for REPLACEMENT -- it must stay
-   * out of the alias REQUEST too. Its path can name a file deleted since the
-   * placeholder was repointed, and the alias endpoint raises "Input file not
-   * found" for missing files, which takes the whole queue submission down over
-   * a value nothing executes.
+   * The stale inner copy can name a file deleted since the placeholder was
+   * repointed, and the alias endpoint refuses a whole request over one missing
+   * file. It is looked up apart from the files a run loads.
    */
-  it("leaves the stale inner copy out of the alias request", async () => {
+  it("looks the stale inner copy up on its own", async () => {
     await obfuscateWorkflowInputPaths(
       makePromotedWorkflow("private/photo.png"), nodeTypes,
     );
@@ -714,20 +783,17 @@ describe("a LoadImage widget promoted to a subgraph boundary", () => {
   });
 
   /**
-   * Not collecting the stale path is only half the job: with no alias minted
-   * for it, an untouched replace walk would ship the literal pre-repoint
-   * filename inside `definitions.subgraphs[*].nodes` -- the exact leak
-   * "obfuscate shared input paths" exists to prevent. The dead slot is
-   * overwritten with an instance's own (aliased) value instead: no live
-   * instance reads it, and that value ships on the placeholder regardless.
+   * With no alias to give it, the literal pre-repoint filename would ship
+   * inside `definitions.subgraphs[*].nodes`. Nothing reads it, so it is
+   * cleared. Another node's file is never put there: a run could load it.
    */
-  it("overwrites the stale inner copy instead of shipping its filename", async () => {
+  it("clears the stale inner copy instead of shipping its filename", async () => {
     const result = await obfuscateWorkflowInputPaths(
       makePromotedWorkflow("private/photo.png"), nodeTypes,
     );
 
     const inner = result.definitions!.subgraphs![0].nodes[0];
-    expect((inner.widgets_values as unknown[])[0]).toBe(".mi-deadbeef.png");
+    expect((inner.widgets_values as unknown[])[0]).toBe("");
     expect(JSON.stringify(result)).not.toContain("OLD-stale");
   });
 
@@ -845,19 +911,16 @@ describe("chained promotion (a promoted widget promoted again one level up)", ()
     expect((result.nodes[0].widgets_values as unknown[])[0]).toBe(".mi-deadbeef.png");
   });
 
-  it("gives the mid-level slot the live value's alias", async () => {
+  it("clears the mid-level leftover", async () => {
     const result = await obfuscateWorkflowInputPaths(
       makeChainedWorkflow("private/photo.png"), nodeTypes,
     );
 
     const mid = subgraph(result, OUTER_ID).nodes[0];
-    expect((mid.widgets_values as unknown[])[0]).toBe(".mi-deadbeef.png");
+    expect((mid.widgets_values as unknown[])[0]).toBe("");
   });
 
-  it("blanks the innermost slot rather than adopting the mid-level leftover", async () => {
-    // The only instance of INNER is the mid-level placeholder, whose own stored
-    // value is itself dead and scrubbed above. Copying it down would just move
-    // the leftover, so there is no honest value to inherit.
+  it("clears the innermost leftover", async () => {
     const result = await obfuscateWorkflowInputPaths(
       makeChainedWorkflow("private/photo.png"), nodeTypes,
     );
@@ -866,7 +929,7 @@ describe("chained promotion (a promoted widget promoted again one level up)", ()
     expect((inner.widgets_values as unknown[])[0]).toBe("");
   });
 
-  it("asks the server to alias only the one value that executes", async () => {
+  it("asks for the one value that executes apart from the leftovers", async () => {
     await obfuscateWorkflowInputPaths(
       makeChainedWorkflow("private/photo.png"), nodeTypes,
     );

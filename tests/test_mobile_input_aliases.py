@@ -131,6 +131,28 @@ def test_rejects_missing_and_traversing_paths(tmp_path: Path):
         ensure_aliases(str(cache), str(input_dir), ["missing.png"])
 
 
+def test_records_the_links_made_before_a_missing_file_ends_the_batch(tmp_path: Path):
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    (input_dir / "photo.png").write_bytes(b"image-data")
+    cache = tmp_path / "aliases.json"
+
+    with pytest.raises(FileNotFoundError):
+        ensure_aliases(str(cache), str(input_dir), ["photo.png", "missing.png"])
+    alias = ensure_aliases(str(cache), str(input_dir), ["photo.png"])["photo.png"]
+    assert {path.name for path in input_dir.iterdir()} == {"photo.png", alias}
+
+
+def test_answers_in_the_spelling_asked_for(tmp_path: Path):
+    source = tmp_path / "input" / "old" / "photo.png"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"image-data")
+    result = ensure_aliases(
+        str(tmp_path / "aliases.json"), str(tmp_path / "input"), ["old\\photo.png", "old/photo.png"])
+    assert set(result) == {"old\\photo.png", "old/photo.png"}
+    assert len(set(result.values())) == 1
+
+
 def test_rejects_symlink_escaping_input_dir(tmp_path: Path):
     # A symlink *inside* the input dir that resolves to a file outside it must be
     # rejected. With a plain abspath check the joined path looks contained; only
