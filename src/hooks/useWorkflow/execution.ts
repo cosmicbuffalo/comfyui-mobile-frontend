@@ -14,28 +14,24 @@ import {collectQueueSeeds, computeQueueWorkflowDiff, selectDiffBase, withoutSeed
 import {QUEUE_WORKFLOW_LABEL_EXTRA_DATA_KEY} from "@/utils/queueWorkflowLabel";
 import {useSeedStore} from "@/hooks/useSeed";
 import {effectivePreviewMethod, previewMethodExtraData, useGenerationSettingsStore} from "@/hooks/useGenerationSettings";
-import {obfuscateQueuedInputPaths} from "@/utils/inputPathAliases";
 import { syncWiredNumberValues } from "@/utils/wiredNumbers";
 import {advanceValueControls} from "@/utils/valueControls";
 import {readControlBefore, keepFirstRunValues, recordOrdinaryRun} from "@/utils/controlMode";
-import {afterQueuePrompt, buildQueuePrompt, readVhsQueueSettings} from "@/utils/buildPromptFromWorkflow";
-import {expandWorkflowSubgraphs} from "@/utils/expandWorkflowSubgraphs";
+import {afterQueuePrompt, readVhsQueueSettings} from "@/utils/buildPromptFromWorkflow";
 import {type SeedMode, isSpecialSeedValue, findSeedWidgetIndex, getWidgetIndexForInput, generateSeedFromNode, clampSeedToNodeBounds, hasSeedControlWidget, findSeedControlWidgetIndex, nodeTypeStripsSeedControl, resolveSpecialSeedToUse, stepSeedValue, getSeedInputOptions} from "@/utils/seedUtils";
 import {injectMarketingNote} from "@/utils/marketingNote";
 import {collectOasisPreviewIoIds, ensureOasisPreviewIoIds} from "@/utils/nodeFrontendPreviews";
-import {addUseEverywhereLinks} from "@/utils/useEverywhere";
 import {isNetworkFetchError} from "@/utils/networkFetchError";
 import { isSubgraphPlaceholder, findSubgraph } from "@/utils/canonicalWorkflowOps";
 import {materializePromotedValues, nextPromotedNumericValue, promotedSeedValueBelowHost, promotedSeedValueSource, resolvePromotedSeedControls, type PromotedSeedControl} from "@/utils/promotedSeedControls";
 import {resolveNodeIdentityFromHierarchicalKey} from "@/utils/workflowHierarchy";
-import {validateAndNormalizeWorkflow, validateForUse} from "@/utils/workflowValidator";
 import {writeNamedWidgetValues} from "@/utils/restoreWidgetValues";
 import {applyWidgetVariation, formatVariationValue} from "@/utils/widgetVariations";
 import {HIDDEN_WORKFLOW_EXTRA_DATA_KEY, isWorkflowHidden} from "@/utils/workflowHidden";
 import {promptLoadsHiddenFile} from "@/utils/hiddenInputReferences";
 import {useOutputsStore} from "@/hooks/useOutputs";
-import {stripWorkflowClientMetadata} from "./metadataNormalization";
-import {applySeedOverridesForExpansion, buildSubgraphSeedWidgetDescriptors, inferSeedMode} from "./seedExpansion";
+import {expandForQueue, prepareQueuePrompt, prepareQueuePayload} from "./queuePreparation";
+import {buildSubgraphSeedWidgetDescriptors, inferSeedMode} from "./seedExpansion";
 import {capPromptToSession} from "./sessions";
 import {getWorkflowSignature} from "./signature";
 import {queueWorkflowLabel, yieldToBrowserPaint} from "./helpers";
@@ -45,7 +41,7 @@ import {createApplyNodeErrors} from "./nodeErrors";
 import {applyBoundingBoxResult, readBoundingBoxOutput} from '@/utils/boundingBoxes';
 import {captureQueuedWebcams} from '@/utils/webcamCapture';
 import {runSeedBump} from '@/utils/seedBump';
-import {applyViewportValues, writeCameraConfigs} from '@/utils/load3dPrompt';
+import {writeCameraConfigs} from '@/utils/load3dPrompt';
 import {recordOnTab} from './runRecords';
 import {collectAllWorkflowNodes} from '@/utils/workflowNodes';
 
@@ -1056,38 +1052,8 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
       // made during the network round trip is never overwritten.
       const advanceBaseline = currentWorkflow;
 
-      // Repair link/slot consistency BEFORE building the executed prompt,
-      // not only before embedding the workflow in the PNG (see below). An
-      // edit can leave a link present in the `links` table while the target
-      // node's inputs[].link still points elsewhere (e.g. after pasting and
-      // wiring up a section). Persistence/embed already repairs this, so the
-      // saved workflow looks correct — but the prompt is built from
-      // inputs[].link, so without this it would silently drop that
-      // connection and the downstream branch never executes.
-      const validatedForQueue = validateForUse(iterationWorkflow, nodeTypes);
-
-      // A placeholder seed slot still holding a sentinel (-1 from a load
-      // this session hasn't touched) keeps its value in widgets_values —
-      // processSeedNode writes concrete slots back but leaves sentinels,
-      // since for them the value IS the mode. Patch a throwaway clone, used
-      // only for this expansion pass, so the resolved seed propagates into
-      // the inner node instead of the sentinel. For a written-back concrete
-      // slot this is a no-op (the override equals the slot).
-      const workflowForExpansion = applySeedOverridesForExpansion(
-        validatedForQueue,
-        nodeTypes,
-        seedOverrides,
-      );
-
-      // Expand JIT for prompt building (one-way, ephemeral — no sync-back needed).
-      // promptKeyMap maps each expanded node's numeric ID to its hierarchical
-      // execution ID (e.g. "50:7" for inner node 7 inside placeholder 50),
-      // matching the ID scheme used by the main ComfyUI frontend. Use
-      // Everywhere's broadcasts become links first, as UE does at queue time.
-      const { workflow: expandedForQueue, promptKeyMap } = expandWorkflowSubgraphs(
-        addUseEverywhereLinks(workflowForExpansion, nodeTypes),
-        nodeTypes,
-      );
+      const expanded = expandForQueue(iterationWorkflow, nodeTypes, seedOverrides);
+      const { workflow: expandedForQueue, promptKeyMap } = expanded;
 
       // Build mapping from WS node IDs back to canonical itemKeys.
       // ComfyUI may report either expanded numeric IDs or hierarchical prompt keys,
@@ -1168,8 +1134,7 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
         }
       }
 
-      const prompt = await buildQueuePrompt(expandedForQueue, promptKeyMap, nodeTypes, expandedSeedOverrides);
-      const cameraWrites = await applyViewportValues(prompt, iterationWorkflow, nodeTypes);
+      const { prompt, cameraWrites } = await prepareQueuePrompt(iterationWorkflow, nodeTypes, expanded, expandedSeedOverrides);
       if (!variations && cameraWrites.size) {
         // Stock writes the sent camera into the node while queueing.
         if (liveTarget() !== 'gone') recordOnTab(set, sid, (workflow) =>
@@ -1204,17 +1169,8 @@ const queueWorkflow: WorkflowState["queueWorkflow"] = async (
         return false;
       }
 
-      // Embed the canonical workflow (not expanded) so desktop ComfyUI can reload it correctly.
-      // Run validateAndNormalizeWorkflow to repair any stale SubgraphIO.linkIds before embedding.
-      let queuedWorkflow = validateAndNormalizeWorkflow(stripWorkflowClientMetadata(iterationWorkflow), nodeTypes);
-      let queuedPrompt: Record<string, unknown> = prompt;
-      if (useGenerationSettingsStore.getState().obfuscateSharedInputPaths) {
-        // It reads host values by slot, so from the unwritten layout.
-        const obfuscated = await obfuscateQueuedInputPaths(prompt, validateForUse(queuedWorkflow, nodeTypes), nodeTypes);
-        queuedPrompt = obfuscated.prompt;
-        // The paths it replaced are in the named copy of each value too.
-        queuedWorkflow = writeNamedWidgetValues(obfuscated.workflow, nodeTypes);
-      }
+      const { prompt: queuedPrompt, workflow: embedded } = await prepareQueuePayload(prompt, iterationWorkflow, nodeTypes);
+      let queuedWorkflow = embedded;
       // Embed a hidden credit note above the top-left-most node (opt-out).
       // Only ever added to this embedded copy — never the in-app workflow —
       // so it stays invisible/unselectable in the mobile UI. Recomputed from

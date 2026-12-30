@@ -140,6 +140,8 @@ export async function copyFileToInput(
   return response.json();
 }
 
+export class InputFileNotFoundError extends Error {}
+
 export async function createInputAliases(paths: string[]): Promise<Record<string, string>> {
   if (paths.length === 0) return {};
   const response = await fetch('/mobile/api/input-aliases', {
@@ -149,7 +151,14 @@ export async function createInputAliases(paths: string[]): Promise<Record<string
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new Error(responseErrorMessage(error) ?? 'Failed to create input aliases');
+    const message = responseErrorMessage(error) ?? 'Failed to create input aliases';
+    // Access-controlled servers conceal the path. Otherwise the alias route
+    // reports FileNotFoundError as 400 and includes the relative path.
+    if ((response.status === 404 && message === 'Input file not found')
+      || (response.status === 400 && message.startsWith('Input file not found: '))) {
+      throw new InputFileNotFoundError(message);
+    }
+    throw new Error(message);
   }
   const data = await response.json() as { aliases?: Record<string, string> };
   return data.aliases ?? {};

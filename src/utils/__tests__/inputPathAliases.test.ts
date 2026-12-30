@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NodeTypes, Workflow } from "@/api/types";
 import {
   createFilePrefixAliases,
@@ -18,7 +18,8 @@ import {
   restoreWorkflowPathAliases,
 } from "@/utils/inputPathAliases";
 
-vi.mock("@/api/client", () => ({
+vi.mock("@/api/client", async importOriginal => ({
+  ...(await importOriginal<typeof import("@/api/client")>()),
   createInputAliases: vi.fn(),
   createFilePrefixAliases: vi.fn(),
   resolveInputAliases: vi.fn(),
@@ -82,22 +83,19 @@ const workflow: Workflow = {
   version: 0.4,
 };
 
+const aliasesFor = (table: Record<string, string>) => async (paths: string[]) =>
+  Object.fromEntries(Object.entries(table).filter(([path]) => paths.includes(path)));
+
 beforeEach(() => {
   vi.clearAllMocks();
-  vi.mocked(createInputAliases).mockResolvedValue({
+  vi.mocked(createInputAliases).mockImplementation(aliasesFor({
     "private/photo.png": ".mi-deadbeef.png",
-  });
-  vi.mocked(createFilePrefixAliases).mockResolvedValue({
-    "private/client/portrait": "mp-deadbeef",
-  });
-  vi.mocked(resolveInputAliases).mockResolvedValue({
-    ".mi-deadbeef.png": "private/photo.png",
-  });
-  vi.mocked(resolveFilePrefixAliases).mockResolvedValue({
-    "mp-deadbeef": "private/client/portrait",
-  });
+    "private/fallthrough.png": ".mi-abcd.png",
+  }));
+  vi.mocked(createFilePrefixAliases).mockImplementation(aliasesFor({ "private/client/portrait": "mp-deadbeef" }));
+  vi.mocked(resolveInputAliases).mockImplementation(aliasesFor({ ".mi-deadbeef.png": "private/photo.png" }));
+  vi.mocked(resolveFilePrefixAliases).mockImplementation(aliasesFor({ "mp-deadbeef": "private/client/portrait" }));
 });
-
 
 /**
  * A mask-editor save writes ComfyUI's annotated-filepath form into the widget:
@@ -122,8 +120,10 @@ describe("annotated filepaths (mask editor output)", () => {
   }
 
   beforeEach(() => {
-    vi.mocked(createInputAliases).mockResolvedValue({ [MASKED]: ".mi-cafe.png" });
-    vi.mocked(resolveInputAliases).mockResolvedValue({ ".mi-cafe.png": MASKED });
+    vi.mocked(createInputAliases).mockImplementation(aliasesFor({
+      [MASKED]: ".mi-cafe.png", "private/photo.png": ".mi-deadbeef.png",
+    }));
+    vi.mocked(resolveInputAliases).mockImplementation(aliasesFor({ ".mi-cafe.png": MASKED }));
   });
 
   it("asks the server to alias the path WITHOUT the annotation", async () => {
@@ -168,12 +168,222 @@ describe("annotated filepaths (mask editor output)", () => {
   });
 
   it("still aliases a plain unannotated path", async () => {
-    vi.mocked(createInputAliases).mockResolvedValue({ "private/photo.png": ".mi-deadbeef.png" });
     const result = await obfuscateQueuedInputPaths(
       maskedPrompt("private/photo.png"), workflow, nodeTypes,
     );
     expect((result.prompt["1"] as { inputs: { image: string } }).inputs.image)
       .toBe(".mi-deadbeef.png");
+  });
+});
+
+describe("inactive image files", () => {
+  const image = (id: number, file: string, mode = 4) => ({
+    ...workflow.nodes[0], id, mode, widgets_values: [`private/${file}.png [input]`, "image"],
+  });
+  const missing = image(1, "missing");
+  const existing = image(2, "photo");
+  const active = image(3, "active", 0);
+
+  beforeEach(async () => {
+    const client = await vi.importActual<typeof import("@/api/client")>("@/api/client");
+    vi.mocked(createInputAliases).mockImplementation(client.createInputAliases);
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      const { paths } = JSON.parse(String(init.body)) as { paths: string[] };
+      if (paths.includes("private/missing.png")) {
+        return Response.json({ error: "Input file not found" }, { status: 404 });
+      }
+      const aliases = await aliasesFor({
+        "private/photo.png": ".mi-abcd.png",
+        "private/active.png": ".mi-aaaa.png",
+      })(paths);
+      return Response.json({ aliases });
+    }));
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("isolates a missing inactive file from other inactive and active paths", async () => {
+    const file = { ...workflow, nodes: [missing, existing, active] };
+    const prompt = { "3": { class_type: "LoadImage", inputs: { image: active.widgets_values[0] } } };
+    const queued = await obfuscateQueuedInputPaths(prompt, file, nodeTypes);
+    const saved = await obfuscateWorkflowInputPaths(file, nodeTypes);
+    expect(JSON.stringify([queued, saved])).not.toContain("private/");
+    for (const copy of [queued.workflow, saved]) {
+      expect(copy.nodes.map(node => node.widgets_values)).toEqual([
+        ["", "image"], [".mi-abcd.png [input]", "image"], [".mi-aaaa.png [input]", "image"],
+      ]);
+    }
+    expect(queued.prompt["3"]).toMatchObject({ inputs: { image: ".mi-aaaa.png [input]" } });
+    expect(createInputAliases).toHaveBeenCalledWith(["private/active.png"]);
+    expect(createInputAliases).toHaveBeenCalledWith(["private/missing.png"]);
+  });
+
+  it.each([2, 4])("treats an unpromoted image inside an inactive host (mode %i) as inactive", async mode => {
+    const file = {
+      ...workflow, nodes: [{ ...workflow.nodes[0], type: "group", mode, widgets_values: [] }],
+      definitions: { subgraphs: [{ id: "group", nodes: [{ ...missing, mode: 0 }], links: [] }] },
+    };
+    const saved = await obfuscateWorkflowInputPaths(file, nodeTypes);
+    expect(JSON.stringify(saved)).not.toContain("private/");
+    expect(saved.definitions!.subgraphs![0].nodes[0].widgets_values).toEqual(["", "image"]);
+  });
+
+  it("accepts the server's path-specific missing-file error without access controls", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ error: "Input file not found: private/missing.png" }, { status: 400 }));
+    const saved = await obfuscateWorkflowInputPaths({ ...workflow, nodes: [missing] }, nodeTypes);
+    expect(createInputAliases).toHaveBeenCalledWith(["private/missing.png"]);
+    expect(JSON.stringify(saved)).not.toContain("private/");
+  });
+
+  it.each([
+    [403, "Permission denied"], [404, "Unknown route"], [500, "Input file not found"], [400, "Invalid input path"],
+  ] as const)("surfaces other server errors (%i)", async (status, error) => {
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ error }, { status }));
+    await expect(obfuscateWorkflowInputPaths({ ...workflow, nodes: [existing] }, nodeTypes)).rejects.toThrow(error);
+    expect(existing.widgets_values[0]).toBe("private/photo.png [input]");
+  });
+
+  it("surfaces network errors and incomplete alias responses", async () => {
+    const file = { ...workflow, nodes: [existing] };
+    vi.mocked(fetch).mockRejectedValueOnce(new TypeError("offline"));
+    await expect(obfuscateWorkflowInputPaths(file, nodeTypes)).rejects.toThrow("offline");
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ aliases: {} }));
+    await expect(obfuscateWorkflowInputPaths(file, nodeTypes)).rejects.toThrow();
+  });
+
+  it("keeps an active missing file fatal even if an inactive node also uses it", async () => {
+    const file = { ...workflow, nodes: [missing, image(2, "missing", 0), active] };
+    await expect(obfuscateWorkflowInputPaths(file, nodeTypes)).rejects.toThrow("Input file not found");
+    expect(createInputAliases).toHaveBeenCalledExactlyOnceWith(["private/missing.png", "private/active.png"]);
+  });
+});
+
+describe("an image loader fed by another node", () => {
+  const types = {
+    ...nodeTypes,
+    Value: { ...nodeTypes.LoadImage, name: "Value", input: { required: { value: ["STRING", {}] } }, input_order: { required: ["value"] }, output: ["COMBO"] },
+    ShowText: { ...nodeTypes.LoadImage, name: "ShowText", input: { required: { text: ["STRING", {}] } }, input_order: { required: ["text"] } },
+  } as unknown as NodeTypes;
+  const at = (id: number, type: string, values: unknown[], rest = {}) => ({
+    ...workflow.nodes[0], id, type, mode: 0, widgets_values: values, inputs: [], outputs: [], ...rest,
+  });
+  const value = (file: string, links: number[]) => at(1, "Value", [file], { outputs: [{ name: "COMBO", type: "COMBO", links }] });
+  const loader = (link: number, mode = 0) => at(4, "LoadImage", ["private/own.png", "image"], {
+    mode, inputs: [{ name: "image", type: "COMBO", widget: { name: "image" }, link }],
+  });
+  const reroute = (mode: number) => at(2, "Reroute", [], {
+    mode, inputs: [{ name: "", type: "COMBO", link: 1 }], outputs: [{ name: "", type: "COMBO", links: [2] }],
+  });
+  const file = (nodes: unknown[], links: unknown[]) => ({ ...workflow, nodes, links } as Workflow);
+  const direct: unknown[] = [[1, 1, 0, 4, 0, "COMBO"]];
+  const valuesOf = (saved: Workflow) => Object.fromEntries(saved.nodes.map(node => [node.id, (node.widgets_values as unknown[])[0]]));
+
+  beforeEach(async () => {
+    const { InputFileNotFoundError } = await vi.importActual<typeof import("@/api/client")>("@/api/client");
+    const known: Record<string, string> = { "private/own.png": ".mi-aa.png", "private/fed.png": ".mi-bb.png" };
+    vi.mocked(createInputAliases).mockImplementation(async paths => {
+      if (paths.some(path => !known[path])) throw new InputFileNotFoundError("Input file not found");
+      return Object.fromEntries(paths.map(path => [path, known[path]]));
+    });
+  });
+
+  it("keeps the loader's own image for when it is disconnected", async () => {
+    const saved = await obfuscateWorkflowInputPaths(file([value("private/fed.png", [1]), loader(1)], direct), types);
+    expect(valuesOf(saved)).toEqual({ 1: ".mi-bb.png", 4: ".mi-aa.png" });
+  });
+
+  it("does not need the loader's own image to exist while it is unused", async () => {
+    const unused = { ...loader(1), widgets_values: ["private/gone.png", "image"] };
+    const saved = await obfuscateWorkflowInputPaths(file([value("private/fed.png", [1]), unused], direct), types);
+    expect(valuesOf(saved)).toEqual({ 1: ".mi-bb.png", 4: "" });
+  });
+
+  it.each([0, 2, 4])("keeps the loader's own image behind a reroute (mode %i)", async mode => {
+    const through = file([value("private/fed.png", [1]), reroute(mode), loader(2)], [[1, 1, 0, 2, 0, "COMBO"], [2, 2, 0, 4, 0, "COMBO"]]);
+    expect(valuesOf(await obfuscateWorkflowInputPaths(through, types))).toMatchObject({ 1: ".mi-bb.png", 4: ".mi-aa.png" });
+  });
+
+  it("treats the loader's image as in use behind a muted reroute", async () => {
+    const through = file(
+      [value("private/fed.png", [1]), reroute(2), { ...loader(2), widgets_values: ["private/gone.png", "image"] }],
+      [[1, 1, 0, 2, 0, "COMBO"], [2, 2, 0, 4, 0, "COMBO"]],
+    );
+    await expect(obfuscateWorkflowInputPaths(through, types)).rejects.toThrow("Input file not found");
+  });
+
+  it("saves when only a bypassed loader reads a file that is gone", async () => {
+    const saved = await obfuscateWorkflowInputPaths(file([value("private/gone.png", [1]), loader(1, 4)], direct), types);
+    expect(valuesOf(saved)).toEqual({ 1: "", 4: ".mi-aa.png" });
+  });
+
+  it("queues when only a bypassed loader reads a file that is gone", async () => {
+    const graph = file([value("private/gone.png", [1]), loader(1, 4)], direct);
+    const queued = await obfuscateQueuedInputPaths({ "1": { class_type: "Value", inputs: { value: "private/gone.png" } } }, graph, types);
+    expect(JSON.stringify(queued)).not.toContain("private/");
+  });
+
+  it("never clears a value another running node reads", async () => {
+    const shared = file(
+      [value("private/gone.png", [1, 2]), loader(1, 4), at(5, "ShowText", [""], { inputs: [{ name: "text", type: "STRING", widget: { name: "text" }, link: 2 }] })],
+      [...direct, [2, 1, 0, 5, 0, "STRING"]],
+    );
+    await expect(obfuscateWorkflowInputPaths(shared, types)).rejects.toThrow("Input file not found");
+  });
+});
+
+describe("video and audio uploads", () => {
+  const upload = (name: string, input: string, options: object) => ({
+    ...nodeTypes.LoadImage, name, input: { required: { [input]: [["a"], options] } }, input_order: { required: [input] },
+  });
+  const types = {
+    LoadVideo: upload("LoadVideo", "file", { video_upload: true }),
+    LoadAudio: upload("LoadAudio", "audio", { audio_upload: true }),
+    PackVideo: upload("PackVideo", "video", { video_upload: true }),
+    SavedVideo: upload("SavedVideo", "file", { video_upload: true, image_folder: "output" }),
+    Checkpoint: upload("Checkpoint", "file", {}),
+  } as unknown as NodeTypes;
+  const at = (id: number, type: string, widgets_values: unknown) => ({ ...workflow.nodes[0], id, type, widgets_values });
+  const real = { "private/clip.mp4": ".mi-aa.mp4", "private/song.mp3": ".mi-bb.mp3" };
+
+  it("hides their files in the saved and queued copies, and restores them", async () => {
+    vi.mocked(createInputAliases).mockImplementation(aliasesFor(real));
+    vi.mocked(resolveInputAliases).mockResolvedValue(Object.fromEntries(Object.entries(real).map(([path, alias]) => [alias, path])));
+    const file = {
+      ...workflow,
+      nodes: [
+        at(1, "LoadVideo", ["private/clip.mp4 [input]"]),
+        at(2, "LoadAudio", ["private/song.mp3"]),
+        at(3, "PackVideo", { video: "private/clip.mp4", videopreview: { paused: false, params: { filename: "private/clip.mp4", type: "input" } } }),
+      ],
+    } as Workflow;
+    const prompt = {
+      "1": { class_type: "LoadVideo", inputs: { file: "private/clip.mp4 [input]" } },
+      "2": { class_type: "LoadAudio", inputs: { audio: "private/song.mp3" } },
+      "3": { class_type: "PackVideo", inputs: { video: "private/clip.mp4" } },
+    };
+    const queued = await obfuscateQueuedInputPaths(prompt, file, types);
+    expect(JSON.stringify(queued)).not.toContain("private/");
+    expect(queued.prompt["1"]).toMatchObject({ inputs: { file: ".mi-aa.mp4 [input]" } });
+    expect(queued.workflow.nodes[2].widgets_values).toMatchObject({ video: ".mi-aa.mp4", videopreview: { params: { filename: ".mi-aa.mp4" } } });
+    expect(await restoreWorkflowInputPaths(queued.workflow, types)).toEqual(file);
+  });
+
+  it.each([
+    ["an earlier file", { filename: "private/old.mp4", type: "input" }],
+    ["a split folder", { filename: "clip.mp4", subfolder: "private", type: "input" }],
+  ])("replaces %s in the player's settings", async (_label, params) => {
+    vi.mocked(createInputAliases).mockImplementation(aliasesFor(real));
+    const file = { ...workflow, nodes: [at(1, "PackVideo", { video: "private/clip.mp4", videopreview: { paused: true, params } })] } as Workflow;
+    const { workflow: hidden } = await obfuscateQueuedInputPaths({}, file, types);
+    expect(hidden.nodes[0].widgets_values).toEqual({
+      video: ".mi-aa.mp4", videopreview: { paused: true, params: { filename: ".mi-aa.mp4", type: "input" } },
+    });
+  });
+
+  it("leaves output files and other file choices alone", async () => {
+    const file = { ...workflow, nodes: [at(1, "SavedVideo", ["private/clip.mp4"]), at(2, "Checkpoint", ["models/base.safetensors"])] } as Workflow;
+    vi.mocked(createInputAliases).mockClear();
+    expect((await obfuscateQueuedInputPaths({}, file, types)).workflow).toEqual(file);
+    expect(createInputAliases).not.toHaveBeenCalled();
   });
 });
 
@@ -202,28 +412,6 @@ describe("input path aliases", () => {
     });
     expect((result.prompt["2"] as { inputs: { filename_prefix: string } }).inputs.filename_prefix)
       .toBe("private/client/portrait");
-  });
-
-  it("skips bypassed Load Image nodes so a missing input file can't block the queue", async () => {
-    const bypassedWorkflow: Workflow = {
-      ...workflow,
-      nodes: [
-        { ...workflow.nodes[0], mode: 4, widgets_values: ["missing/ghost.png", "image"] },
-        workflow.nodes[1],
-      ],
-    };
-    const prompt = {
-      // The bypassed node is excluded from the executable prompt by the caller.
-      "2": { class_type: "SaveImage", inputs: { filename_prefix: "private/client/portrait" } },
-    };
-    const result = await obfuscateQueuedInputPaths(prompt, bypassedWorkflow, nodeTypes);
-
-    // The missing path must never reach the alias endpoint (it would throw
-    // "Input file not found"). The bypassed node's value is left untouched.
-    expect(createInputAliases).not.toHaveBeenCalledWith(
-      expect.arrayContaining(["missing/ghost.png"]),
-    );
-    expect((result.workflow.nodes[0].widgets_values as unknown[])[0]).toBe("missing/ghost.png");
   });
 
   it("skips LoadImageOutput nodes whose files live in the output folder", async () => {
@@ -453,13 +641,13 @@ describe("a LoadImage widget promoted to a subgraph boundary", () => {
     expect(placeholderValue(restored)).toBe(annotated);
   });
 
-  it("leaves a bypassed placeholder alone", async () => {
-    const bypassed = makePromotedWorkflow("private/photo.png");
-    bypassed.nodes[0].mode = 4;
-
-    const result = await obfuscateWorkflowInputPaths(bypassed, nodeTypes);
-
-    expect(placeholderValue(result)).toBe("private/photo.png");
+  it("keeps a bypassed host's image and skips the overridden interior file", async () => {
+    const wf = makePromotedWorkflow("private/photo.png");
+    wf.nodes[0].mode = 4;
+    const result = await obfuscateWorkflowInputPaths(wf, nodeTypes);
+    expect(createInputAliases).toHaveBeenCalledExactlyOnceWith(["private/photo.png"]);
+    expect(placeholderValue(result)).toBe(".mi-deadbeef.png");
+    expect(JSON.stringify(result)).not.toContain("private/");
   });
 
   /**
@@ -556,25 +744,9 @@ describe("a LoadImage widget promoted to a subgraph boundary", () => {
 
     await obfuscateWorkflowInputPaths(wf, nodeTypes);
 
-    expect(createInputAliases).toHaveBeenCalledWith(
+    expect(createInputAliases).toHaveBeenCalledExactlyOnceWith(
       expect.arrayContaining(["private/photo.png", "private/fallthrough.png"]),
     );
-  });
-
-  it("skips the inner copy when every instance of the type is bypassed", async () => {
-    const wf = makePromotedWorkflow("private/photo.png");
-    wf.nodes[0].mode = 4;
-
-    const result = await obfuscateWorkflowInputPaths(wf, nodeTypes);
-
-    // The bypassed placeholder contributes nothing, and the inner copy never
-    // executes, so no alias request should go out at all.
-    expect(createInputAliases).not.toHaveBeenCalled();
-    // The dead inner slot still must not ship the old filename: it takes the
-    // bypassed placeholder's value (already shipping there, unaliased).
-    const inner = result.definitions!.subgraphs![0].nodes[0];
-    expect((inner.widgets_values as unknown[])[0]).toBe("private/photo.png");
-    expect(JSON.stringify(result)).not.toContain("OLD-stale");
   });
 
   it("writes only within the placeholder's real widget values", async () => {
@@ -705,9 +877,6 @@ describe("chained promotion (a promoted widget promoted again one level up)", ()
   it("leaves a loaded workflow's values alone on restore", async () => {
     // Restore must never "heal" a stale slot: the overwrite is obfuscate-only.
     const loaded = makeChainedWorkflow(".mi-deadbeef.png");
-    vi.mocked(resolveInputAliases).mockResolvedValue({
-      ".mi-deadbeef.png": "private/photo.png",
-    });
 
     const result = await restoreWorkflowInputPaths(loaded, nodeTypes);
 
