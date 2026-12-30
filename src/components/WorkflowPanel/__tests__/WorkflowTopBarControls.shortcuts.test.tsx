@@ -115,6 +115,7 @@ describe('WorkflowTopBarControls desktop save shortcuts', () => {
       requestAddNodeModal: vi.fn(),
       addGroupNearNode: vi.fn(),
       workflowLoadedAt: 1,
+      parkedSessions: {},
       activeSessionId: 'session-1',
       savingSessionId: null,
       setSavingSessionId: mocks.setSavingSessionId,

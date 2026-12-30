@@ -568,7 +568,7 @@ export interface WorkflowState {
    * open at its new path, or detach it from the deleted file so Save asks
    * for a name instead of quietly recreating it.
    */
-  repointSavedWorkflow: (fromRel: string, toRel: string | null) => void;
+  repointSavedWorkflow: (fromRel: string, toRel: string | null, sessionId?: string) => void;
   resolveCloseForNewWorkflow: (closeId: string) => void;
   cancelCloseForNewWorkflow: () => void;
   /** `savedFrom` is the working copy the save began with; edits made after it are kept. */

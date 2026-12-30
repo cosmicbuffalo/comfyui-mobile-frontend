@@ -270,7 +270,7 @@ const openEmptySession: WorkflowState["openEmptySession"] = () => {
   return true;
 };
 
-const repointSavedWorkflow: WorkflowState["repointSavedWorkflow"] = (fromRel, toRel) => {
+const repointSavedWorkflow: WorkflowState["repointSavedWorkflow"] = (fromRel, toRel, sessionId) => {
   type Fields = Pick<WorkflowState, "currentFilename" | "filenameIsPlaceholder" | "workflowSource">;
   const repoint = (fields: Fields): Partial<Fields> | null => {
     const source = fields.workflowSource;
@@ -289,10 +289,11 @@ const repointSavedWorkflow: WorkflowState["repointSavedWorkflow"] = (fromRel, to
   };
   const st = get();
   const patch: Partial<WorkflowState> = {};
-  const active = repoint(st);
+  const active = sessionId === undefined || sessionId === st.activeSessionId ? repoint(st) : null;
   if (active) Object.assign(patch, active);
   let parked: WorkflowState["parkedSessions"] | null = null;
   for (const [id, snapshot] of Object.entries(st.parkedSessions)) {
+    if (sessionId !== undefined && id !== sessionId) continue;
     const changed = repoint(snapshot);
     if (!changed) continue;
     parked ??= { ...st.parkedSessions };

@@ -1,6 +1,6 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WorkflowTopBarControls } from '@/components/WorkflowPanel/WorkflowTopBarControls';
 import { AppMenu } from '@/components/AppMenu';
 import { useWorkflowUndoStore } from '@/hooks/useWorkflowUndo';
@@ -232,4 +232,71 @@ it('shows why a shortcut save failed', async () => {
   expect(page()).toContain('Failed to save workflow');
   await click('OK');
   expect(page()).not.toContain('Failed to save workflow');
+});
+
+describe.each(['top bar', 'phone menu'])('Replace from the %s', (place) => {
+  const types = { LoadImage: { name: 'LoadImage', input: { required: { image: [['a.png'], { image_upload: true }] } }, output: ['IMAGE'] } };
+  let release: () => void;
+  let writes: string[];
+  const replaceB = async () => {
+    await act(async () => {
+      store().setNodeTypes(types as never);
+      store().loadWorkflow(workflow([node(1, 'LoadImage', ['a.png', 'image'])]), 'A.json', { fresh: true, replaceActive: true, source: { type: 'user', filename: 'A.json' } });
+      if (place === 'phone menu') root.render(<AppMenu open onClose={() => {}} />);
+    });
+    writes = [];
+    let lookups = 0;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/mobile/api/input-aliases') {
+        lookups += 1;
+        if (lookups === 2) await waiting;
+        return Response.json({ aliases: { 'a.png': '.mi-a.png' } });
+      }
+      if (init?.method !== 'POST') return Response.json([]);
+      writes.push(url.split('?')[1]);
+      return taken(url);
+    });
+    if (place === 'top bar') {
+      await saveAsTarget();
+    } else {
+      await click('Save As...→');
+      await fill('input[placeholder^="Enter filename"]', 'target');
+      await click('Save As');
+    }
+    expect(page()).toContain('Replace “target”?');
+    await click('Replace');
+  };
+  beforeEach(() => useGenerationSettingsStore.setState({ obfuscateSharedInputPaths: true }));
+  afterEach(() => useGenerationSettingsStore.setState({ obfuscateSharedInputPaths: false }));
+
+  it('writes nothing when cancelled before the write starts', async () => {
+    await replaceB();
+    await click('Cancel');
+    await act(async () => release());
+    expect(writes).toEqual(['overwrite=false']);
+    expect(store().currentFilename).toBe('A.json');
+  });
+
+  it.each([['closes the clean tab', false], ['keeps the changed tab as an unsaved workflow', 'edited'], ['keeps a tab whose Run is being sent', 'sending']])(
+    'that held the old file: %s', async (_label, kept) => {
+      const saving = store().activeSessionId!;
+      await act(async () => {
+        store().loadWorkflow(note('old target'), 'target.json', { fresh: true, source: { type: 'user', filename: 'target.json' } });
+        if (kept === 'edited') edit(1, ['old target edited']);
+      });
+      const old = store().activeSessionId!;
+      if (kept === 'sending') useWorkflowStore.setState({ isLoadingBySession: { [old]: true } });
+      await act(async () => store().switchToSession(saving));
+      await replaceB();
+      await act(async () => release());
+      expect(writes).toEqual(['overwrite=false', 'overwrite=true']);
+      expect(store().currentFilename).toBe('target.json');
+      expect(store().sessions.some((tab) => tab.id === old)).toBe(!!kept);
+      if (kept) {
+        expect(store().parkedSessions[old].workflowSource).toEqual({ type: 'other' });
+        expect(text(store().parkedSessions[old].workflow!)).toBe(kept === 'edited' ? 'old target edited' : 'old target');
+      }
+      expect(store().sessions.some((tab) => tab.id === other)).toBe(true);
+    });
 });
